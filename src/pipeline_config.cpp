@@ -41,6 +41,15 @@ std::string source_for(const std::string& kind) {
         std::string pattern = (pat && *pat) ? pat : "ball";
         return "videotestsrc is-live=true pattern=" + pattern;
     }
+    if (kind == "file") {
+        const char* path = std::getenv("VIDEO_FILE");
+        if (!path || !*path) {
+            std::cerr << "[error] VIDEO_FILE 환경변수가 필요합니다\n";
+            return "videotestsrc is-live=true";  // fallback
+        }
+        return std::string("filesrc location=") + path + " ! decodebin";
+    }
+
     std::cerr << "[warn] unknown VIDEO_SOURCE='" << kind
               << "', falling back to videotestsrc\n";
     return "videotestsrc is-live=true";
