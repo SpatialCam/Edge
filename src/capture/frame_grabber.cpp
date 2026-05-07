@@ -1,5 +1,5 @@
 #include "capture/frame_grabber.hpp"
-#include <iostream>
+#include <spdlog/spdlog.h>
 
 FrameGrabber::FrameGrabber(const std::string& pipeline_str)
     : pipeline_str_(pipeline_str) {
@@ -14,14 +14,15 @@ bool FrameGrabber::start() {
     GError* err = nullptr;
     pipeline_ = gst_parse_launch(pipeline_str_.c_str(), &err);
     if (!pipeline_) {
-        std::cerr << "[gst] parse failed: " << (err ? err->message : "unknown") << "\n";
+        spdlog::error("gst parse failed: {}", err ? err->message : "unknown");
         if (err) g_error_free(err);
         return false;
     }
 
     appsink_ = gst_bin_get_by_name(GST_BIN(pipeline_), "sink");
     if (!appsink_) {
-        std::cerr << "[gst] appsink 'sink' not found in pipeline\n";
+
+        spdlog::error("gst appsink 'sink' not found in pipeline");
         return false;
     }
 
@@ -30,7 +31,7 @@ bool FrameGrabber::start() {
 
     GstStateChangeReturn ret = gst_element_set_state(pipeline_, GST_STATE_PLAYING);
     if (ret == GST_STATE_CHANGE_FAILURE) {
-        std::cerr << "[gst] failed to set PLAYING\n";
+        spdlog::error("gst failed to set PLAYING");
         return false;
     }
 

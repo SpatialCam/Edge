@@ -7,12 +7,14 @@ pkg_check_modules(GST REQUIRED
     gstreamer-1.0
     gstreamer-app-1.0)
 find_package(OpenCV REQUIRED)
+find_package(spdlog REQUIRED)
 
 add_executable(edge_capture
     src/main.cpp
     src/config/pipeline_config.cpp
     src/capture/frame_grabber.cpp
     src/common/dotenv.cpp
+        src/common/logger.hpp
 )
 
 target_include_directories(edge_capture PRIVATE
@@ -23,4 +25,5 @@ target_include_directories(edge_capture PRIVATE
 target_link_libraries(edge_capture PRIVATE
     ${GST_LIBRARIES}
     ${OpenCV_LIBS}
+    spdlog::spdlog
     pthread)

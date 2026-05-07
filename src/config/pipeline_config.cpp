@@ -3,6 +3,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <spdlog/spdlog.h>
 
 std::string get_env(const char* key, const std::string& fallback)
 {
@@ -44,14 +45,13 @@ std::string source_for(const std::string& kind) {
     if (kind == "file") {
         const char* path = std::getenv("VIDEO_FILE");
         if (!path || !*path) {
-            std::cerr << "[error] VIDEO_FILE 환경변수가 필요합니다\n";
+            spdlog::error("VIDEO_FILE 환경변수 필요. videotestsrc로 fallback");
             return "videotestsrc is-live=true";  // fallback
         }
         return std::string("filesrc location=") + path + " ! decodebin";
     }
 
-    std::cerr << "[warn] unknown VIDEO_SOURCE='" << kind
-              << "', falling back to videotestsrc\n";
+    spdlog::warn("unknown VIDEO_SOURCE='{}', falling back to videotestsrc", kind);
     return "videotestsrc is-live=true";
 }
 
@@ -96,7 +96,7 @@ PipelineConfig PipelineConfig::from_env() {
     std::string full = get_env("PIPELINE_STR", "");
     if (!full.empty()) {
         cfg.pipeline_str = full;
-        std::cout << "[pipeline] using PIPELINE_STR override\n";
+        spdlog::info("using PIPELINE_STR override");
         return cfg;
     }
 
@@ -104,6 +104,6 @@ PipelineConfig PipelineConfig::from_env() {
     std::string kind = get_env("VIDEO_SOURCE", "test");
     cfg.pipeline_str = source_for(kind) + tail_for(kind, cfg.width, cfg.height, cfg.fps);
 
-    std::cout << "[pipeline] " << cfg.pipeline_str << "\n";
+    spdlog::info("pipeline: {}", cfg.pipeline_str);
     return cfg;
 }

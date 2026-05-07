@@ -3,6 +3,7 @@
 #include "common/dotenv.hpp"
 #include "common/bounded_queue.hpp"
 #include "common/worker.hpp"
+#include "common/logger.hpp"
 
 #include <opencv2/opencv.hpp>
 #include <atomic>
@@ -10,12 +11,15 @@
 #include <iostream>
 #include <chrono>
 #include <thread>
+#include <spdlog/spdlog.h>
 
 std::atomic<bool> g_running{true};
 void on_signal(int) {g_running.store(false);}
 
 int main() {
     load_dotenv();
+    init_logger();
+
     auto cfg = PipelineConfig::from_env();
 
     std::signal(SIGINT, on_signal);
@@ -33,10 +37,9 @@ int main() {
             if (++processed % 30 == 0) {
                 auto now = std::chrono::steady_clock::now();
                 double sec = std::chrono::duration<double>(now - t0).count();
-                std::cout << "[display] processed=" << processed
-                           << " fps=" << processed / sec
-                           << " queue_size=" << frame_queue.size()
-                           << " dropped=" << frame_queue.dropped() << "\n";
+
+                spdlog::info("processed={}, fps={.2f}, queue={}, dropped={}",
+                    processed, processed/sec, frame_queue.size(), frame_queue.dropped());
             }
         });
 
@@ -47,18 +50,21 @@ int main() {
     });
 
     display_worker.start();
-    if (!grabber.start()) return 1;
+    if (!grabber.start()) {
+        spdlog::error("grabber start failed");
+        return 1;
+    }
 
-    std::cout << "running... press Ctrl+C to quit\n";
+    spdlog::info("running.. Ctrl+C to quit");
     while (g_running.load()) {
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
 
-    std::cout << "shutting down...\n";
+    spdlog::info("shutting down");
     grabber.stop();
     display_worker.stop();   // 큐 shutdown + 스레드 join
 
-    std::cout << "total processed=" << processed
-              << " dropped=" << frame_queue.dropped() << "\n";
+    spdlog::info("total processed={}, dropped={}", processed, frame_queue.dropped());
+
     return 0;
 }

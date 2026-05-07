@@ -2,10 +2,10 @@
 #include "common/bounded_queue.hpp"
 #include <atomic>
 #include <functional>
-#include <iostream>
 #include <string>
 #include <thread>
 #include <utility>
+#include <spdlog/spdlog.h>
 
 template <typename T>
 class Worker {
@@ -37,18 +37,17 @@ public:
 
 private:
     void run() {
-        std::cout<<"[worker: "<<name_<<"] started\n";
+        spdlog::info("worker[{}] started", name_);
         while (running_.load()) {
             auto item = queue_.pop();
             if (!item) break;
             try {
                 handler_(std::move(*item));
             }catch(const std::exception& e) {
-                std::cerr << "[worker:" << name_ << "] handler error: "
-                         << e.what() << "\n";
+                spdlog::error("worker[{}] handler error: {}", name_, e.what());
             }
         }
-        std::cout<<"[worker: "<<name_<<"] stopped\n";
+        spdlog::info("worker[{}] stopped", name_);
     }
 
     std::string name_;
