@@ -1,4 +1,4 @@
-#include "../include/pipeline_config.hpp"
+#include "config/pipeline_config.hpp"
 #include <cstdlib>
 #include <iostream>
 #include <sstream>

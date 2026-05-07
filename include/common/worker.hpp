@@ -1,5 +1,5 @@
 #pragma once
-#include "bounded_queue.hpp"
+#include "common/bounded_queue.hpp"
 #include <atomic>
 #include <functional>
 #include <iostream>

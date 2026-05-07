@@ -10,9 +10,9 @@ find_package(OpenCV REQUIRED)
 
 add_executable(edge_capture
     src/main.cpp
-    src/pipeline_config.cpp
-    src/frame_grabber.cpp
-    src/dotenv.cpp
+    src/config/pipeline_config.cpp
+    src/capture/frame_grabber.cpp
+    src/common/dotenv.cpp
 )
 
 target_include_directories(edge_capture PRIVATE

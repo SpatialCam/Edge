@@ -1,8 +1,8 @@
-#include "pipeline_config.hpp"
-#include "frame_grabber.hpp"
-#include "dotenv.hpp"
-#include "bounded_queue.hpp"
-#include "worker.hpp"
+#include "config/pipeline_config.hpp"
+#include "capture/frame_grabber.hpp"
+#include "common/dotenv.hpp"
+#include "common/bounded_queue.hpp"
+#include "common/worker.hpp"
 
 #include <opencv2/opencv.hpp>
 #include <atomic>

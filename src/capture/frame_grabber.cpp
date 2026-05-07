@@ -1,4 +1,4 @@
-#include "frame_grabber.hpp"
+#include "capture/frame_grabber.hpp"
 #include <iostream>
 
 FrameGrabber::FrameGrabber(const std::string& pipeline_str)
