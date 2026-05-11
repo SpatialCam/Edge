@@ -1,5 +1,8 @@
 #include "capture/frame_grabber.hpp"
+#include "common/frame_handle.hpp"
+
 #include <spdlog/spdlog.h>
+#include <chrono>
 
 namespace edge::capture {
 
@@ -59,22 +62,32 @@ GstFlowReturn FrameGrabber::on_new_sample(GstAppSink* sink, gpointer user_data) 
     GstCaps*   caps = gst_sample_get_caps(sample);
     GstStructure* s = gst_caps_get_structure(caps, 0);
 
-    int w = 0, h = 0;
-    gst_structure_get_int(s, "width",  &w);
-    gst_structure_get_int(s, "height", &h);
+    int width = 0, height = 0;
+    gst_structure_get_int(s, "width",  &width);
+    gst_structure_get_int(s, "height", &height);
 
     GstMapInfo map;
-    if (!gst_buffer_map(buf, &map, GST_MAP_READ)) {
-        gst_sample_unref(sample);
-        return GST_FLOW_ERROR;
-    }
+    if (gst_buffer_map(buf, &map, GST_MAP_READ)) {
+       //Gstreamer 버퍼를 가리키는 임시 Mat
+        cv::Mat frame(height, width, CV_8UC3, (void *)map.data);
 
-    cv::Mat frame(h, w, CV_8UC3, (void*)map.data);
-    if (self->on_frame_) {
-        self->on_frame_(frame);
-    }
+        if (self->on_frame_) {
+            common::FrameHandle fh;
+            fh.type = common::FrameType::CPU_BGR;
+            fh.cpu_mat = frame.clone();
+            fh.width = width;
+            fh.height = height;
+            fh.frame_id = self->frame_counter_.fetch_add(1);
+            fh.timestamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()
+                ).count();
 
-    gst_buffer_unmap(buf, &map);
+            self->on_frame_(fh);
+        }
+
+        gst_buffer_unmap(buf, &map);
+
+    }
     gst_sample_unref(sample);
     return GST_FLOW_OK;
 }

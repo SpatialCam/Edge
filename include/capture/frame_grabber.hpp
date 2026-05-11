@@ -6,11 +6,13 @@
 #include <functional>
 #include <string>
 
+#include "common/frame_handle.hpp"
+
 namespace edge::capture {
 
 class FrameGrabber {
 public:
-    using FrameCallback = std::function<void(const cv::Mat&)>;
+    using FrameCallback = std::function<void(const common::FrameHandle&)>;
 
     explicit FrameGrabber(const std::string& pipeline_str);
     ~FrameGrabber();
@@ -27,6 +29,8 @@ private:
     GstElement* appsink_  = nullptr;
     FrameCallback on_frame_;
     std::atomic<bool> running_{false};
+
+    std::atomic<int> frame_counter_{0};//frame_id 부여용
 };
 
 } // namespace edge::capture
