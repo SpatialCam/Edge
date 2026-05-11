@@ -1,6 +1,8 @@
 #include "capture/frame_grabber.hpp"
 #include <spdlog/spdlog.h>
 
+namespace edge::capture {
+
 FrameGrabber::FrameGrabber(const std::string& pipeline_str)
     : pipeline_str_(pipeline_str) {
     gst_init(nullptr, nullptr);
@@ -76,3 +78,5 @@ GstFlowReturn FrameGrabber::on_new_sample(GstAppSink* sink, gpointer user_data) 
     gst_sample_unref(sample);
     return GST_FLOW_OK;
 }
+
+} // namespace edge::capture

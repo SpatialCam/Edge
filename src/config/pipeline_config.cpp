@@ -1,9 +1,12 @@
 #include "config/pipeline_config.hpp"
 #include <cstdlib>
-#include <iostream>
 #include <sstream>
 #include <string>
 #include <spdlog/spdlog.h>
+
+namespace edge::config {
+
+namespace {  // file-local helpers
 
 std::string get_env(const char* key, const std::string& fallback)
 {
@@ -86,6 +89,8 @@ std::string tail_for(const std::string& kind, int w, int h, int fps) {
     return oss.str();
 }
 
+}  // namespace anonymous
+
 PipelineConfig PipelineConfig::from_env() {
     PipelineConfig cfg;
     cfg.width  = get_env_int("FRAME_WIDTH",  1280);
@@ -107,3 +112,5 @@ PipelineConfig PipelineConfig::from_env() {
     spdlog::info("pipeline: {}", cfg.pipeline_str);
     return cfg;
 }
+
+} // namespace edge::config

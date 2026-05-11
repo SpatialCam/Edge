@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <cctype>
 
+namespace edge::common {
+
 void load_dotenv(const std::string& path) {
     std::ifstream f(path);
     if (!f) return;
@@ -25,3 +27,5 @@ void load_dotenv(const std::string& path) {
         setenv(key.c_str(), val.c_str(), 0);
     }
 }
+
+} // namespace edge::common

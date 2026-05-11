@@ -7,6 +7,8 @@
 #include <utility>
 #include <spdlog/spdlog.h>
 
+namespace edge::common {
+
 template <typename T>
 class Worker {
 public:
@@ -56,3 +58,5 @@ private:
     std::thread thread_;
     std::atomic<bool> running_{false};
 };
+
+} // namespace edge::common

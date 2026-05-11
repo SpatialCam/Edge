@@ -1,6 +1,8 @@
 #pragma once
 #include <string>
 
+namespace edge::config {
+
 struct PipelineConfig
 {
     std::string pipeline_str;
@@ -10,3 +12,5 @@ struct PipelineConfig
 
     static PipelineConfig from_env();
 };
+
+} // namespace edge::config

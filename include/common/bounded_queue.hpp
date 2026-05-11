@@ -6,6 +6,8 @@
 #include <atomic>
 #include <cstddef>
 
+namespace edge::common {
+
 template <typename T>
 class BoundedQueue
 {
@@ -86,3 +88,5 @@ private:
     bool shutdown_ = false;
     std::atomic<size_t> dropped_{0};
 };
+
+} // namespace edge::common

@@ -6,6 +6,8 @@
 #include <functional>
 #include <string>
 
+namespace edge::capture {
+
 class FrameGrabber {
 public:
     using FrameCallback = std::function<void(const cv::Mat&)>;
@@ -26,3 +28,5 @@ private:
     FrameCallback on_frame_;
     std::atomic<bool> running_{false};
 };
+
+} // namespace edge::capture

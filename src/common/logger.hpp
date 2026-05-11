@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <string>
 
+namespace edge::common {
+
 inline void init_logger() {
     // 콘솔 sink (색상)
     auto console = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
@@ -36,3 +38,5 @@ inline void init_logger() {
     spdlog::set_default_logger(logger);
     spdlog::info("logger initialized (level={})", level);
 }
+
+} // namespace edge::common
