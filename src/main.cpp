@@ -3,7 +3,8 @@
 #include "common/dotenv.hpp"
 #include "common/bounded_queue.hpp"
 #include "common/worker.hpp"
-#include "../include/common/logger.hpp"
+#include "common/logger.hpp"
+#include "common/frame_handle.hpp"
 
 #include <opencv2/opencv.hpp>
 #include <atomic>
@@ -26,30 +27,30 @@ int main() {
 
     std::signal(SIGINT, on_signal);
 
-    common::BoundedQueue<cv::Mat> frame_queue(
-        2, common::BoundedQueue<cv::Mat>::DropPolicy::DropOldest);
+    common::BoundedQueue<common::FrameHandle> frame_queue(
+        2, common::BoundedQueue<common::FrameHandle>::DropPolicy::DropOldest);
 
     int processed = 0;
     auto t0 = std::chrono::steady_clock::now();
 
-    common::Worker<cv::Mat> display_worker("display", frame_queue,
-    [&](cv::Mat frame) {
-            cv::imshow("preview", frame);
-            cv::waitKey(1);
+    common::Worker<common::FrameHandle> display_worker("display", frame_queue,
+    [&](common::FrameHandle fh) {
+            cv::imshow("preview", fh.cpu_mat);
+            cv::waitKey(3);
 
             if (++processed % 30 == 0) {
                 auto now = std::chrono::steady_clock::now();
                 double sec = std::chrono::duration<double>(now - t0).count();
 
-                spdlog::info("processed={}, fps={:.2f}, queue={}, dropped={}",
-                    processed, processed/sec, frame_queue.size(), frame_queue.dropped());
+                spdlog::info("processed={}, fps={:.2f}, queue={}, dropped={}, frame_id={}",
+                    processed, processed/sec, frame_queue.size(), frame_queue.dropped(), fh.frame_id);
             }
         });
 
     capture::FrameGrabber grabber(cfg.pipeline_str);
-    grabber.set_callback([&](const cv::Mat& frame) {
+    grabber.set_callback([&](const common::FrameHandle& fh) {
         // 여기에 나중에 YOLO/Depth 추론 붙일 거임
-        frame_queue.push(frame.clone());
+        frame_queue.push(fh);
     });
 
     display_worker.start();
