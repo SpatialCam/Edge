@@ -30,3 +30,4 @@ logs/
 
 # Secrets
 .env
+HANDOFF.md

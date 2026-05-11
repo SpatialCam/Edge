@@ -3,7 +3,7 @@
 #include "common/dotenv.hpp"
 #include "common/bounded_queue.hpp"
 #include "common/worker.hpp"
-#include "common/logger.hpp"
+#include "../include/common/logger.hpp"
 
 #include <opencv2/opencv.hpp>
 #include <atomic>
