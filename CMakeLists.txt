@@ -10,7 +10,7 @@ if(USE_CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-        set(CMAKE_CUDA_ARCHITECTURES native)
+        set(CMAKE_CUDA_ARCHITECTURES 75 86 87)
     endif()
 else()
     project(edge_capture LANGUAGES CXX)
@@ -47,10 +47,10 @@ set(EDGE_SOURCES
 
 if(USE_CUDA)
     add_compile_definitions(USE_CUDA)
-    # list(APPEND EDGE_SOURCES
-    #     src/preprocess/cuda/cuda_preprocessor.cpp
-    #     src/preprocess/kernels/normalize.cu
-    # )
+     list(APPEND EDGE_SOURCES
+         src/preprocess/cuda/cuda_preprocessor.cpp
+         src/preprocess/kernels/normalize.cu
+     )
 endif()
 
 if(USE_VIC)
@@ -74,7 +74,12 @@ target_link_libraries(edge_capture PRIVATE
 )
 
 if(USE_CUDA)
-    target_link_libraries(edge_capture PRIVATE CUDA::cudart)
+    target_link_libraries(edge_capture PRIVATE
+            CUDA::cudart
+            CUDA::nppc
+            CUDA::nppig
+            CUDA::nppidei
+    )
 endif()
 
 # ===== 빌드 정보 출력 =====
