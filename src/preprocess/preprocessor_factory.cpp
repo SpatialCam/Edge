@@ -1,4 +1,5 @@
 #include "preprocess/preprocessor_factory.hpp"
+#include "preprocess/cpu/cpu_preprocessor.hpp"
 
 #include <spdlog/spdlog.h>
 #include <algorithm>
@@ -17,10 +18,7 @@ namespace edge::preprocess {
         const std::string b = to_lower(backend);
 
         if (b=="cpu") {
-            // TODO: CpuPreprocessor 구현 후 활성화
-            // return std::make_unique<CpuPreprocessor>();
-            spdlog::warn("preprocessorFactory: 'cpu' backend not yet implemented");
-            return nullptr;
+            return std::make_unique<CpuPreprocessor>();
         }
 
 #ifdef USE_CUDA

@@ -39,10 +39,10 @@ set(EDGE_SOURCES
     src/capture/frame_grabber.cpp
 )
 
-# preprocess 모듈 (다음 단계에서 채울 예정)
+# preprocess 모듈
  list(APPEND EDGE_SOURCES
      src/preprocess/preprocessor_factory.cpp
-#     src/preprocess/cpu/cpu_preprocessor.cpp
+     src/preprocess/cpu/cpu_preprocessor.cpp
  )
 
 if(USE_CUDA)
