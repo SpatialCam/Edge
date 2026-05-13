@@ -96,6 +96,8 @@ PipelineConfig PipelineConfig::from_env() {
     cfg.width  = get_env_int("FRAME_WIDTH",  1280);
     cfg.height = get_env_int("FRAME_HEIGHT", 720);
     cfg.fps    = get_env_int("FRAME_FPS",    30);
+    cfg.preprocessor_backend = get_env("PREPROCESSOR_BACKEND", "cpu");
+    spdlog::info("preprocessor backend: {}", cfg.preprocessor_backend);
 
     // 1순위: 통째로 덮어쓰기
     std::string full = get_env("PIPELINE_STR", "");

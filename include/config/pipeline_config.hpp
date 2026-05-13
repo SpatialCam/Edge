@@ -9,6 +9,7 @@ struct PipelineConfig
     int width;
     int height;
     int fps;
+    std::string preprocessor_backend;   // "cpu" | "cuda" | "vic"
 
     static PipelineConfig from_env();
 };
