@@ -1,6 +1,10 @@
 #include "preprocess/preprocessor_factory.hpp"
 #include "preprocess/cpu/cpu_preprocessor.hpp"
 
+#ifdef USE_CUDA
+    #include "preprocess/cuda/cuda_preprocessor.hpp"
+#endif
+
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <cctype>
@@ -23,10 +27,7 @@ namespace edge::preprocess {
 
 #ifdef USE_CUDA
         if (b == "cuda"){
-            // TODO: CudaPreprocessor 구현 후 활성화
-            // return std::make_unique<Cuda>preprocessor>();
-            spdlog::warn("PreprocessorFactory: 'cuda' backend not yey implemented");
-            return nullptr;
+            return std::make_unique<CudaPreprocessor>();
         }
 #else
         if (b=="cuda") {
