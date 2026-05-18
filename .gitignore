@@ -24,6 +24,14 @@ Thumbs.db
 __pycache__/
 *.pyc
 
+# Python virtual environments (model export tools)
+tools/*/venv/
+tools/*/__pycache__/
+tools/*/*.pyc
+
+# Model artifacts (ONNX, TRT engines)
+models/
+
 # Logs
 *.log
 logs/
