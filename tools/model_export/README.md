@@ -36,3 +36,22 @@ Output: `../../models/yolov11n.onnx`
 | Input    | `images`  shape `[1, 3, 640, 640]`     |
 | Output   | `output0` shape `[1, 84, 8400]`        |
 | Size     | ~10 MB                                 |
+
+## TensorRT engine build
+
+After exporting ONNX, build a TensorRT FP16 engine:
+
+```bash
+./tools/model_export/build_trt_engine.sh
+```
+
+Output: `models/yolov11n.fp16.engine` (~7 MB)
+
+The engine is GPU-architecture-specific — rebuild required on Jetson.
+
+### Verified benchmarks
+
+| Device       | Throughput | GPU latency (median) |
+|--------------|------------|----------------------|
+| MX450 (sm_75)| 134.7 qps  | 6.84 ms              |
+| Jetson Orin  | TBD        | TBD                  |
