@@ -6,12 +6,11 @@ option(USE_VIC "Build VIC preprocessor (Jetson only)" OFF)
 
 # 언어 설정 — CUDA는 옵션이 켜졌을 때만
 if(USE_CUDA)
+    # project() 호출 전에 박아야 자동 기본값(52) 설정을 막을 수 있음
+    set(CMAKE_CUDA_ARCHITECTURES 75 86 87)
     project(edge_capture LANGUAGES CXX CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-        set(CMAKE_CUDA_ARCHITECTURES 75 86 87)
-    endif()
 else()
     project(edge_capture LANGUAGES CXX)
 endif()
@@ -29,6 +28,15 @@ find_package(spdlog REQUIRED)
 
 if(USE_CUDA)
     find_package(CUDAToolkit REQUIRED)
+    # TensorRT (apt deb install — find_package 공식 지원 없음)
+    find_path(TRT_INCLUDE_DIR NvInfer.h
+        HINTS /usr/include/x86_64-linux-gnu
+        REQUIRED
+    )
+    find_library(TRT_NVINFER nvinfer
+        HINTS /usr/lib/x86_64-linux-gnu
+        REQUIRED
+    )
 endif()
 
 # ===== 소스 수집 =====
@@ -50,6 +58,7 @@ if(USE_CUDA)
      list(APPEND EDGE_SOURCES
          src/preprocess/cuda/cuda_preprocessor.cpp
          src/preprocess/kernels/normalize.cu
+         src/inference/trt_yolo_engine.cpp
      )
 endif()
 
@@ -74,11 +83,15 @@ target_link_libraries(edge_capture PRIVATE
 )
 
 if(USE_CUDA)
+    target_link_directories(edge_capture PRIVATE
+        ${TRT_INCLUDE_DIR}
+    )
     target_link_libraries(edge_capture PRIVATE
             CUDA::cudart
             CUDA::nppc
             CUDA::nppig
             CUDA::nppidei
+            ${TRT_NVINFER}
     )
 endif()
 
@@ -88,6 +101,8 @@ message(STATUS "Build configuration:")
 message(STATUS "  USE_CUDA: ${USE_CUDA}")
 message(STATUS "  USE_VIC:  ${USE_VIC}")
 if(USE_CUDA)
-    message(STATUS "  CUDA arch: ${CMAKE_CUDA_ARCHITECTURES}")
+    message(STATUS "  CUDA arch:       ${CMAKE_CUDA_ARCHITECTURES}")
+    message(STATUS "  TensorRT lib:    ${TRT_NVINFER}")
+    message(STATUS "  TensorRT inc:    ${TRT_INCLUDE_DIR}")
 endif()
 message(STATUS "================================")
