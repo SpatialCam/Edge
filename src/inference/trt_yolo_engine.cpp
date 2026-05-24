@@ -3,7 +3,9 @@
 #include <NvInfer.h>
 #include <spdlog/spdlog.h>
 
+#include <fstream>
 #include <stdexcept>
+#include <vector>
 
 namespace edge::inference {
 namespace {
@@ -37,14 +39,119 @@ namespace {
             }
         }
     };
+
+    /**
+     * 디스크의 engine 파일을 바이트 버퍼로 읽음
+     * @param path engine 파일 경로
+     * @return 파일 내용 전체 (바이너리)
+     * @throws std::runtime_error 파일 열기 실패
+     */
+    std::vector<char> readEngineFile(const std::string& path) {
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        if (!file) {
+            throw std::runtime_error("TrtYoloEngine: cannot open engine file: " + path);
+        }
+
+        const std::streamsize size = file.tellg();
+        file.seekg(0, std::ios::beg);
+
+        std::vector<char> buffer(size);
+        if (!file.read(buffer.data(), size)) {
+            throw std::runtime_error("TrtYoloEngine: failed to read engine file" + path);
+        }
+        return buffer;
+    }
 }
 
 TrtYoloEngine::TrtYoloEngine(const std::string& engine_path) {
+    spdlog::info("TrtYoloEngine: loading engine from {}", engine_path);
 
+    const std::vector<char> engine_data = readEngineFile(engine_path);
+    spdlog::debug("TrtYoloEngine: engine file size = {} bytes", engine_data.size());
+
+    // logger 생성 - runtime 보다 오래 살아야 하므로 멤버로 보관
+    logger_ = std::make_unique<TrtLogger>();
+
+    // IRuntime 생성 - 직렬화 엔진을 역직렬화하는 진입점
+    runtime_.reset(nvinfer1::createInferRuntime(*logger_));
+    if (!runtime_) {
+        throw std::runtime_error("TrtYoloEngine: failed to create Iruntime");
+    }
+
+    // ICudaEngine 역직렬화 - 모델 본체. weight + 최적화된 kernel 포함
+    engine_.reset(runtime_->deserializeCudaEngine(
+        engine_data.data(), engine_data.size()));
+    if (!engine_) {
+        throw std::runtime_error("TrtYoloEngine: failed to deserialize engine. "
+            "GPU architecture mismatch? Engine must be built on this device.");
+    }
+
+    // IExecutionContext 생성 - 실제 추론 실행 단위
+    context_.reset(engine_->createExecutionContext());
+    if (!context_) {
+        throw std::runtime_error("TrtYoloEngine: failed to create execution context");
+    }
+
+    spdlog::info("TrtYoloEngine: engine loaded successfully "
+                 "(input={} bytes, output={} bytes)",
+                 inputSizeBytes(), outputSizeBytes());
+
+    // ===== 바인딩 검증: 엔진이 기대한 입출력 텐서를 갖는지 확인 =====
+    // ONNX 재export 나 잘못된 engine 으로 인한 불일치를 생성 시점에 차단한다.
+    const int num_io = engine_->getNbIOTensors();
+    if (num_io != 2) {
+        throw std::runtime_error(
+            "TrtYoloEngine: expected 2 IO tensors, got " +
+            std::to_string(num_io));
+    }
+
+    bool has_input = false;
+    bool has_output = false;
+    for (int i = 0; i < num_io; ++i) {
+        const char* name = engine_->getIOTensorName(i);
+        const nvinfer1::Dims dims = engine_->getTensorShape(name);
+        const bool is_input =
+            engine_->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT;
+
+        std::string shape_str = "[";
+        for (int d = 0; d < dims.nbDims; ++d) {
+            shape_str += std::to_string(dims.d[d]);
+            if (d < dims.nbDims - 1) shape_str += ", ";
+        }
+        shape_str += "]";
+        spdlog::debug("TrtYoloEngine: tensor[{}] '{}' {} shape={}",
+                      i, name, is_input ? "INPUT" : "OUTPUT", shape_str);
+
+        if (is_input && std::string(name) == "images")  has_input = true;
+        if (!is_input && std::string(name) == "output0") has_output = true;
+    }
+
+    if (!has_input) {
+        throw std::runtime_error(
+            "TrtYoloEngine: input tensor 'images' not found in engine");
+    }
+    if (!has_output) {
+        throw std::runtime_error(
+            "TrtYoloEngine: output tensor 'output0' not found in engine");
+    }
+    // ===== 검증 끝 =====
 }
 
 TrtYoloEngine::~TrtYoloEngine() = default;
 
 void TrtYoloEngine::infer(const void* d_input, void* d_output, cudaStream_t stream) {
+    if (!context_->setTensorAddress("images", const_cast<void*>(d_input))) {
+        throw std::runtime_error("TrtYoloEngine::infer: failed to bind input 'images'");
+    }
+    if (!context_->setTensorAddress("output0", d_output)) {
+        throw std::runtime_error("TrtYoloEngine::infer: failed to bind output 'output0'");
+    }
+
+    // 추론을 stream에 큐잉
+    // enqueueV3는 stream에 작업만 등록하고 즉시 반환
+    // GPU 작업 완료를 기다리지 않음 - 호출자가 cudaStreamSynchronize 책임
+    if (!context_->enqueueV3(stream)) {
+        throw std::runtime_error("TrtYoloEngine::infer: enqueueV3 failed");
+    }
 }
 }

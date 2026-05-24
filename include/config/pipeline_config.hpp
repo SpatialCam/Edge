@@ -10,6 +10,7 @@ struct PipelineConfig
     int height;
     int fps;
     std::string preprocessor_backend;   // "cpu" | "cuda" | "vic"
+    std::string yolo_engine_path;
 
     static PipelineConfig from_env();
 };

@@ -7,6 +7,8 @@
 #include "common/frame_handle.hpp"
 #include "preprocess/i_preprocessor.hpp"
 #include "preprocess/preprocessor_factory.hpp"
+#include "inference/inference_pipeline.hpp"
+#include "inference/detection.hpp"
 
 #include <opencv2/opencv.hpp>
 #include <atomic>
@@ -19,7 +21,7 @@
 using namespace edge;
 
 std::atomic<bool> g_running{true};
-void on_signal(int) {g_running.store(false);}
+void on_signal(int) { g_running.store(false); }
 
 int main() {
     common::load_dotenv();
@@ -40,12 +42,26 @@ int main() {
         return 1;
     }
 
-    preprocess::PreprocessorConfig pp_cfg{};   // 기본값 (yolo=640, depth=518)
+    preprocess::PreprocessorConfig pp_cfg{}; // 기본값 (yolo=640, depth=518)
     if (!preprocessor->init(pp_cfg)) {
         spdlog::error("Preprocessor init failed");
         return 1;
     }
     spdlog::info("Preprocessor ready: {}", preprocessor->name());
+
+    // ----------------------------------------------
+    // 1.5. InferencePipeline 생성 (engine 로드)
+    // ----------------------------------------------
+    std::unique_ptr<inference::InferencePipeline> pipeline;
+    try {
+        pipeline = std::make_unique<inference::InferencePipeline>(
+            cfg.yolo_engine_path);
+    }
+    catch (const std::exception& e) {
+        spdlog::error("Failed to create inference pipeline: {}", e.what());
+        return 1;
+    }
+    spdlog::info("Inference pipeline ready");
 
     // ----------------------------------------------
     // 2. 큐 두 개
@@ -61,6 +77,11 @@ int main() {
     common::BoundedQueue<preprocess::PreprocessorOutput> output_queue(
         1,
         common::BoundedQueue<preprocess::PreprocessorOutput>::DropPolicy::DropOldest);
+
+    // detection_queue: inference -> display
+    common::BoundedQueue<inference::InferenceOutput> detection_queue(
+        2,
+        common::BoundedQueue<inference::InferenceOutput>::DropPolicy::DropOldest);
 
     // ----------------------------------------------
     // 3. preprocess worker
@@ -84,26 +105,55 @@ int main() {
                 spdlog::info("preprocessed={}, fps={:.2f}, "
                              "frame_queue={}, output_queue={}, "
                              "drop_frame={}, drop_output={}",
-                             preprocessed, preprocessed/sec,
+                             preprocessed, preprocessed / sec,
                              frame_queue.size(), output_queue.size(),
                              frame_queue.dropped(), output_queue.dropped());
             }
         });
 
     // ----------------------------------------------
-    // 4. display worker (텐서 메타데이터 로그)
+    // inference worker
+    // ----------------------------------------------
+    int inferred = 0;
+    common::Worker<preprocess::PreprocessorOutput> inference_worker(
+        "inference", output_queue,
+        [&](preprocess::PreprocessorOutput out) {
+            // 텐서 invalidate 전에 즉시 추론 (output_queue 크기 1 정책)
+            auto detections = pipeline->run(
+                out.yolo_tensor,
+                out.original_frame.cols, // 원본 가로
+                out.original_frame.rows); // 원본 세로
+
+            inference::InferenceOutput inf_out;
+            inf_out.frame = out.original_frame; // ref-count
+            inf_out.detections = std::move(detections);
+            inf_out.frame_id = out.frame_id;
+            inf_out.timestamp_ns = out.timestamp_ns;
+            detection_queue.push(std::move(inf_out));
+
+            if (++inferred % 30 == 0) {
+                spdlog::info("inferred={}, detections={}, "
+                             "output_queue={}, detection_queue={}",
+                             inferred, inf_out.detections.size(),
+                             output_queue.size(), detection_queue.size());
+            }
+        });
+
+    // ----------------------------------------------
+    // 4. display worker — 시각화는 ENABLE_VISUALIZATION 빌드에서만
     // ----------------------------------------------
     int displayed = 0;
-    common::Worker<preprocess::PreprocessorOutput> display_worker(
-        "display", output_queue,
-        [&](preprocess::PreprocessorOutput out) {
-            // 실제 텐서 데이터 읽기는 W3 추론 모듈의 일.
-            // 여기선 메타데이터만 로그로 흐름 검증.
+    common::Worker<inference::InferenceOutput> display_worker(
+        "display", detection_queue,
+        [&](inference::InferenceOutput inf_out) {
+#ifdef ENABLE_VISUALIZATION
+            inference::drawDetections(inf_out.frame, inf_out.detections);
+            cv::imshow("detections", inf_out.frame);
+            cv::waitKey(1);
+#endif
             if (++displayed % 30 == 0) {
-                spdlog::info("display: frame_id={}, ts_ns={}, "
-                             "yolo_tensor={}, depth_tensor={}",
-                             out.frame_id, out.timestamp_ns,
-                             (void*)out.yolo_tensor, (void*)out.depth_tensor);
+                spdlog::info("display: frame_id={}, detections={}",
+                             inf_out.frame_id, inf_out.detections.size());
             }
         });
 
@@ -119,6 +169,7 @@ int main() {
     // 6. 시작
     // ----------------------------------------------
     display_worker.start();
+    inference_worker.start();
     preprocess_worker.start();
     if (!grabber.start()) {
         spdlog::error("grabber start failed");
@@ -136,6 +187,7 @@ int main() {
     spdlog::info("shutting down");
     grabber.stop();
     preprocess_worker.stop();
+    inference_worker.stop();
     display_worker.stop();
 
     spdlog::info("totals: preprocessed={}, displayed={}, "

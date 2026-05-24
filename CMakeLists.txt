@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.18)
 # ===== 빌드 옵션 =====
 option(USE_CUDA "Build CUDA preprocessor" OFF)
 option(USE_VIC "Build VIC preprocessor (Jetson only)" OFF)
+option(ENABLE_VISUALIZATION "Draw detections + imshow (debug/dev only)" OFF)
 
 # 언어 설정 — CUDA는 옵션이 켜졌을 때만
 if(USE_CUDA)
@@ -53,18 +54,29 @@ set(EDGE_SOURCES
      src/preprocess/cpu/cpu_preprocessor.cpp
  )
 
+# inference 모듈 (후처리 — CUDA 무관, OpenCV만)
+list(APPEND EDGE_SOURCES
+    src/inference/detection.cpp
+)
+
 if(USE_CUDA)
     add_compile_definitions(USE_CUDA)
      list(APPEND EDGE_SOURCES
          src/preprocess/cuda/cuda_preprocessor.cpp
          src/preprocess/kernels/normalize.cu
          src/inference/trt_yolo_engine.cpp
+         src/inference/inference_pipeline.cpp
      )
 endif()
 
 if(USE_VIC)
     add_compile_definitions(USE_VIC)
 endif()
+
+if(ENABLE_VISUALIZATION)
+    add_compile_definitions(ENABLE_VISUALIZATION)
+    message(STATUS " VISUALIZATION: ON (debug build)")
+endif ()
 
 # ===== 타겟 =====
 add_executable(edge_capture ${EDGE_SOURCES})
@@ -100,6 +112,7 @@ message(STATUS "================================")
 message(STATUS "Build configuration:")
 message(STATUS "  USE_CUDA: ${USE_CUDA}")
 message(STATUS "  USE_VIC:  ${USE_VIC}")
+message(STATUS "  VISUALIZATION: ${ENABLE_VISUALIZATION}")   # ← 추가
 if(USE_CUDA)
     message(STATUS "  CUDA arch:       ${CMAKE_CUDA_ARCHITECTURES}")
     message(STATUS "  TensorRT lib:    ${TRT_NVINFER}")

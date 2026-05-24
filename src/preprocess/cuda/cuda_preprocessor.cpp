@@ -298,6 +298,7 @@ return false;                                             \
         out.depth_tensor  = depth_output_buffer_;
         out.frame_id      = in.frame_id;
         out.timestamp_ns  = in.timestamp_ns;
+        out.original_frame = in.cpu_mat;
 
         return true;
     }
