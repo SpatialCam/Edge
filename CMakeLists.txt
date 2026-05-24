@@ -53,6 +53,11 @@ set(EDGE_SOURCES
      src/preprocess/cpu/cpu_preprocessor.cpp
  )
 
+# inference 모듈 (후처리 — CUDA 무관, OpenCV만)
+list(APPEND EDGE_SOURCES
+    src/inference/detection.cpp
+)
+
 if(USE_CUDA)
     add_compile_definitions(USE_CUDA)
      list(APPEND EDGE_SOURCES
