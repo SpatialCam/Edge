@@ -50,4 +50,17 @@ namespace edge::inference {
         int orig_height,
         float conf_thresh = 0.25f,
         float nms_thresh = 0.45f);
+
+    /**
+     * Detection 리스트를 프레임 위에 그림
+     *
+     * 각 탐지마다:
+     *  - 클래스별 색상의 bounding box
+     *  - "클래스명 NN%" 라벨
+     *
+     * @param frame         그릴 대상 프레임
+     * @param detections    원본 좌표계의 탐지 리스트
+     */
+    void drawDetections(cv::Mat& frame,
+                        const std::vector<Detection>& detections);
 }

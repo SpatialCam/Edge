@@ -2,9 +2,12 @@
 #include "inference/trt_yolo_engine.hpp"
 
 #include <opencv2/dnn.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <vector>
+#include <string>
+
 
 namespace edge::inference {
     namespace {
@@ -12,6 +15,38 @@ namespace edge::inference {
         constexpr int NUM_ANCHORS = TrtYoloEngine::OUTPUT_ANCHORS;
         constexpr int MODEL_W = TrtYoloEngine::INPUT_W;
         constexpr int MODEL_H = TrtYoloEngine::INPUT_H;
+
+        // COCO 80 클래스 이름. class_id 인덱스로 접근.
+        const std::vector<std::string> COCO_NAMES = {
+            "person", "bicycle", "car", "motorcycle", "airplane", "bus",
+            "train", "truck", "boat", "traffic light", "fire hydrant",
+            "stop sign", "parking meter", "bench", "bird", "cat", "dog",
+            "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe",
+            "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee",
+            "skis", "snowboard", "sports ball", "kite", "baseball bat",
+            "baseball glove", "skateboard", "surfboard", "tennis racket",
+            "bottle", "wine glass", "cup", "fork", "knife", "spoon", "bowl",
+            "banana", "apple", "sandwich", "orange", "broccoli", "carrot",
+            "hot dog", "pizza", "donut", "cake", "chair", "couch",
+            "potted plant", "bed", "dining table", "toilet", "tv", "laptop",
+            "mouse", "remote", "keyboard", "cell phone", "microwave", "oven",
+            "toaster", "sink", "refrigerator", "book", "clock", "vase",
+            "scissors", "teddy bear", "hair drier", "toothbrush"
+        };
+
+        /**
+         * 클래스 ID 로부터 안정적인 색상을 생성한다.
+         * 같은 클래스는 항상 같은 색 (HSV hue 를 class_id 로 분산).
+         */
+        cv::Scalar colorForClass(int class_id) {
+            // hue 를 0~179 (OpenCV HSV 범위) 에 분산
+            const int hue = (class_id * 17) % 180;
+            cv::Mat hsv(1, 1, CV_8UC3, cv::Scalar(hue, 200, 255));
+            cv::Mat bgr;
+            cv::cvtColor(hsv, bgr, cv::COLOR_HSV2BGR);
+            const cv::Vec3b c = bgr.at<cv::Vec3b>(0, 0);
+            return cv::Scalar(c[0], c[1], c[2]);
+        }
 
         /**
          * 모델 입력 좌표를 원본 영상 좌표로 역변환한다.
@@ -117,5 +152,42 @@ namespace edge::inference {
         }
 
         return detections;
+    }
+
+    void drawDetections(cv::Mat& frame, const std::vector<Detection>& detections) {
+        for (const Detection& detection : detections) {
+            const cv::Scalar color = colorForClass(detection.class_id);
+
+            // 1) bounding box
+            cv::rectangle(frame, detection.box, color, 2);
+
+            // 2) 라벨 텍스트 "클래스명 NN%"
+            const std::string name =
+                (detection.class_id >= 0 &&
+                    detection.class_id < static_cast<int>(COCO_NAMES.size()))
+            ? COCO_NAMES[detection.class_id]
+            :"unknown";
+            const int pct = static_cast<int>(detection.confidence * 100.0f);
+            const std::string label = name + " " + std::to_string(pct) + "%";
+
+            // 3) 라벨 배경 박스
+            int baseline = 0;
+            const cv::Size text_size = cv::getTextSize(
+                label, cv::FONT_HERSHEY_SIMPLEX, 0.5, 1, &baseline);
+            const int top = std::max(detection.box.y, text_size.height + 4);
+            cv::rectangle(
+                frame,
+                cv::Point(detection.box.x, top - text_size.height -4),
+                cv::Point(detection.box.x, top + text_size.width + 4),
+                color,
+                cv::FILLED);
+
+            // 4) 라벨 텍스트 (배경 위에 흰색)
+            cv::putText(
+                frame, label,
+                cv::Point(detection.box.x, top -4),
+                cv::FONT_HERSHEY_SIMPLEX, 0.5,
+                cv::Scalar(255, 255, 255),1);
+        }
     }
 }
