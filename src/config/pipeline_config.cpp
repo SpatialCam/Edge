@@ -82,7 +82,7 @@ std::string tail_for(const std::string& kind, int w, int h, int fps) {
     // 공통 appsink 설정
     oss << " ! appsink name=sink"
         << " emit-signals=true"
-        << " sync=false"
+        << " sync=" << (kind == "file" ? "true" : "false")
         << " max-buffers=2"
         << " drop=true";
 
@@ -96,6 +96,7 @@ PipelineConfig PipelineConfig::from_env() {
     cfg.width  = get_env_int("FRAME_WIDTH",  1280);
     cfg.height = get_env_int("FRAME_HEIGHT", 720);
     cfg.fps    = get_env_int("FRAME_FPS",    30);
+    cfg.yolo_engine_path = get_env("YOLO_ENGINE_PATH", "models/yolov11n.fp16.engine");
     cfg.preprocessor_backend = get_env("PREPROCESSOR_BACKEND", "cpu");
     spdlog::info("preprocessor backend: {}", cfg.preprocessor_backend);
 

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "common/frame_handle.hpp"
+
+#include <opencv2/core.hpp>
+
 #include <cstdint>
 
 namespace edge::preprocess {
@@ -40,6 +43,8 @@ namespace edge::preprocess {
     struct PreprocessorOutput {
         float* yolo_tensor = nullptr;
         float* depth_tensor = nullptr;
+
+        cv::Mat original_frame; // 원본 프레임. 박스 대상 + 이벤트 저장용
 
         int frame_id = -1;
         std::uint64_t timestamp_ns = 0;

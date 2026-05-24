@@ -3,6 +3,7 @@
 #include <opencv2/core.hpp>
 
 #include <vector>
+#include <cstdint>
 
 namespace edge::inference {
     /**
@@ -15,6 +16,16 @@ namespace edge::inference {
         cv::Rect box; // 원본 영상 좌표계의 bounding box
         float confidence; //신뢰도
         int class_id; //COCO 클래스 인덱스 (0~79)
+    };
+
+    /**
+     * 추론 결과 + 원본 프레임. inference worker -> display worker 전달용
+     */
+    struct InferenceOutput {
+        cv::Mat frame;
+        std::vector<Detection> detections;
+        int frame_id = -1;
+        std::uint64_t timestamp_ns = 0;
     };
 
     /**
@@ -49,7 +60,7 @@ namespace edge::inference {
         int orig_width,
         int orig_height,
         float conf_thresh = 0.25f,
-        float nms_thresh = 0.45f);
+        float nms_thresh = 0.4f);
 
     /**
      * Detection 리스트를 프레임 위에 그림
