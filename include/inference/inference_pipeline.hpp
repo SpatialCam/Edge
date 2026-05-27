@@ -38,7 +38,8 @@ namespace edge::inference {
          * @param engine_path TRT engine 파일 경로
          * @throws std::runtime_error engine 로드  또는 자원 할당 실패
          */
-        explicit InferencePipeline(const std::string& engine_path);
+        explicit InferencePipeline(const std::string& engine_path,
+            float conf_thresh = 0.3f, float nms_thresh = 0.3f);
 
         ~InferencePipeline();
 
@@ -55,6 +56,7 @@ namespace edge::inference {
          * @return 원폰 좌표계의 Detection 리스트
          */
         std::vector<Detection> run(const float* d_input,
+            float scale, int pad_x, int pad_y,
             int orig_width,
             int orig_height);
 
@@ -63,5 +65,7 @@ namespace edge::inference {
         void* d_output_ = nullptr;          // GPU 출력 버퍼
         std::vector<float> host_output_;    // D2H 복사 대상
         cudaStream_t stream_ = nullptr;
+        float conf_thresh_;
+    float nms_thresh_;
     };
 }

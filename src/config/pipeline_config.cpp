@@ -21,6 +21,11 @@ int get_env_int(const char* key, int fallback)
     try{return std::stoi(v);} catch (...){ return fallback;}
 }
 
+float get_env_float(const char* key, float fallback) {
+    const char* v = std::getenv(key);
+    if (!v || !*v) return fallback;
+    try{return std::stof(v);} catch (...){ return fallback;}
+}
 // source 엘리먼트만 골라주는 함수
 std::string source_for(const std::string& kind) {
     if (kind == "webcam_linux") {
@@ -98,6 +103,10 @@ PipelineConfig PipelineConfig::from_env() {
     cfg.fps    = get_env_int("FRAME_FPS",    30);
     cfg.yolo_engine_path = get_env("YOLO_ENGINE_PATH", "models/yolov11n.fp16.engine");
     cfg.preprocessor_backend = get_env("PREPROCESSOR_BACKEND", "cpu");
+    cfg.yolo_conf_thresh = get_env_float("YOLO_CONF_THRESH", 0.3f);
+    cfg.yolo_nms_thresh = get_env_float("YOLO_NMS_THRESH", 0.3f);
+    spdlog::info("YOLO thresholds: conf={}, nms={}",
+             cfg.yolo_conf_thresh, cfg.yolo_nms_thresh);
     spdlog::info("preprocessor backend: {}", cfg.preprocessor_backend);
 
     // 1순위: 통째로 덮어쓰기

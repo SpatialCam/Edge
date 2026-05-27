@@ -49,34 +49,60 @@ namespace edge::inference {
         }
 
         /**
-         * 모델 입력 좌표를 원본 영상 좌표로 역변환한다.
-         *
-         * 현재 전처리는 단순 resize (종횡비 왜곡) 이르므로 x, y 독립 scale
-         * letterbox 전환 시 이 함수만 패딩 고려 버전으로 교체
-         * @return 원본 영상 좌표계의 cv::Rect (정수)
-         */
-
+        * 모델 입력(letterbox된 640x640) 좌표를 원본 영상 좌표로 역변환한다.
+        *
+        * letterbox 정변환:  원본 → ×scale → +pad → 모델 좌표
+        * 역변환:            모델 좌표 → -pad → ÷scale → 원본
+        *
+        * @return 원본 영상 좌표계의 cv::Rect (정수, 화면 범위로 clamp)
+        */
         cv::Rect scaleToOriginal(float cx, float cy, float w, float h,
-                                 int orig_width, int orig_height) {
-            const float sx = static_cast<float>(orig_width) / MODEL_W;
-            const float sy = static_cast<float>(orig_height) / MODEL_H;
+                                float scale, int pad_x, int pad_y,
+                                int orig_width, int orig_height) {
+            // 중심(cx,cy)+크기(w,h) → 모델 좌표계 좌상단/우하단
+            float x1 = cx - w / 2.0f;
+            float y1 = cy - h / 2.0f;
+            float x2 = cx + w / 2.0f;
+            float y2 = cy + h / 2.0f;
 
-            // 중심좌표(cx,cy) + 크기(w,h) → 좌상단 모서리(x,y) + 크기
-            // 동시에 원본 스케일로 환산
-            const float x = (cx - w / 2.0f) * sx;
-            const float y = (cy - h / 2.0f) * sy;
-            const float bw = w * sx;
-            const float bh = h * sy;
+            // letterbox 역변환: 패딩 빼고 scale 나눔
+            x1 = (x1 - pad_x) / scale;
+            y1 = (y1 - pad_y) / scale;
+            x2 = (x2 - pad_x) / scale;
+            y2 = (y2 - pad_y) / scale;
+
+            // 원본 화면 범위로 clamp (박스가 경계 넘지 않도록)
+            x1 = std::max(0.0f, std::min(x1, static_cast<float>(orig_width)));
+            y1 = std::max(0.0f, std::min(y1, static_cast<float>(orig_height)));
+            x2 = std::max(0.0f, std::min(x2, static_cast<float>(orig_width)));
+            y2 = std::max(0.0f, std::min(y2, static_cast<float>(orig_height)));
 
             return cv::Rect(
-                static_cast<int>(x),
-                static_cast<int>(y),
-                static_cast<int>(bw),
-                static_cast<int>(bh));
+                static_cast<int>(x1),
+                static_cast<int>(y1),
+                static_cast<int>(x2-x1),
+                static_cast<int>(y2-y1));
         }
     }
 
-    std::vector<Detection> postprocessYolo(const float* output, int orig_width, int orig_height, float conf_thresh,
+    /**
+     * YOLOv11 raw 출력을 파싱하고 NMS 를 적용해 최종 탐지 리스트를 만든다.
+     *
+     * 좌표 역변환 (letterbox):
+     *   모델 입력 좌표 → 패딩 제거 → scale 나눔 → 원본 좌표
+     *   x_orig = (x_model - pad_x) / scale
+     *
+     * @param output      추론 출력 (host memory, 84*8400 floats)
+     * @param scale       letterbox 축소 비율 (전처리에서 계산)
+     * @param pad_x       letterbox 좌우 패딩
+     * @param pad_y       letterbox 상하 패딩
+     * @param orig_width  원본 영상 가로 (박스 clamp 용)
+     * @param orig_height 원본 영상 세로
+     * @param conf_thresh 신뢰도 임계치 (기본 0.25)
+     * @param nms_thresh  NMS IoU 임계치 (기본 0.45)
+     * @return 원본 좌표계의 최종 탐지 리스트
+     */
+    std::vector<Detection> postprocessYolo(const float* output, float scale, int pad_x, int pad_y, int orig_width, int orig_height, float conf_thresh,
                                            float nms_thresh) {
         // NMS 함수에 넘길 평행 배열들
         std::vector<cv::Rect> boxes; // 박스
@@ -106,7 +132,8 @@ namespace edge::inference {
             const float w = output[2 * NUM_ANCHORS + i];
             const float h = output[3 * NUM_ANCHORS + i];
 
-            boxes.push_back(scaleToOriginal(cx, cy, w, h, orig_width, orig_height));
+            boxes.push_back(scaleToOriginal(cx, cy, w, h,
+                scale, pad_x, pad_y, orig_width, orig_height));
             scores.push_back(max_score);
             class_ids.push_back(best_class);
         }

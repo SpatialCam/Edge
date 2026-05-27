@@ -55,7 +55,9 @@ int main() {
     std::unique_ptr<inference::InferencePipeline> pipeline;
     try {
         pipeline = std::make_unique<inference::InferencePipeline>(
-            cfg.yolo_engine_path);
+            cfg.yolo_engine_path,
+            cfg.yolo_conf_thresh,
+            cfg.yolo_nms_thresh);
     }
     catch (const std::exception& e) {
         spdlog::error("Failed to create inference pipeline: {}", e.what());
@@ -121,6 +123,9 @@ int main() {
             // 텐서 invalidate 전에 즉시 추론 (output_queue 크기 1 정책)
             auto detections = pipeline->run(
                 out.yolo_tensor,
+                out.yolo_scale,
+                out.yolo_pad_x,
+                out.yolo_pad_y,
                 out.original_frame.cols, // 원본 가로
                 out.original_frame.rows); // 원본 세로
 
