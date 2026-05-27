@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """
-W4-A 검증: export 된 ONNX 의 입출력 shape 가 정적 518 인지 확인.
-TRT 변환 전에 여기서 걸러야 W4-B 에서 안 헤맴.
+export 된 ONNX 의 입출력 shape 가 정적 518 인지 확인.
 """
 import argparse
 import os

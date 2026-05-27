@@ -4,7 +4,7 @@ W4-A: Depth Anything V2 (Small / vits) -> ONNX export
 
 - 입력 고정: 1 x 3 x 518 x 518  (정적 shape, TRT 정적 엔진용)
 - 출력: 1 x 518 x 518 depth map (inverse depth: 값이 클수록 가까움)
-- dynamic_axes 없음 (W3 YOLO의 dynamic=False 와 동일한 결정)
+- dynamic_axes 없음 (YOLO의 dynamic=False 와 동일한 결정)
 
 전제:
   - Depth-Anything-V2 레포가 clone 되어 있고 PYTHONPATH 또는 sys.path 에 있음
