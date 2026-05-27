@@ -11,6 +11,8 @@ struct PipelineConfig
     int fps;
     std::string preprocessor_backend;   // "cpu" | "cuda" | "vic"
     std::string yolo_engine_path;
+    float yolo_conf_thresh = 0.3f;
+    float yolo_nms_thresh = 0.3f;
 
     static PipelineConfig from_env();
 };

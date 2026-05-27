@@ -43,9 +43,10 @@ namespace edge::preprocess {
     struct PreprocessorOutput {
         float* yolo_tensor = nullptr;
         float* depth_tensor = nullptr;
-
         cv::Mat original_frame; // 원본 프레임. 박스 대상 + 이벤트 저장용
-
+        float yolo_scale;   // 축소 비율
+        int yolo_pad_x;     // 좌우 패팅
+        int yolo_pad_y;     // 상하 패딩
         int frame_id = -1;
         std::uint64_t timestamp_ns = 0;
     };

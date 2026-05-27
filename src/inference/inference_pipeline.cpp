@@ -5,8 +5,8 @@
 #include <stdexcept>
 
 namespace edge::inference {
-    InferencePipeline::InferencePipeline(const std::string& engine_path):engine_(engine_path) {
-
+    InferencePipeline::InferencePipeline(const std::string& engine_path, float conf_thresh, float nms_thresh)
+    : engine_(engine_path), conf_thresh_(conf_thresh), nms_thresh_(nms_thresh) {
         const std::size_t out_bytes = engine_.outputSizeBytes();
 
         if (cudaMalloc(&d_output_, out_bytes) != cudaSuccess) {
@@ -28,20 +28,22 @@ namespace edge::inference {
         if (d_output_) cudaFree(d_output_);
     }
 
-    std::vector<Detection> InferencePipeline::run(const float* d_input, int orig_width, int orig_height) {
-
-        engine_.infer(d_input,d_output_,stream_);
+    std::vector<Detection> InferencePipeline::run(const float* d_input,
+                                                  float scale, int pad_x, int pad_y, int orig_width, int orig_height) {
+        engine_.infer(d_input, d_output_, stream_);
 
         if (cudaStreamSynchronize(stream_) != cudaSuccess) {
             throw std::runtime_error("InferencePipeline::run: stream sync failed");
         }
 
         if (cudaMemcpy(host_output_.data(), d_output_,
-            engine_.outputSizeBytes(),
-            cudaMemcpyDeviceToHost) != cudaSuccess) {
+                       engine_.outputSizeBytes(),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) {
             throw std::runtime_error("InferencePipeline::run: D2H memcpy failed");
         }
 
-        return postprocessYolo(host_output_.data(), orig_width, orig_height);
+        return postprocessYolo(host_output_.data(),
+                               scale, pad_x, pad_y, orig_width, orig_height,
+                               conf_thresh_, nms_thresh_);
     }
 }

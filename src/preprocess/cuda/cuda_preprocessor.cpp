@@ -45,6 +45,33 @@ return false;                                             \
         constexpr int kInitialMaxWidth  = 1920;
         constexpr int kInitialMaxHeight = 1080;
 
+        constexpr Npp8u kPadValue = 114;
+
+        /**
+         * letterbox parameter calculation
+         *
+         * 원본을 정사각에 비율 유지로 넣을 때
+         *  - scale: 축소 비율 (가로 세로 동일)
+         *  - new_w, new_h: 축소 후 영상 크기
+         *  - pad_x, pad_y: 좌우/상하 패팅 (한쪽씩)
+         */
+        struct LetterboxParams {
+            float scale;
+            int new_w, new_h;
+            int pad_x, pad_y;
+        };
+
+        LetterboxParams computeLetterbox(int src_w, int src_h, int dst_size){
+            const float scale = std::min(static_cast<float>(dst_size) / src_w,
+            static_cast<float>(dst_size) / src_h);
+            const int new_w = static_cast<int>(scale * src_w);
+            const int new_h = static_cast<int>(scale * src_h);
+            const int pad_x = static_cast<int>(dst_size - new_w)/2;
+            const int pad_y = static_cast<int>(dst_size - new_h)/2;
+            return {scale, new_w, new_h,pad_x,pad_y};
+        }
+
+
     }
 
     CudaPreprocessor::~CudaPreprocessor() {
@@ -209,18 +236,27 @@ return false;                                             \
         const NppiRect src_roi = {0,0,in_w,in_h};
         const int src_step = in_w * 3;
 
-        // YOLO resize
+        // YOLO letterbox resize
+        LetterboxParams yolo_lb = computeLetterbox(in_w,in_h, config_.yolo_size);
+
         {
-            const NppiSize dst_size ={config_.yolo_size, config_.yolo_size};
-            const NppiRect dst_roi = {0,0, config_.yolo_size, config_.yolo_size};
             const int dst_step = config_.yolo_size * 3;
+            // 출력 버퍼 전체를 패팅으로 채우기
+            const NppiSize full_size ={config_.yolo_size, config_.yolo_size};
+            const Npp8u pad_bgr[3] = {kPadValue, kPadValue, kPadValue};
+            NPP_CHECK(nppiSet_8u_C3R(pad_bgr, yolo_resized_rgb_buffer_, dst_step, full_size));
+
+            // 비율 유지 축소
+            const NppiSize dst_size_full = {config_.yolo_size, config_.yolo_size};
+            const NppiRect dst_roi = {yolo_lb.pad_x,yolo_lb.pad_y,
+                yolo_lb.new_w, yolo_lb.new_h};
 
             // 중간 버퍼를 임시로 BGR 저장소로 사용 (다음 단계에서 RGB로 덮어씀)
             NPP_CHECK(nppiResize_8u_C3R(
-                bgr_input_buffer_,        src_step,
-                src_size,                 src_roi,
+                bgr_input_buffer_,  src_step,
+                src_size,                src_roi,
                 yolo_resized_rgb_buffer_, dst_step,
-                dst_size,                 dst_roi,
+                dst_size_full,                 dst_roi,
                 NPPI_INTER_LINEAR));
         }
 
@@ -294,12 +330,14 @@ return false;                                             \
         // 향후 inference 모듈이 같은 stream 쓰면 sync 생략 가능.
         CUDA_CHECK(cudaStreamSynchronize(stream_));
 
-        out.yolo_tensor   = yolo_output_buffer_;
-        out.depth_tensor  = depth_output_buffer_;
-        out.frame_id      = in.frame_id;
-        out.timestamp_ns  = in.timestamp_ns;
-        out.original_frame = in.cpu_mat;
-
+        out.yolo_tensor     = yolo_output_buffer_;
+        out.depth_tensor    = depth_output_buffer_;
+        out.frame_id        = in.frame_id;
+        out.timestamp_ns    = in.timestamp_ns;
+        out.original_frame  = in.cpu_mat;
+        out.yolo_scale      = yolo_lb.scale;
+        out.yolo_pad_x      = yolo_lb.pad_x;
+        out.yolo_pad_y      = yolo_lb.pad_y;
         return true;
     }
 

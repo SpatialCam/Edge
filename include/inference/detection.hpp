@@ -57,10 +57,13 @@ namespace edge::inference {
      */
     std::vector<Detection> postprocessYolo(
         const float* output,
-        int orig_width,
+        float scale,
+        int pad_x,
+        int pad_y,
+        int orig_width, 
         int orig_height,
-        float conf_thresh = 0.25f,
-        float nms_thresh = 0.4f);
+        float conf_thresh = 0.3f,
+        float nms_thresh = 0.3f);
 
     /**
      * Detection 리스트를 프레임 위에 그림
