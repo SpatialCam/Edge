@@ -261,16 +261,24 @@ return false;                                             \
         }
 
         // Depth resize
+        LetterboxParams depth_lb = computeLetterbox(in_w,in_h, config_.depth_size);
         {
-            const NppiSize dst_size  = { config_.depth_size, config_.depth_size };
-            const NppiRect dst_roi   = { 0, 0, config_.depth_size, config_.depth_size };
-            const int dst_step       = config_.depth_size * 3;
+            const int dst_step = config_.depth_size * 3;
+            // 출력 버퍼 전체를 패딩(114)으로 채우기
+            const NppiSize full_size = {config_.depth_size, config_.depth_size};
+            const Npp8u pad_bgr[3] = {kPadValue, kPadValue, kPadValue};
+            NPP_CHECK(nppiSet_8u_C3R(pad_bgr, depth_resized_rgb_buffer_, dst_step, full_size));
+
+            // 비율 유지 축소 → 중앙(pad_x, pad_y) 배치
+            const NppiSize dst_size_full = {config_.depth_size, config_.depth_size};
+            const NppiRect dst_roi = {depth_lb.pad_x, depth_lb.pad_y,
+                depth_lb.new_w, depth_lb.new_h};
 
             NPP_CHECK(nppiResize_8u_C3R(
                 bgr_input_buffer_,         src_step,
                 src_size,                  src_roi,
                 depth_resized_rgb_buffer_, dst_step,
-                dst_size,                  dst_roi,
+                dst_size_full,             dst_roi,
                 NPPI_INTER_LINEAR));
         }
 
@@ -338,6 +346,9 @@ return false;                                             \
         out.yolo_scale      = yolo_lb.scale;
         out.yolo_pad_x      = yolo_lb.pad_x;
         out.yolo_pad_y      = yolo_lb.pad_y;
+        out.depth_scale     = depth_lb.scale;
+        out.depth_pad_x     = depth_lb.pad_x;
+        out.depth_pad_y     = depth_lb.pad_y;
         return true;
     }
 

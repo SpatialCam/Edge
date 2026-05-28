@@ -66,6 +66,8 @@ if(USE_CUDA)
          src/preprocess/kernels/normalize.cu
          src/inference/trt_yolo_engine.cpp
          src/inference/inference_pipeline.cpp
+         src/inference/trt_depth_engine.cpp
+         src/inference/depth_inference_pipeline.cpp
      )
 endif()
 
