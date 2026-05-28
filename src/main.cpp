@@ -8,6 +8,7 @@
 #include "preprocess/i_preprocessor.hpp"
 #include "preprocess/preprocessor_factory.hpp"
 #include "inference/inference_pipeline.hpp"
+#include "inference/depth_inference_pipeline.hpp"
 #include "inference/detection.hpp"
 
 #include <opencv2/opencv.hpp>
@@ -16,6 +17,7 @@
 #include <chrono>
 #include <thread>
 #include <spdlog/spdlog.h>
+
 
 // main.cpp는 진입점이라 using 허용
 using namespace edge;
@@ -64,6 +66,21 @@ int main() {
         return 1;
     }
     spdlog::info("Inference pipeline ready");
+
+    //
+    // ----------------------------------------------
+    // 1.6. DepthInferencePipeline 생성
+    // ----------------------------------------------
+    std::unique_ptr<inference::DepthInferencePipeline> depth_pipeline;
+    try {
+        // 불러오는 방식은 나중에 변경
+        const char* depth_engine_path = std::getenv("DEPTH_ENGINE_PATH");
+        depth_pipeline = std::make_unique<inference::DepthInferencePipeline>(depth_engine_path);
+    } catch (const std::exception& e) {
+        spdlog::error("Failed to create depth inference pipeline: {}", e.what());
+        return 1;
+    }
+    spdlog::info("Depth inference pipeline ready");
 
     // ----------------------------------------------
     // 2. 큐 두 개
@@ -128,10 +145,12 @@ int main() {
                 out.yolo_pad_y,
                 out.original_frame.cols, // 원본 가로
                 out.original_frame.rows); // 원본 세로
+            cv::Mat depth_map = depth_pipeline->run(out.depth_tensor);
 
             inference::InferenceOutput inf_out;
             inf_out.frame = out.original_frame; // ref-count
             inf_out.detections = std::move(detections);
+            inf_out.depth_map = std::move(depth_map);
             inf_out.frame_id = out.frame_id;
             inf_out.timestamp_ns = out.timestamp_ns;
             detection_queue.push(std::move(inf_out));
@@ -154,6 +173,14 @@ int main() {
 #ifdef ENABLE_VISUALIZATION
             inference::drawDetections(inf_out.frame, inf_out.detections);
             cv::imshow("detections", inf_out.frame);
+
+            if (!inf_out.depth_map.empty()) {
+                cv::Mat depth_u8, depth_color;
+                cv::normalize(inf_out.depth_map, depth_u8, 0, 255, cv::NORM_MINMAX, CV_8UC1);
+                cv::applyColorMap(depth_u8, depth_color, cv::COLORMAP_INFERNO);
+                cv::imshow("depth", depth_color);
+            }
+
             cv::waitKey(1);
 #endif
             if (++displayed % 30 == 0) {

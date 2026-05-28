@@ -24,6 +24,7 @@ namespace edge::inference {
     struct InferenceOutput {
         cv::Mat frame;
         std::vector<Detection> detections;
+        cv::Mat depth_map;
         int frame_id = -1;
         std::uint64_t timestamp_ns = 0;
     };

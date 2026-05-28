@@ -72,8 +72,8 @@ namespace edge::inference {
         TrtDepthEngine& operator=(TrtDepthEngine&&) = delete;
 
         void infer(const void* d_input, void* d_output, cudaStream_t stream) override;
-        std::size_t inputSizeBytes() const override;
-        std::size_t outputSizeBytes() const override;
+        std::size_t inputSizeBytes() const override {return INPUT_BYTES;};
+        std::size_t outputSizeBytes() const override {return OUTPUT_BYTES;};
 
     private:
         std::unique_ptr<nvinfer1::ILogger> logger_;

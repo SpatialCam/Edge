@@ -98,7 +98,7 @@ namespace edge::inference {
         }
 
         spdlog::info("TrtDepthEngine: engine loaded successfully"
-            "(input={} bytes, output={} bytes", inputSizeBytes(), outputSizeBytes());
+            "(input={} bytes, output={} bytes)", inputSizeBytes(), outputSizeBytes());
 
         // ===== 바인딩 검증: 엔진이 기대한 입출력 텐서를 갖는지 확인 =====
         // ONNX 재export 나 잘못된 engine 으로 인한 불일치를 생성 시점에 차단한다.
@@ -147,7 +147,7 @@ namespace edge::inference {
         if (!context_->setTensorAddress("input", const_cast<void*>(d_input))) {
             throw std::runtime_error("TrtDepthEngine::infer: failed to bind input 'input'");
         }
-        if (!context_->setTensorAddress("output", d_output)) {
+        if (!context_->setTensorAddress("depth", d_output)) {
             throw std::runtime_error("TrtDepthEngine::infer: failed to bind output 'depth'");
         }
 
@@ -157,11 +157,5 @@ namespace edge::inference {
         if (!context_->enqueueV3(stream)) {
             throw std::runtime_error("TrtDepthEngine::infer: enqueueV3 failed");
         }
-    }
-
-    std::size_t TrtDepthEngine::inputSizeBytes() const {
-    }
-
-    std::size_t TrtDepthEngine::outputSizeBytes() const {
     }
 }
