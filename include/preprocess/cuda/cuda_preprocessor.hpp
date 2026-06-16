@@ -44,13 +44,13 @@ namespace edge::preprocess {
         CudaPreprocessor(CudaPreprocessor&&) = delete;
         CudaPreprocessor& operator=(CudaPreprocessor&&) = delete;
 
-        bool init(const PreprocessorConfig& config) override;
+        bool init(const PreprocessTarget& target) override;
         bool supports(common::FrameType type) const override;
         bool process(const common::FrameHandle& in, PreprocessorOutput& out) override;
         const char* name() const override {return "cuda";}
 
     private:
-        PreprocessorConfig config_{};
+        PreprocessTarget target_{};
         bool initialized_ = false;
 
         // 입력 버퍼 (BGR uint8, GPU)
@@ -60,12 +60,10 @@ namespace edge::preprocess {
         int allocated_input_height_ = 0;
 
         // 중간 버퍼: resize + BGR->RGB 결과 (RGB uint8)
-        std::uint8_t* yolo_resized_rgb_buffer_ = nullptr;
-        std::uint8_t* depth_resized_rgb_buffer_ = nullptr;
+        std::uint8_t* resized_rgb_buffer_ = nullptr;
 
         // 최종 출력 버퍼 (RGB float, CHW)
-        float* yolo_output_buffer_ = nullptr;
-        float* depth_output_buffer_ = nullptr;
+        float* output_buffer_ = nullptr;
 
         // CUDA stream - 모든 비동기 작업을 이 stream에 투입
         cudaStream_t stream_ = nullptr;

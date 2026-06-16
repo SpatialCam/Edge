@@ -14,15 +14,10 @@ namespace edge::preprocess {
      * 각 백엔드(CPU/CUDA/VIC)가 동일하게 받음.
      * 모델 입력 크기와 normalize 파라미터를 외부에서 주입.
      */
-    struct PreprocessorConfig {
-        int yolo_size=640;
-        int depth_size=518;
-
-        float yolo_mean[3]={0.0f, 0.0f, 0.0f};
-        float yolo_std[3]={255.0f, 255.0f, 255.0f};
-
-        float depth_mean[3] = {123.675f, 116.28f, 103.53f};
-        float depth_std[3] = {58.395f, 57.12f, 57.375f};
+    struct PreprocessTarget {
+        int size;
+        float mean[3] = {0.0f, 0.0f, 0.0f};
+        float std[3] = {255.0f, 255.0f, 255.0f};
     };
 
     /**
@@ -41,18 +36,11 @@ namespace edge::preprocess {
      */
 
     struct PreprocessorOutput {
-        float* yolo_tensor = nullptr;
-        float* depth_tensor = nullptr;
+        float* tensor = nullptr;
         cv::Mat original_frame; // 원본 프레임. 박스 대상 + 이벤트 저장용
-
-        float yolo_scale = 1.0f;   // 축소 비율
-        int yolo_pad_x = 0;     // 좌우 패팅
-        int yolo_pad_y = 0;     // 상하 패딩
-
-        float depth_scale = 1.0f;   // 축소 비율
-        int depth_pad_x = 0;        // 좌우 패딩
-        int depth_pad_y = 0;        // 상하 패딩
-
+        float scale = 1.0f;   // 축소 비율
+        int pad_x = 0;     // 좌우 패팅
+        int pad_y = 0;     // 상하 패딩
         int frame_id = -1;
         std::uint64_t timestamp_ns = 0;
     };
@@ -74,7 +62,7 @@ namespace edge::preprocess {
 
         // 초기화. GPU 메모리 할당
         // 실패 시 false, 한 번만 호출
-        virtual bool init(const PreprocessorConfig& config) = 0;
+        virtual bool init(const PreprocessTarget& config) = 0;
 
 
         // 주어진 입력 타입을 처리할 수 있는지

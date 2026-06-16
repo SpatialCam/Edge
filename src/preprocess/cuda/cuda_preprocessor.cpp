@@ -83,36 +83,23 @@ return false;                                             \
             }
         }
 
-        if (yolo_resized_rgb_buffer_) {
-            cudaError_t err = cudaFree(yolo_resized_rgb_buffer_);
+        if (resized_rgb_buffer_) {
+            cudaError_t err = cudaFree(resized_rgb_buffer_);
             if (err != cudaSuccess) {
-                spdlog::warn("cudaFree(yolo_resized) failed: {}",
+                spdlog::warn("cudaFree(resized_rgb) failed: {}",
                     cudaGetErrorString(err));
             }
         }
 
-        if (depth_resized_rgb_buffer_) {
-            cudaError_t err = cudaFree(depth_resized_rgb_buffer_);
+
+        if (output_buffer_) {
+            cudaError_t err = cudaFree(output_buffer_);
             if (err != cudaSuccess) {
-                spdlog::warn("cudaFree(depth_resized) failed: {}",
-                    cudaGetErrorString(err));
+                spdlog::warn("cudaFree(output) failed: {}",
+                             cudaGetErrorString(err));
             }
         }
 
-        if (yolo_output_buffer_) {
-            cudaError_t err = cudaFree(yolo_output_buffer_);
-            if (err != cudaSuccess) {
-                spdlog::warn("cudaFree(yolo_output) failed: {}",
-                             cudaGetErrorString(err));
-            }
-        }
-        if (depth_output_buffer_) {
-            cudaError_t err = cudaFree(depth_output_buffer_);
-            if (err != cudaSuccess) {
-                spdlog::warn("cudaFree(depth_output) failed: {}",
-                             cudaGetErrorString(err));
-            }
-        }
         if (stream_) {
             cudaError_t err = cudaStreamDestroy(stream_);
             if (err != cudaSuccess) {
@@ -122,12 +109,12 @@ return false;                                             \
         }
     }
 
-    bool CudaPreprocessor::init(const PreprocessorConfig& config) {
+    bool CudaPreprocessor::init(const PreprocessTarget& target) {
         if (initialized_) {
             spdlog::warn("CudaPreprocessor::init called twice - ignored");
             return true;
         }
-        config_ = config;
+        target_ = target;
 
         // 1. CUDA stream 생성
         CUDA_CHECK(cudaStreamCreate(&stream_));
@@ -138,42 +125,30 @@ return false;                                             \
         }
 
         // 3. 중간 버퍼: resize + BGR -> RGB 결과
-        const std::size_t yolo_resized_bytes =
-            static_cast<std::size_t>(config_.yolo_size) * config_.yolo_size * 3;
-        const std::size_t depth_resized_bytes =
-            static_cast<std::size_t>(config_.depth_size) * config_.depth_size * 3;
-
-        CUDA_CHECK(cudaMalloc(&yolo_resized_rgb_buffer_, yolo_resized_bytes));
-        CUDA_CHECK(cudaMalloc(&depth_resized_rgb_buffer_, depth_resized_bytes));
+        const std::size_t resized_bytes =
+            static_cast<std::size_t>(target_.size) * target_.size * 3;
+        CUDA_CHECK(cudaMalloc(&resized_rgb_buffer_, resized_bytes));
 
         // 4. 출력 버퍼: CHW float
-
-        const std::size_t yolo_output_bytes =
-            3 * static_cast<std::size_t>(config_.yolo_size) * config_.yolo_size *
+        const std::size_t output_bytes =
+            3 * static_cast<std::size_t>(target_.size) * target_.size *
                 sizeof(float);
-        const std::size_t depth_output_bytes =
-            3 * static_cast<std::size_t>(config_.depth_size) * config_.depth_size *
-                sizeof(float);
-
-        CUDA_CHECK(cudaMalloc(&yolo_output_buffer_, yolo_output_bytes));
-        CUDA_CHECK(cudaMalloc(&depth_output_buffer_, depth_output_bytes));
+        CUDA_CHECK(cudaMalloc(&output_buffer_, output_bytes));
 
         const double total_mb = (
-            static_cast<std::size_t>(kInitialMaxWidth) * kInitialMaxHeight *3
-            +yolo_resized_bytes + depth_resized_bytes
-            +yolo_output_bytes + depth_output_bytes
+            static_cast<std::size_t>(kInitialMaxWidth) * kInitialMaxHeight * 3
+            +resized_bytes + output_bytes
             ) / 1024.0 / 1024.0;
 
         spdlog::info("CudaPreprocessor initialized: "
-                 "yolo={}x{}, depth={}x{}",
-                 config_.yolo_size, config_.yolo_size,
-                 config_.depth_size, config_.depth_size);
+                 "size={}x{}, ",
+                 target_.size, target_.size);
         spdlog::info("  GPU memory: total={:.2f}MB "
                      "(input={:.2f}MB, intermediate={:.2f}MB, output={:.2f}MB)",
                      total_mb,
                      (kInitialMaxWidth * kInitialMaxHeight * 3) / 1024.0 / 1024.0,
-                     (yolo_resized_bytes + depth_resized_bytes) / 1024.0 / 1024.0,
-                     (yolo_output_bytes  + depth_output_bytes)  / 1024.0 / 1024.0);
+                     resized_bytes / 1024.0 / 1024.0,
+                     output_bytes  / 1024.0 / 1024.0);
 
         initialized_ = true;
         return true;
@@ -223,7 +198,7 @@ return false;                                             \
             stream_));
 
         // ──────────────────────────────────────────────
-        // 2. NPP resize (BGR uint8) — yolo용 + depth용
+        // 2. NPP resize (BGR uint8)
         // ──────────────────────────────────────────────
         // NPP 좌표 타입:
         //   NppiSize: 이미지 크기 {width, height}
@@ -237,48 +212,25 @@ return false;                                             \
         const int src_step = in_w * 3;
 
         // YOLO letterbox resize
-        LetterboxParams yolo_lb = computeLetterbox(in_w,in_h, config_.yolo_size);
+        LetterboxParams lb = computeLetterbox(in_w,in_h, target_.size);
 
         {
-            const int dst_step = config_.yolo_size * 3;
+            const int dst_step = target_.size * 3;
             // 출력 버퍼 전체를 패팅으로 채우기
-            const NppiSize full_size ={config_.yolo_size, config_.yolo_size};
+            const NppiSize full_size ={target_.size, target_.size};
             const Npp8u pad_bgr[3] = {kPadValue, kPadValue, kPadValue};
-            NPP_CHECK(nppiSet_8u_C3R(pad_bgr, yolo_resized_rgb_buffer_, dst_step, full_size));
+            NPP_CHECK(nppiSet_8u_C3R(pad_bgr, resized_rgb_buffer_, dst_step, full_size));
 
             // 비율 유지 축소
-            const NppiSize dst_size_full = {config_.yolo_size, config_.yolo_size};
-            const NppiRect dst_roi = {yolo_lb.pad_x,yolo_lb.pad_y,
-                yolo_lb.new_w, yolo_lb.new_h};
+            const NppiSize dst_size_full = {target_.size, target_.size};
+            const NppiRect dst_roi = {lb.pad_x,lb.pad_y, lb.new_w, lb.new_h};
 
             // 중간 버퍼를 임시로 BGR 저장소로 사용 (다음 단계에서 RGB로 덮어씀)
             NPP_CHECK(nppiResize_8u_C3R(
                 bgr_input_buffer_,  src_step,
                 src_size,                src_roi,
-                yolo_resized_rgb_buffer_, dst_step,
+                resized_rgb_buffer_, dst_step,
                 dst_size_full,                 dst_roi,
-                NPPI_INTER_LINEAR));
-        }
-
-        // Depth resize
-        LetterboxParams depth_lb = computeLetterbox(in_w,in_h, config_.depth_size);
-        {
-            const int dst_step = config_.depth_size * 3;
-            // 출력 버퍼 전체를 패딩(114)으로 채우기
-            const NppiSize full_size = {config_.depth_size, config_.depth_size};
-            const Npp8u pad_bgr[3] = {kPadValue, kPadValue, kPadValue};
-            NPP_CHECK(nppiSet_8u_C3R(pad_bgr, depth_resized_rgb_buffer_, dst_step, full_size));
-
-            // 비율 유지 축소 → 중앙(pad_x, pad_y) 배치
-            const NppiSize dst_size_full = {config_.depth_size, config_.depth_size};
-            const NppiRect dst_roi = {depth_lb.pad_x, depth_lb.pad_y,
-                depth_lb.new_w, depth_lb.new_h};
-
-            NPP_CHECK(nppiResize_8u_C3R(
-                bgr_input_buffer_,         src_step,
-                src_size,                  src_roi,
-                depth_resized_rgb_buffer_, dst_step,
-                dst_size_full,             dst_roi,
                 NPPI_INTER_LINEAR));
         }
 
@@ -287,49 +239,28 @@ return false;                                             \
         // ──────────────────────────────────────────────
         // NPP의 nppiSwapChannels_8u_C3IR: 같은 버퍼에서 채널 순서 변경
         // [0,1,2] → [2,1,0]로 매핑 (BGR → RGB)
-        const int order_bgr2rgb[3] = {2, 1, 0};
-
-        // YOLO
         {
-            const NppiSize dst_size = {config_.yolo_size, config_.yolo_size};
-            const int dst_step = config_.yolo_size * 3;
+            const int order_bgr2rgb[3] = {2, 1, 0};
+            const NppiSize dst_size = {target_.size, target_.size};
+            const int dst_step = target_.size * 3;
 
             NPP_CHECK(nppiSwapChannels_8u_C3IR(
-                yolo_resized_rgb_buffer_, dst_step,
+                resized_rgb_buffer_, dst_step,
                 dst_size, order_bgr2rgb));
-        }
-
-        // Depth
-        {
-            const NppiSize dst_size = { config_.depth_size, config_.depth_size };
-            const int dst_step      = config_.depth_size * 3;
-
-            NPP_CHECK(nppiSwapChannels_8u_C3IR(
-                depth_resized_rgb_buffer_, dst_step,
-                dst_size,
-                order_bgr2rgb));
         }
 
         // ──────────────────────────────────────────────
         // 4. CUDA 커널: normalize + HWC → CHW
         // ──────────────────────────────────────────────
-        // YOLO
         CUDA_CHECK(kernels::launch_normalize_hwc_to_chw(
-            yolo_resized_rgb_buffer_,
-            yolo_output_buffer_,
-            config_.yolo_size, config_.yolo_size,
-            config_.yolo_mean,
-            config_.yolo_std,
+            resized_rgb_buffer_,
+            output_buffer_,
+            target_.size, target_.size,
+            target_.mean,
+            target_.std,
             stream_));
 
-        // Depth
-        CUDA_CHECK(kernels::launch_normalize_hwc_to_chw(
-            depth_resized_rgb_buffer_,
-            depth_output_buffer_,
-            config_.depth_size, config_.depth_size,
-            config_.depth_mean,
-            config_.depth_std,
-            stream_));
+
 
         // ──────────────────────────────────────────────
         // 5. Stream sync — 모든 작업 완료 대기
@@ -338,17 +269,13 @@ return false;                                             \
         // 향후 inference 모듈이 같은 stream 쓰면 sync 생략 가능.
         CUDA_CHECK(cudaStreamSynchronize(stream_));
 
-        out.yolo_tensor     = yolo_output_buffer_;
-        out.depth_tensor    = depth_output_buffer_;
+        out.tensor     = output_buffer_;
         out.frame_id        = in.frame_id;
         out.timestamp_ns    = in.timestamp_ns;
         out.original_frame  = in.cpu_mat;
-        out.yolo_scale      = yolo_lb.scale;
-        out.yolo_pad_x      = yolo_lb.pad_x;
-        out.yolo_pad_y      = yolo_lb.pad_y;
-        out.depth_scale     = depth_lb.scale;
-        out.depth_pad_x     = depth_lb.pad_x;
-        out.depth_pad_y     = depth_lb.pad_y;
+        out.scale      = lb.scale;
+        out.pad_x      = lb.pad_x;
+        out.pad_y      = lb.pad_y;
         return true;
     }
 
