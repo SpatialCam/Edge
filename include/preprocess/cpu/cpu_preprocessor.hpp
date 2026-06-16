@@ -37,23 +37,21 @@ namespace edge::preprocess {
         CpuPreprocessor& operator=(CpuPreprocessor&&) = delete;
 
         // IPreprocessor
-        bool init(const PreprocessorConfig& config) override;
+        bool init(const PreprocessTarget& target) override;
         bool supports(common::FrameType type) const override;
         bool process(const common::FrameHandle& in, PreprocessorOutput& out) override;
         const char* name() const override {return "cpu";}
 
     private:
-        PreprocessorConfig config_{};
+        PreprocessTarget target_{};
         bool initialized_ = false;
 
         // CPU 중간 버퍼 - resize/normalize 결과를 담는 곳
         // CHW float 레이아웃 size = 3 * H * W
-        std::vector<float> yolo_host_buffer_;
-        std::vector<float> depth_host_buffer_;
+        std::vector<float> host_buffer_;
 
         // GPU 출력 버퍼 - process() 결과로 반환되는 device pointer
         // cudaMalloc으로 할당, 소멸자에서 cudaFree
-        float* yolo_device_buffer_ = nullptr;
-        float* depth_device_buffer_ = nullptr;
+        float* device_buffer_ = nullptr;
     };
 }

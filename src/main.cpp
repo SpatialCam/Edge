@@ -25,6 +25,39 @@ using namespace edge;
 std::atomic<bool> g_running{true};
 void on_signal(int) { g_running.store(false); }
 
+namespace {
+    // ============================================================
+    // depth 워커의 출력 — orchestrator 트리거 단위.
+    //
+    // yolo 결과는 inference::InferenceOutput 를 그대로 재사용(depth_map 은
+    // orchestrator 가 채우기 전까지 empty). depth 결과는 깊이 맵 + 식별자만
+    // 필요하므로 별도 경량 struct.
+    // ============================================================
+    struct DepthResult {
+        cv::Mat depth_map;
+        int frame_id = -1;
+        std::uint64_t timestamp_ns = 0;
+    };
+
+    // ============================================================
+    //  join staleness 게이트.
+    //
+    // depth 와 yolo 가 시간상 이만큼 이상 벌어지면 합성이 무의미하다고 보고
+    // depth 를 버린다(yolo 단독 출력 = Selective Inference). 단위는 ns.
+    // timestamp_ns 는 FrameHandle 의 캡처 시각(steady_clock)이라 소스 fps 와
+    // 무관하게 "몇 ms 벌어졌나"를 잰다 → frame_id 절대값 임계보다 소스 독립적.
+    //
+    // 300ms = 30fps 기준 약 9프레임. depth(MX450 8qps) 한 사이클(~125ms)의
+    // 2배 남짓이라, 정상 운영에선 거의 안 걸리고 yolo 가 비정상적으로
+    // 앞서간 경우만 걸러낸다.
+    // ============================================================
+    constexpr std::uint64_t kMaxStalenessNs = 300ULL * 1000ULL * 1000ULL; //300ms
+
+    inline std::uint64_t abs_diff(std::uint64_t a, std::uint64_t b) {
+        return (a > b) ? (a - b) : (b - a);
+    }
+}
+
 int main() {
     common::load_dotenv();
     common::init_logger();
@@ -36,27 +69,49 @@ int main() {
     // ----------------------------------------------
     // 1. Preprocessor 생성 + init
     // ----------------------------------------------
-    auto preprocessor = preprocess::PreprocessorFactory::create(
-        cfg.preprocessor_backend);
-    if (!preprocessor) {
+    auto pp_yolo = preprocess::PreprocessorFactory::create(cfg.preprocessor_backend);
+    auto pp_depth = preprocess::PreprocessorFactory::create(cfg.preprocessor_backend);
+    if (!pp_yolo || !pp_depth) {
         spdlog::error("Failed to create preprocessor backend '{}'",
                       cfg.preprocessor_backend);
         return 1;
     }
 
-    preprocess::PreprocessorConfig pp_cfg{}; // 기본값 (yolo=640, depth=518)
-    if (!preprocessor->init(pp_cfg)) {
-        spdlog::error("Preprocessor init failed");
+    preprocess::PreprocessTarget yolo_target;
+    yolo_target.size = 640;
+    yolo_target.mean[0] = 0.0f;
+    yolo_target.mean[1] = 0.0f;
+    yolo_target.mean[2] = 0.0f;
+    yolo_target.std[0] = 255.0f;
+    yolo_target.std[1] = 255.0f;
+    yolo_target.std[2] = 255.0f;
+
+    preprocess::PreprocessTarget depth_target;
+    depth_target.size = 518;
+    depth_target.mean[0] = 123.675f;
+    depth_target.mean[1] = 116.28f;
+    depth_target.mean[2] = 103.53f;
+    depth_target.std[0] = 58.395f;
+    depth_target.std[1] = 57.12f;
+    depth_target.std[2] = 57.375f;
+
+    if (!pp_yolo->init(yolo_target)) {
+        spdlog::error("YOLO preprocessor init failed");
         return 1;
     }
-    spdlog::info("Preprocessor ready: {}", preprocessor->name());
+    if (!pp_depth->init(depth_target)) {
+        spdlog::error("Depth preprocessor init failed");
+        return 1;
+    }
+    spdlog::info("Preprocessors ready: {} (yolo=640, depth=518)", pp_yolo->name());
+
 
     // ----------------------------------------------
     // 1.5. InferencePipeline 생성 (engine 로드)
     // ----------------------------------------------
-    std::unique_ptr<inference::InferencePipeline> pipeline;
+    std::unique_ptr<inference::InferencePipeline> yolo_pipeline;
     try {
-        pipeline = std::make_unique<inference::InferencePipeline>(
+        yolo_pipeline = std::make_unique<inference::InferencePipeline>(
             cfg.yolo_engine_path,
             cfg.yolo_conf_thresh,
             cfg.yolo_nms_thresh);
@@ -76,95 +131,182 @@ int main() {
         // 불러오는 방식은 나중에 변경
         const char* depth_engine_path = std::getenv("DEPTH_ENGINE_PATH");
         depth_pipeline = std::make_unique<inference::DepthInferencePipeline>(depth_engine_path);
-    } catch (const std::exception& e) {
+    }
+    catch (const std::exception& e) {
         spdlog::error("Failed to create depth inference pipeline: {}", e.what());
         return 1;
     }
     spdlog::info("Depth inference pipeline ready");
 
     // ----------------------------------------------
-    // 2. 큐 두 개
+    // 2. 큐
     // ----------------------------------------------
     // frame_queue: capture -> preprocess
-    common::BoundedQueue<common::FrameHandle> frame_queue(
+    common::BoundedQueue<common::FrameHandle> yolo_frame_queue(
         2,
         common::BoundedQueue<common::FrameHandle>::DropPolicy::DropOldest);
 
-    // output_queue: preprocess -> display
-    // NOTE: PreprocessorOutput의 텐서 포인터는 Preprocessor 내부 버퍼라
-    //       다음 process() 호출 시 invalidate됨. 큐 크기 1로 즉시 소비 강제.
-    common::BoundedQueue<preprocess::PreprocessorOutput> output_queue(
-        1,
-        common::BoundedQueue<preprocess::PreprocessorOutput>::DropPolicy::DropOldest);
+    common::BoundedQueue<common::FrameHandle> depth_frame_queue(
+        2,
+        common::BoundedQueue<common::FrameHandle>::DropPolicy::DropOldest);
+
+    // 추론 결과 큐 (워커 -> orchestrator)
+    //   yolo_q: yolo 가 더 빠르므로 여러 개 쌓일 수 있음. orchestrator 가
+    //           depth 페이스로 소비하며 과거(< depth_fid)를 버림. 크기 4 +
+    //           DropOldest = 못 따라가면 오래된 yolo 자동 폐기.
+    //   depth_q: orchestrator 트리거. 버리면 그 트리거가 사라지므로 작게(2)
+    //            두되 DropOldest 로 최신 우선.
+    common::BoundedQueue<inference::InferenceOutput> yolo_q(
+        4,
+        common::BoundedQueue<inference::InferenceOutput>::DropPolicy::DropOldest);
+    common::BoundedQueue<DepthResult> depth_q(
+        2,
+        common::BoundedQueue<DepthResult>::DropPolicy::DropOldest);
 
     // detection_queue: inference -> display
     common::BoundedQueue<inference::InferenceOutput> detection_queue(
         2,
         common::BoundedQueue<inference::InferenceOutput>::DropPolicy::DropOldest);
 
-    // ----------------------------------------------
-    // 3. preprocess worker
-    // ----------------------------------------------
-    int preprocessed = 0;
-    auto t0 = std::chrono::steady_clock::now();
 
-    common::Worker<common::FrameHandle> preprocess_worker(
-        "preprocess", frame_queue,
+    // ----------------------------------------------
+    // 3. YOLO worker — preprocess + inference 한 워커가 독점 소유
+    // ----------------------------------------------
+    // 인스턴스 분리로 pp_yolo / yolo_pipeline 의 내부 stream 도 분리.
+    // depth_worker 와 다른 스레드 + 다른 stream → GPU 작업 자연 병렬화.
+    //
+    // 텐서 수명: pp.tensor 는 pp_yolo 내부 버퍼, 같은 워커가 다음
+    // process() 부르기 전에 yolo_pipeline->run() 이 sync 까지 끝낸다.
+    // 같은 워커 안의 순차 실행이라 안전. W2-F 의 "즉시 소비" 제약은
+    // 이 fan-out 으로 인스턴스 분리되면서 사실상 소멸.
+    int yolo_inferred = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    common::Worker<common::FrameHandle> yolo_worker(
+        "yolo", yolo_frame_queue,
         [&](common::FrameHandle fh) {
-            preprocess::PreprocessorOutput out;
-            if (!preprocessor->process(fh, out)) {
-                spdlog::warn("preprocess failed for frame_id={}", fh.frame_id);
+            preprocess::PreprocessorOutput pp;
+            if (!pp_yolo->process(fh, pp)) {
+                spdlog::warn("yolo preprocess failed for frame_id={}", fh.frame_id);
                 return;
             }
-            output_queue.push(out);
-
-            if (++preprocessed % 30 == 0) {
-                auto now = std::chrono::steady_clock::now();
-                double sec = std::chrono::duration<double>(now - t0).count();
-                spdlog::info("preprocessed={}, fps={:.2f}, "
-                             "frame_queue={}, output_queue={}, "
-                             "drop_frame={}, drop_output={}",
-                             preprocessed, preprocessed / sec,
-                             frame_queue.size(), output_queue.size(),
-                             frame_queue.dropped(), output_queue.dropped());
-            }
-        });
-
-    // ----------------------------------------------
-    // inference worker
-    // ----------------------------------------------
-    int inferred = 0;
-    common::Worker<preprocess::PreprocessorOutput> inference_worker(
-        "inference", output_queue,
-        [&](preprocess::PreprocessorOutput out) {
-            // 텐서 invalidate 전에 즉시 추론 (output_queue 크기 1 정책)
-            auto detections = pipeline->run(
-                out.yolo_tensor,
-                out.yolo_scale,
-                out.yolo_pad_x,
-                out.yolo_pad_y,
-                out.original_frame.cols, // 원본 가로
-                out.original_frame.rows); // 원본 세로
-            cv::Mat depth_map = depth_pipeline->run(out.depth_tensor);
+            auto detections = yolo_pipeline->run(
+                pp.tensor,
+                pp.scale, pp.pad_x, pp.pad_y,
+                pp.original_frame.cols, pp.original_frame.rows);
 
             inference::InferenceOutput inf_out;
-            inf_out.frame = out.original_frame; // ref-count
+            inf_out.frame = pp.original_frame; // ref-count
             inf_out.detections = std::move(detections);
-            inf_out.depth_map = std::move(depth_map);
-            inf_out.frame_id = out.frame_id;
-            inf_out.timestamp_ns = out.timestamp_ns;
-            detection_queue.push(std::move(inf_out));
+            inf_out.frame_id = pp.frame_id; // yolo frame_id 기준
+            inf_out.timestamp_ns = pp.timestamp_ns;
+            yolo_q.push(std::move(inf_out));
 
-            if (++inferred % 30 == 0) {
-                spdlog::info("inferred={}, detections={}, "
-                             "output_queue={}, detection_queue={}",
-                             inferred, inf_out.detections.size(),
-                             output_queue.size(), detection_queue.size());
+            if (++yolo_inferred % 30 == 0) {
+                auto now = std::chrono::steady_clock::now();
+                double sec = std::chrono::duration<double>(now - t0).count();
+                spdlog::info("yolo: inferred={}, fps={:.2f}, "
+                             "yolo_frame_q={}, drop_yolo_frame={}, "
+                             "yolo_q={}, drop_yolo_q={}",
+                             yolo_inferred, yolo_inferred / sec,
+                             yolo_frame_queue.size(), yolo_frame_queue.dropped(),
+                             yolo_q.size(), yolo_q.dropped());
             }
         });
 
     // ----------------------------------------------
-    // 4. display worker — 시각화는 ENABLE_VISUALIZATION 빌드에서만
+    // 4. Depth worker — preprocess + inference 한 워커가 독점 소유
+    // ----------------------------------------------
+    int depth_inferred = 0;
+    common::Worker<common::FrameHandle> depth_worker(
+        "depth", depth_frame_queue,
+        [&](common::FrameHandle fh) {
+            preprocess::PreprocessorOutput pp;
+            if (!pp_depth->process(fh, pp)) {
+                spdlog::warn("depth preprocess failed for frame_id={}", fh.frame_id);
+                return;
+            }
+            DepthResult dr;
+            dr.depth_map = depth_pipeline->run(pp.tensor); // 이미 clone 된 Mat
+            dr.frame_id = pp.frame_id;
+            dr.timestamp_ns = pp.timestamp_ns;
+            depth_q.push(std::move(dr));
+
+            if (++depth_inferred % 10 == 0) {
+                spdlog::info("depth: inferred={}, "
+                             "depth_frame_q={}, drop_depth_frame={}, depth_q={}",
+                             depth_inferred,
+                             depth_frame_queue.size(),
+                             depth_frame_queue.dropped(),
+                             depth_q.size());
+            }
+        });
+
+    // ----------------------------------------------
+    // 5. Orchestrator — depth 트리거 frame_id join
+    // ----------------------------------------------
+    // Worker<DepthResult> 라 depth_q.pop() 이 트리거(blocking). 핸들러
+    // 안에서 yolo_q 를 try_pop 으로 훑어 같은 시각의 yolo 를 짝짓는다.
+    //
+    // 매칭 규칙 (depth 가 페이스 메이커):
+    //   1) yolo_q 앞에서 try_pop. frame_id < depth_fid 인 yolo 는 depth 보다
+    //      과거라 이 depth 와 짝 안 됨 → 버림 (수위: depth_fid 가 기준선).
+    //   2) frame_id >= depth_fid 인 첫 yolo = 시간상 가장 가까운 후보 → 채택.
+    //   3) yolo_q 소진 시 후보 없음 → 이 depth 포기 (yolo 가 아직 depth_fid
+    //      까지 안 옴. 다음 depth 트리거로).
+    //   4) 채택된 yolo 와 depth 의 timestamp 차가 staleness 초과면 depth 버리고
+    //      yolo 단독 push (Selective Inference).
+    //
+    // 1:1 보장: depth 결과 1개당 yolo 1개 소비 → 같은 depth 재사용 없음.
+    int joined = 0, join_miss = 0, join_stale = 0;
+    common::Worker<DepthResult> orchestrator(
+        "orchestrator", depth_q,
+        [&](DepthResult depth) {
+            std::optional<inference::InferenceOutput> best;
+            std::uint64_t best_diff = UINT64_MAX;
+
+            while (true) {
+                auto front = yolo_q.peek();
+                if (!front) break; // yolo_q 빔
+
+                const std::uint64_t diff =
+                    abs_diff(front->timestamp_ns, depth.timestamp_ns);
+
+                if (!best || diff < best_diff) {
+                    // 더 가까움(또는 첫 후보) → 실제로 꺼내 채택.
+                    // 직전 best(더 과거)는 버려짐.
+                    best = yolo_q.try_pop();
+                    best_diff = diff;
+                }
+                else {
+                    // diff 가 늘기 시작 → ts 단조라 이후는 더 멀어짐.
+                    // front 는 더 미래의 yolo → 남겨서 다음 depth 가 사용.
+                    break;
+                }
+            }
+
+            if (!best) {
+                ++join_miss;
+                return;
+            } // yolo_q 비어있었음
+
+            if (best_diff <= kMaxStalenessNs) {
+                best->depth_map = std::move(depth.depth_map); // join
+            }
+            else {
+                ++join_stale; // 가장 가까운 것도 너무 멈
+            }
+            detection_queue.push(std::move(*best));
+
+            if (++joined % 30 == 0) {
+                spdlog::info("orchestrator: joined={}, miss={}, stale={}, "
+                             "best_diff={}ms, yolo_q={}, depth_q={}, detection_q={}",
+                             joined, join_miss, join_stale,
+                             best_diff / 1000000ULL,
+                             yolo_q.size(), depth_q.size(), detection_queue.size());
+            }
+        });
+    // ----------------------------------------------
+    // 6. display worker — 시각화는 ENABLE_VISUALIZATION 빌드에서만
     // ----------------------------------------------
     int displayed = 0;
     common::Worker<inference::InferenceOutput> display_worker(
@@ -190,19 +332,21 @@ int main() {
         });
 
     // ----------------------------------------------
-    // 5. Capture
+    // 7. Capture
     // ----------------------------------------------
     capture::FrameGrabber grabber(cfg.pipeline_str);
     grabber.set_callback([&](const common::FrameHandle& fh) {
-        frame_queue.push(fh);
+        yolo_frame_queue.push(fh);
+        depth_frame_queue.push(fh);
     });
 
     // ----------------------------------------------
-    // 6. 시작
+    // 8. 시작
     // ----------------------------------------------
     display_worker.start();
-    inference_worker.start();
-    preprocess_worker.start();
+    orchestrator.start();
+    yolo_worker.start();
+    depth_worker.start();
     if (!grabber.start()) {
         spdlog::error("grabber start failed");
         return 1;
@@ -214,18 +358,24 @@ int main() {
     }
 
     // ----------------------------------------------
-    // 7. 종료
+    // 8. 종료
     // ----------------------------------------------
     spdlog::info("shutting down");
     grabber.stop();
-    preprocess_worker.stop();
-    inference_worker.stop();
+    yolo_worker.stop();
+    depth_worker.stop();
+    orchestrator.stop();
     display_worker.stop();
 
-    spdlog::info("totals: preprocessed={}, displayed={}, "
-                 "drop_frame={}, drop_output={}",
-                 preprocessed, displayed,
-                 frame_queue.dropped(), output_queue.dropped());
+    spdlog::info("totals: yolo_inferred={}, depth_inferred={}, "
+                 "joined={}, miss={}, stale={}, displayed={}",
+                 yolo_inferred, depth_inferred,
+                 joined, join_miss, join_stale, displayed);
+    spdlog::info("drops: yolo_frame={}, depth_frame={}, "
+                 "yolo_q={}, depth_q={}, detection={}",
+                 yolo_frame_queue.dropped(), depth_frame_queue.dropped(),
+                 yolo_q.dropped(), depth_q.dropped(), detection_queue.dropped());
+
 
     return 0;
 }
