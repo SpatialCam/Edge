@@ -35,6 +35,12 @@ namespace {
     // ============================================================
     struct DepthResult {
         cv::Mat depth_map;
+        // depth 전처리(518 letterbox)의 scale/pad. 박스 좌표(원본)를
+        // depth_map(518) 에 정변환 샘플링하기 위해 orchestrator 가
+        // InferenceOutput 으로 넘긴다.
+        float scale = 1.0f;
+        int pad_x = 0;
+        int pad_y = 0;
         int frame_id = -1;
         std::uint64_t timestamp_ns = 0;
     };
@@ -227,6 +233,9 @@ int main() {
             }
             DepthResult dr;
             dr.depth_map = depth_pipeline->run(pp.tensor); // 이미 clone 된 Mat
+            dr.scale = pp.scale;
+            dr.pad_x = pp.pad_x;
+            dr.pad_y = pp.pad_y;
             dr.frame_id = pp.frame_id;
             dr.timestamp_ns = pp.timestamp_ns;
             depth_q.push(std::move(dr));
@@ -291,6 +300,9 @@ int main() {
 
             if (best_diff <= kMaxStalenessNs) {
                 best->depth_map = std::move(depth.depth_map); // join
+                best->depth_scale = depth.scale;
+                best->depth_pad_x = depth.pad_x;
+                best->depth_pad_y = depth.pad_y;
             }
             else {
                 ++join_stale; // 가장 가까운 것도 너무 멈
