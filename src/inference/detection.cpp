@@ -197,6 +197,10 @@ namespace edge::inference {
             const int pct = static_cast<int>(detection.confidence * 100.0f);
             std::string label = name + " " + std::to_string(pct) + "%";
 
+            if (detection.track_id >= 0) {
+                label += " #" + std::to_string(detection.track_id);
+            }
+
             if (detection.depth > 0.0f) {
                 char buf[24];
                 std::snprintf(buf, sizeof(buf), " d=%.2f", detection.depth);

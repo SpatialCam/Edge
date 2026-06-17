@@ -62,6 +62,7 @@ list(APPEND EDGE_SOURCES
 # graph 모듈 (트래킹/이벤트 - CUDA 무관, OpenCV만)
 list(APPEND EDGE_SOURCES
     src/graph/object_tracker.cpp
+    src/graph/spatio_temporal_graph.cpp
 )
 
 if(USE_CUDA)
