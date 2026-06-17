@@ -1,5 +1,7 @@
 #pragma once
 
+#include "spatial/point3d.hpp"
+
 #include <opencv2/core.hpp>
 
 #include <vector>
@@ -16,6 +18,10 @@ namespace edge::inference {
         cv::Rect box; // 원본 영상 좌표계의 bounding box
         float confidence; //신뢰도
         int class_id; //COCO 클래스 인덱스 (0~79)
+
+        float depth = -1.0f;          // 박스 inverse depth. <0 = 미결합/무효
+        spatial::Point3D position{};  // 역투영 3D
+        bool has_position = false;
     };
 
     /**
@@ -25,6 +31,20 @@ namespace edge::inference {
         cv::Mat frame;
         std::vector<Detection> detections;
         cv::Mat depth_map;
+
+        // depth_map 의 letterbox 메타. depth 전처리는 원본을 518 정사각에
+        // 비율 유지(letterbox)로 넣으므로, 원본 좌표 박스를 depth_map(518) 에
+        // 매핑하려면 정변환이 필요하다:
+        //   u_depth = x_orig * depth_scale + depth_pad_x
+        //   v_depth = y_orig * depth_scale + depth_pad_y
+        // (YOLO scaleToOriginal 의 역방향. 박스별 depth 샘플링에서 사용.)
+        //
+        // 유효성: CUDA preprocessor(letterbox)에서만 의미 있음. depth_map 이
+        //        비어있으면(stale join 으로 depth 미결합) 무의미 → 기본값.
+        float depth_scale = 1.0f;
+        int depth_pad_x = 0;
+        int depth_pad_y = 0;
+
         int frame_id = -1;
         std::uint64_t timestamp_ns = 0;
     };

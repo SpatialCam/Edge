@@ -68,6 +68,8 @@ if(USE_CUDA)
          src/inference/inference_pipeline.cpp
          src/inference/trt_depth_engine.cpp
          src/inference/depth_inference_pipeline.cpp
+         src/spatial/depth_sampler.cpp
+         src/spatial/pinhole_projector.cpp
      )
 endif()
 

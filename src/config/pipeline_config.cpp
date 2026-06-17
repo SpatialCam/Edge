@@ -105,6 +105,8 @@ PipelineConfig PipelineConfig::from_env() {
     cfg.preprocessor_backend = get_env("PREPROCESSOR_BACKEND", "cpu");
     cfg.yolo_conf_thresh = get_env_float("YOLO_CONF_THRESH", 0.3f);
     cfg.yolo_nms_thresh = get_env_float("YOLO_NMS_THRESH", 0.3f);
+    cfg.cam_hfov_deg = get_env_float("CAM_HFOV_DEG", 65.0f);
+    spdlog::info("camera HFOV: {} deg (intrinsic 근사용)", cfg.cam_hfov_deg);
     spdlog::info("YOLO thresholds: conf={}, nms={}",
              cfg.yolo_conf_thresh, cfg.yolo_nms_thresh);
     spdlog::info("preprocessor backend: {}", cfg.preprocessor_backend);

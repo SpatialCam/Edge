@@ -195,7 +195,19 @@ namespace edge::inference {
             ? COCO_NAMES[detection.class_id]
             :"unknown";
             const int pct = static_cast<int>(detection.confidence * 100.0f);
-            const std::string label = name + " " + std::to_string(pct) + "%";
+            std::string label = name + " " + std::to_string(pct) + "%";
+
+            if (detection.depth > 0.0f) {
+                char buf[24];
+                std::snprintf(buf, sizeof(buf), " d=%.2f", detection.depth);
+                label += buf;
+            }
+
+            if (detection.has_position) {
+                char buf[24];
+                std::snprintf(buf, sizeof(buf), " Z=%.1f", detection.position.z);
+                label += buf;
+            }
 
             // 3) 라벨 배경 박스
             int baseline = 0;

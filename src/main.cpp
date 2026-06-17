@@ -10,6 +10,7 @@
 #include "inference/inference_pipeline.hpp"
 #include "inference/depth_inference_pipeline.hpp"
 #include "inference/detection.hpp"
+#include "spatial/depth_sampler.hpp"
 
 #include <opencv2/opencv.hpp>
 #include <atomic>
@@ -17,6 +18,8 @@
 #include <chrono>
 #include <thread>
 #include <spdlog/spdlog.h>
+
+#include "spatial/pinhole_projector.hpp"
 
 
 // main.cpp는 진입점이라 using 허용
@@ -35,6 +38,12 @@ namespace {
     // ============================================================
     struct DepthResult {
         cv::Mat depth_map;
+        // depth 전처리(518 letterbox)의 scale/pad. 박스 좌표(원본)를
+        // depth_map(518) 에 정변환 샘플링하기 위해 orchestrator 가
+        // InferenceOutput 으로 넘긴다.
+        float scale = 1.0f;
+        int pad_x = 0;
+        int pad_y = 0;
         int frame_id = -1;
         std::uint64_t timestamp_ns = 0;
     };
@@ -139,6 +148,17 @@ int main() {
     spdlog::info("Depth inference pipeline ready");
 
     // ----------------------------------------------
+    // 1.7. Projector 생성
+    // ----------------------------------------------
+    std::unique_ptr<spatial::IProjector> projector =
+        std::make_unique<spatial::PinholeProjector>(
+            spatial::PinholeProjector::fromHFov(
+                cfg.cam_hfov_deg, cfg.width, cfg.height));
+    spdlog::info("Projector ready (HFOV={} deg, {}x{})",
+                 cfg.cam_hfov_deg, cfg.width, cfg.height);
+
+
+    // ----------------------------------------------
     // 2. 큐
     // ----------------------------------------------
     // frame_queue: capture -> preprocess
@@ -227,6 +247,9 @@ int main() {
             }
             DepthResult dr;
             dr.depth_map = depth_pipeline->run(pp.tensor); // 이미 clone 된 Mat
+            dr.scale = pp.scale;
+            dr.pad_x = pp.pad_x;
+            dr.pad_y = pp.pad_y;
             dr.frame_id = pp.frame_id;
             dr.timestamp_ns = pp.timestamp_ns;
             depth_q.push(std::move(dr));
@@ -291,6 +314,22 @@ int main() {
 
             if (best_diff <= kMaxStalenessNs) {
                 best->depth_map = std::move(depth.depth_map); // join
+                best->depth_scale = depth.scale;
+                best->depth_pad_x = depth.pad_x;
+                best->depth_pad_y = depth.pad_y;
+
+                for (auto& det : best->detections) {
+                    det.depth = spatial::sampleBoxDepth(
+                        best->depth_map, det.box,
+                        best->depth_scale, best->depth_pad_x, best->depth_pad_y);
+
+                    if (det.depth > 0.0f) {
+                        const float u = det.box.x + det.box.width * 0.5f;
+                        const float v = det.box.y + det.box.height * 0.5f;
+                        det.position = projector->backproject(u, v, det.depth);
+                        det.has_position = true;
+                    }
+                }
             }
             else {
                 ++join_stale; // 가장 가까운 것도 너무 멈
