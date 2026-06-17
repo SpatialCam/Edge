@@ -1,5 +1,7 @@
 #pragma once
 
+#include "spatial/point3d.hpp"
+
 #include <opencv2/core.hpp>
 
 #include <vector>
@@ -16,6 +18,10 @@ namespace edge::inference {
         cv::Rect box; // 원본 영상 좌표계의 bounding box
         float confidence; //신뢰도
         int class_id; //COCO 클래스 인덱스 (0~79)
+
+        float depth = -1.0f;          // 박스 inverse depth. <0 = 미결합/무효
+        spatial::Point3D position{};  // 역투영 3D
+        bool has_position = false;
     };
 
     /**

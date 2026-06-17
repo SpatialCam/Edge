@@ -10,6 +10,7 @@
 #include "inference/inference_pipeline.hpp"
 #include "inference/depth_inference_pipeline.hpp"
 #include "inference/detection.hpp"
+#include "spatial/depth_sampler.hpp"
 
 #include <opencv2/opencv.hpp>
 #include <atomic>
@@ -17,6 +18,8 @@
 #include <chrono>
 #include <thread>
 #include <spdlog/spdlog.h>
+
+
 
 
 // main.cpp는 진입점이라 using 허용
@@ -303,6 +306,12 @@ int main() {
                 best->depth_scale = depth.scale;
                 best->depth_pad_x = depth.pad_x;
                 best->depth_pad_y = depth.pad_y;
+
+                for (auto& det : best->detections) {
+                    det.depth = spatial::sampleBoxDepth(
+                        best->depth_map, det.box,
+                        best->depth_scale, best->depth_pad_x, best->depth_pad_y);
+                }
             }
             else {
                 ++join_stale; // 가장 가까운 것도 너무 멈
