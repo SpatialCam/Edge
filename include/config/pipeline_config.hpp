@@ -13,6 +13,9 @@ struct PipelineConfig
     std::string yolo_engine_path;
     float yolo_conf_thresh = 0.3f;
     float yolo_nms_thresh = 0.3f;
+    float cam_hfov_deg = 65.0f;
+
+
 
     static PipelineConfig from_env();
 };

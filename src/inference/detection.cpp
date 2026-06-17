@@ -203,6 +203,12 @@ namespace edge::inference {
                 label += buf;
             }
 
+            if (detection.has_position) {
+                char buf[24];
+                std::snprintf(buf, sizeof(buf), " Z=%.1f", detection.position.z);
+                label += buf;
+            }
+
             // 3) 라벨 배경 박스
             int baseline = 0;
             const cv::Size text_size = cv::getTextSize(

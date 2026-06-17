@@ -19,7 +19,7 @@
 #include <thread>
 #include <spdlog/spdlog.h>
 
-
+#include "spatial/pinhole_projector.hpp"
 
 
 // main.cpp는 진입점이라 using 허용
@@ -146,6 +146,17 @@ int main() {
         return 1;
     }
     spdlog::info("Depth inference pipeline ready");
+
+    // ----------------------------------------------
+    // 1.7. Projector 생성
+    // ----------------------------------------------
+    std::unique_ptr<spatial::IProjector> projector =
+        std::make_unique<spatial::PinholeProjector>(
+            spatial::PinholeProjector::fromHFov(
+                cfg.cam_hfov_deg, cfg.width, cfg.height));
+    spdlog::info("Projector ready (HFOV={} deg, {}x{})",
+                 cfg.cam_hfov_deg, cfg.width, cfg.height);
+
 
     // ----------------------------------------------
     // 2. 큐
@@ -311,6 +322,13 @@ int main() {
                     det.depth = spatial::sampleBoxDepth(
                         best->depth_map, det.box,
                         best->depth_scale, best->depth_pad_x, best->depth_pad_y);
+
+                    if (det.depth > 0.0f) {
+                        const float u = det.box.x + det.box.width * 0.5f;
+                        const float v = det.box.y + det.box.height * 0.5f;
+                        det.position = projector->backproject(u, v, det.depth);
+                        det.has_position = true;
+                    }
                 }
             }
             else {
