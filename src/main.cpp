@@ -161,10 +161,15 @@ int main() {
     // ----------------------------------------------
     // 1.8. SpatioTemporalGraph 생성 (트래킹 + 이벤트)
     // ----------------------------------------------
+    graph::SpatioTemporalGraph::Params graph_params;
+    graph_params.event_classes = cfg.event_classes;
     graph::SpatioTemporalGraph stgraph(
-        cfg.width, graph::SpatioTemporalGraph::Params{});
-    spdlog::info("SpatioTemporalGraph ready (frame_width={})", cfg.width);
-
+        cfg.width, graph_params);
+    spdlog::info("SpatioTemporalGraph ready (frame_width={}, loiter_classes={})",
+                 cfg.width,
+                 cfg.event_classes.empty() ? std::string("all")
+                                           : std::to_string(cfg.event_classes.size()));
+    
     // ----------------------------------------------
     // 2. 큐
     // ----------------------------------------------

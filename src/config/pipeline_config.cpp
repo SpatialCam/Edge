@@ -26,6 +26,21 @@ float get_env_float(const char* key, float fallback) {
     if (!v || !*v) return fallback;
     try{return std::stof(v);} catch (...){ return fallback;}
 }
+
+std::set<int> parse_int_csv(const std::string& s) {
+    std::set<int> out;
+    std::stringstream ss(s);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        auto b = tok.find_first_not_of(" \t");
+        if (b == std::string::npos) continue;
+        auto e = tok.find_last_not_of(" \t");
+        tok = tok.substr(b, e - b + 1);
+        try { out.insert(std::stoi(tok)); } catch (...) {}
+    }
+    return out;
+}
+
 // source 엘리먼트만 골라주는 함수
 std::string source_for(const std::string& kind) {
     if (kind == "webcam_linux") {
@@ -106,6 +121,9 @@ PipelineConfig PipelineConfig::from_env() {
     cfg.yolo_conf_thresh = get_env_float("YOLO_CONF_THRESH", 0.3f);
     cfg.yolo_nms_thresh = get_env_float("YOLO_NMS_THRESH", 0.3f);
     cfg.cam_hfov_deg = get_env_float("CAM_HFOV_DEG", 65.0f);
+    if (const char* ev = std::getenv("EVENT_CLASSES"))
+        cfg.event_classes = parse_int_csv(ev);
+    spdlog::info("loiter event_classes: {} ids (empty=all)", cfg.event_classes.size());
     spdlog::info("camera HFOV: {} deg (intrinsic 근사용)", cfg.cam_hfov_deg);
     spdlog::info("YOLO thresholds: conf={}, nms={}",
              cfg.yolo_conf_thresh, cfg.yolo_nms_thresh);

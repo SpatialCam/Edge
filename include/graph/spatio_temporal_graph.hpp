@@ -6,6 +6,7 @@
 #include <opencv2/core/types.hpp>
 
 #include <cstdint>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -47,6 +48,11 @@ namespace edge::graph {
             float loiter_radius_ratio = 0.05f;
             // 이 시간 이상 anchor 반경 내 정착 시 loitering 1회 발생.
             float loiter_dwell_sec = 3.0f;
+
+            std::set<int> event_classes{0, 15, 16};
+            // loitering 판정 대상 COCO class id 화이트리스트.
+            // 비면(empty) = 전체 허용(필터 off). 기본 person(0)/cat(15)/dog(16).
+            // 정적 가구(소파57/화분58/책73/꽃병75/식탁60)는 상시 오발생 → 제외.
         };
 
         SpatioTemporalGraph(int frame_width, Params params);
@@ -68,6 +74,7 @@ namespace edge::graph {
         ObjectTracker tracker_;
         float loiter_radius_px_;
         std::uint64_t loiter_dwell_ns_;
+        std::set<int> event_classes;
 
         // 트랙별 정착(loitering) 상태. tracker 의 트랙 생애와 동기화(소멸 시 제거).
         struct LoiterState {
