@@ -11,6 +11,7 @@
 #include "inference/depth_inference_pipeline.hpp"
 #include "inference/detection.hpp"
 #include "spatial/depth_sampler.hpp"
+#include "graph/spatio_temporal_graph.hpp"
 
 #include <opencv2/opencv.hpp>
 #include <atomic>
@@ -157,7 +158,18 @@ int main() {
     spdlog::info("Projector ready (HFOV={} deg, {}x{})",
                  cfg.cam_hfov_deg, cfg.width, cfg.height);
 
-
+    // ----------------------------------------------
+    // 1.8. SpatioTemporalGraph 생성 (트래킹 + 이벤트)
+    // ----------------------------------------------
+    graph::SpatioTemporalGraph::Params graph_params;
+    graph_params.event_classes = cfg.event_classes;
+    graph::SpatioTemporalGraph stgraph(
+        cfg.width, graph_params);
+    spdlog::info("SpatioTemporalGraph ready (frame_width={}, loiter_classes={})",
+                 cfg.width,
+                 cfg.event_classes.empty() ? std::string("all")
+                                           : std::to_string(cfg.event_classes.size()));
+    
     // ----------------------------------------------
     // 2. 큐
     // ----------------------------------------------
@@ -334,6 +346,17 @@ int main() {
             else {
                 ++join_stale; // 가장 가까운 것도 너무 멈
             }
+
+
+            // 트랙 식별 + 시간축 이벤트 (depth 유무 무관, 2D box 기반)
+            auto events = stgraph.update(best->detections, best->timestamp_ns);
+            for (const auto& ev : events) {
+                spdlog::info("EVENT loitering: track={} class={} dwell={:.1f}s "
+                             "box=[{},{},{},{}]",
+                             ev.track_id, ev.class_id, ev.dwell_sec,
+                             ev.box.x, ev.box.y, ev.box.width, ev.box.height);
+            }
+
             detection_queue.push(std::move(*best));
 
             if (++joined % 30 == 0) {

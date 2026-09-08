@@ -22,6 +22,8 @@ namespace edge::inference {
         float depth = -1.0f;          // 박스 inverse depth. <0 = 미결합/무효
         spatial::Point3D position{};  // 역투영 3D
         bool has_position = false;
+
+        int track_id = -1; // 소속 트랙 id <0 = 미할당
     };
 
     /**
