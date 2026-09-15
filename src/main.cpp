@@ -21,6 +21,7 @@
 #include <spdlog/spdlog.h>
 
 #include "spatial/pinhole_projector.hpp"
+#include "transmit/logging_transmitter.hpp"
 
 
 // main.cpp는 진입점이라 using 허용
@@ -169,7 +170,16 @@ int main() {
                  cfg.width,
                  cfg.event_classes.empty() ? std::string("all")
                                            : std::to_string(cfg.event_classes.size()));
-    
+
+    // ----------------------------------------------
+    // 1.9. Transmitter (이벤트 전송 — DIP 인터페이스 뒤로)
+    // ----------------------------------------------
+    // 폴백/1차 구현은 LoggingTransmitter(=기존 spdlog 동작). GrpcClientAgent 는
+    // 다음 단계에서 USE_GRPC 가드로 이 자리를 대체(또는 감싼다).
+    std::unique_ptr<transmit::ITransmitter> transmitter =
+        std::make_unique<transmit::LoggingTransmitter>();
+    spdlog::info("Transmitter ready (backend=logging)");
+
     // ----------------------------------------------
     // 2. 큐
     // ----------------------------------------------
@@ -200,6 +210,16 @@ int main() {
         2,
         common::BoundedQueue<inference::InferenceOutput>::DropPolicy::DropOldest);
 
+    // event_queue: orchestrator -> transmit worker
+    //   loitering 이벤트는 희소(분당 수 건)라 평상시엔 거의 안 참. 크게(256)
+    //   잡아 지속적 네트워크 지연 시 백프레셔가 orchestrator(depth 페이스)로
+    //   역류하지 않게 한다 — 전송 분리의 목적(성능 NFR 15fps 보호).
+    //   DropOldest: 큐가 가득 차는 장기 단절 시 오래된 이벤트부터 유실 +
+    //   .dropped() 로 계측. 이 유실 자체가 W9 RedisLocalCache(1시간 버퍼링)로
+    //   닫아야 할 신뢰성 NFR 의 남은 구멍 — 1차의 의도적 한계.
+    common::BoundedQueue<graph::Event> event_queue(
+        256,
+        common::BoundedQueue<graph::Event>::DropPolicy::DropOldest);
 
     // ----------------------------------------------
     // 3. YOLO worker — preprocess + inference 한 워커가 독점 소유
@@ -367,6 +387,25 @@ int main() {
                              yolo_q.size(), depth_q.size(), detection_queue.size());
             }
         });
+
+    // ----------------------------------------------
+    // 5.5. Transmit worker — event_queue 를 소비해 transmitter 로 전송
+    // ----------------------------------------------
+    // Worker<graph::Event>: event_queue.pop() 이 트리거(blocking). 핸들러는
+    // transmitter->send(ev) 한 번. 이 스레드가 네트워크 지연을 흡수하므로
+    // orchestrator 는 event_queue.push 만 하고 즉시 다음 depth 로 넘어간다.
+    int transmitted = 0;
+    common::Worker<graph::Event> transmit_worker(
+        "transmit", event_queue,
+        [&](graph::Event ev) {
+            transmitter->send(ev);
+
+            if (++transmitted % 10 == 0) {
+                spdlog::info("transmit: sent={}, event_q={}, drop_event_q={}",
+                             transmitted, event_queue.size(), event_queue.dropped());
+            }
+        });
+
     // ----------------------------------------------
     // 6. display worker — 시각화는 ENABLE_VISUALIZATION 빌드에서만
     // ----------------------------------------------
@@ -406,6 +445,7 @@ int main() {
     // 8. 시작
     // ----------------------------------------------
     display_worker.start();
+    transmit_worker.start();
     orchestrator.start();
     yolo_worker.start();
     depth_worker.start();
@@ -427,17 +467,18 @@ int main() {
     yolo_worker.stop();
     depth_worker.stop();
     orchestrator.stop();
+    transmit_worker.stop();
     display_worker.stop();
 
     spdlog::info("totals: yolo_inferred={}, depth_inferred={}, "
-                 "joined={}, miss={}, stale={}, displayed={}",
+                 "joined={}, miss={}, stale={}, displayed={}, transmitted={}",
                  yolo_inferred, depth_inferred,
-                 joined, join_miss, join_stale, displayed);
+                 joined, join_miss, join_stale, displayed, transmitted);
     spdlog::info("drops: yolo_frame={}, depth_frame={}, "
-                 "yolo_q={}, depth_q={}, detection={}",
+                 "yolo_q={}, depth_q={}, detection={}, event={}",
                  yolo_frame_queue.dropped(), depth_frame_queue.dropped(),
-                 yolo_q.dropped(), depth_q.dropped(), detection_queue.dropped());
-
+                 yolo_q.dropped(), depth_q.dropped(), detection_queue.dropped(),
+                 event_queue.dropped());
 
     return 0;
 }
