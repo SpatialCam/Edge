@@ -1,6 +1,7 @@
 #include "graph/spatio_temporal_graph.hpp"
 
 #include <cmath>
+#include <iomanip>
 
 namespace edge::graph {
     SpatioTemporalGraph::SpatioTemporalGraph(int frame_width, Params params)
@@ -9,7 +10,8 @@ namespace edge::graph {
               params.loiter_radius_ratio),
           loiter_dwell_ns_(static_cast<std::uint64_t>(
               params.loiter_dwell_sec * 1e9f)),
-          event_classes(std::move(params.event_classes))  {}
+          event_classes(std::move(params.event_classes)) {
+    }
 
     std::vector<Event> SpatioTemporalGraph::update(
         std::vector<inference::Detection>& dets, std::uint64_t ts_ns) {
@@ -60,7 +62,7 @@ namespace edge::graph {
                     const float dwell_sec = static_cast<float>(dwell_ns) / 1e9f;
                     out.push_back(Event{
                         EventType::Loitering, id, trk.class_id,
-                        trk.box, ts_ns, dwell_sec
+                        trk.box, ts_ns, LoiteringData{dwell_sec, st.anchor}
                     });
                     st.fired = true; // 같은 정착 구간 중복 발생 방지
                 }
@@ -82,5 +84,87 @@ namespace edge::graph {
                 ++it;
             }
         }
+    }
+
+    // -- Event 팩토리 (type/payload 생성) --
+    Event Event::loitering(int track_id, int class_id, cv::Rect box,
+                           std::uint64_t ts_ns, LoiteringData d) {
+        Event e;
+        e.type = EventType::Loitering;
+        e.track_id = track_id;
+        e.class_id = class_id;
+        e.box = box;
+        e.payload = std::move(d);
+        return e;
+    }
+
+    Event Event::fall(int track_id, int class_id, cv::Rect box,
+                      std::uint64_t ts_ns, FallData d) {
+        Event e;
+        e.type = EventType::Fall;
+        e.track_id = track_id;
+        e.class_id = class_id;
+        e.box = box;
+        e.payload = std::move(d);
+        return e;
+    }
+
+    Event Event::transit(int track_id, int class_id, cv::Rect box,
+                         std::uint64_t ts_ns, TransitData d) {
+        Event e;
+        e.type = EventType::Transit;
+        e.track_id = track_id;
+        e.class_id = class_id;
+        e.box = box;
+        e.payload = std::move(d);
+        return e;
+    }
+
+    // -- describe: payload 별 RAG 시맨틱 태그 --
+    namespace {
+        std::string track_prefix(const Event& e) {
+            std::ostringstream os;
+            os << "track " << e.track_id << " (class " << e.class_id << ")";
+            return os.str();
+        }
+    }
+
+    std::string describe(const Event& e) {
+        std::ostringstream os;
+        os << track_prefix(e) << std::fixed << std::setprecision(1);
+
+        switch (e.type) {
+        case EventType::Loitering: {
+            const auto& d = std::get<LoiteringData>(e.payload);
+            os << " loitered " << d.dwell_sec << "s";
+            break;
+        }
+        case EventType::Fall: {
+            const auto& d = std::get<FallData>(e.payload);
+            os << " fell (h/w " << std::setprecision(2)
+                << d.aspect_before << "->" << d.aspect_after
+                << std::setprecision(1) << " in " << d.transition_sec << "s)";
+            if (d.depth_confirmed) os << "[depth-confirmed]";
+            break;
+        }
+        case EventType::Transit: {
+            const auto& d = std::get<TransitData>(e.payload);
+            auto pt = [&](const cv::Point3f& p) {
+                std::ostringstream s;
+                s << std::fixed << std::setprecision(1);
+                if (d.metric_3d) s << "(" << p.x << ", " << p.y << ", " << p.z << ")";
+                else             s << "(" << p.x << ", " << p.y << ")px";
+                return s.str();
+            };
+            if (d.end == TransitEnd::ExitedFrame)
+                os << " moved from " << pt(d.from)
+                   << " then left the frame at " << pt(d.to);
+            else
+                os << " moved from " << pt(d.from) << " to " << pt(d.to);
+            break;
+        }
+        }
+
+        return os.str();
     }
 }

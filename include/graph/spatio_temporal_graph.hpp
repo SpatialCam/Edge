@@ -9,11 +9,39 @@
 #include <set>
 #include <unordered_map>
 #include <vector>
+#include <variant>
 
 namespace edge::graph {
 
     enum class EventType {
-        Loitering,   // 한 트랙이 일정 구역에 dwell 임계 이상 머묾
+        Loitering,      // 한 트랙이 일정 구역에 dwell 임계 이상 머묾
+        Fall,           // 서 있던 트랙이 금격히 넘어짐
+        Transit         // 트랙 초기 위치 A -> B 로 유의미한 이동 (정착 / 프레임 이탈)
+    };
+
+    struct LoiteringData {
+        float dwell_sec = 0.0f;     // 머문 시간
+        cv::Point2f anchor{};       // 정착 기준 centroid (원본 좌표)
+    };
+
+    struct FallData {
+        float aspect_before = 0.0f;     // 낙하 직전 h/w
+        float aspect_after = 0.0f;      // 낙하 후 h/w
+        float descent_ratio = 0.0f;     // ceotroid 하강량 / 프레임 높이
+        float transition_sec = 0.0f;    // 전이 소요
+        bool depth_confirmed = false;   // has_position 시 3D Y 하강 확증
+    };
+
+    enum class TransitEnd {
+        Settled,        // B에 정착(화면 안)
+        ExitedFrame,    // 프레임 밖으로 이탈 (B = 마지막 관측 지점)
+    };
+
+    struct TransitData {
+        cv::Point3f from{};         // A: 트랙 초기 위치
+        cv::Point3f to{};           // B: 정착점 / 마지막 관측 지점
+        bool metric_3d = false;     // from/to 각 3D metric 인지 (false = 2D)
+        TransitEnd end = TransitEnd::Settled;
     };
 
     struct Event {
@@ -22,8 +50,22 @@ namespace edge::graph {
         int class_id = -1;
         cv::Rect box;                  // 발생 시점 박스(원본 좌표, 클립/시각화용)
         std::uint64_t timestamp_ns = 0;
-        float dwell_sec = 0.0f;        // 머문 시간
+        std::variant<LoiteringData, FallData, TransitData> payload;
+
+        // type/payload 동기화를 위해 팩토리 사용 권장. Event 는 aggregate 유지
+        // (static 멤버함수는 aggregate 성질 안 깸) → 큐의 기본생성/이동 요건 충족.
+        static Event loitering(int track_id, int class_id, cv::Rect box,
+                               std::uint64_t ts_ns, LoiteringData d);
+        static Event fall(int track_id, int class_id, cv::Rect box,
+                          std::uint64_t ts_ns, FallData d);
+        static Event transit(int track_id, int class_id, cv::Rect box,
+                             std::uint64_t ts_ns, TransitData d);
     };
+
+    // payload 를 스위치해 RAG 시맨틱 태그 생성(설계문서 Thread3 텍스트 태그).
+    // 서버는 이 문자열을 임베딩(Pinecone), oneof 구조 필드는 정형검색(Postgres).
+    // 화면 밖 이탈(Transit ExitedFrame)은 문장으로 구분된다.
+    std::string describe(const Event& e);
 
     /**
      * 시공간 그래프 — 프레임 단위 fused detection 을 받아 트랙을 갱신하고

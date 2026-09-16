@@ -371,10 +371,7 @@ int main() {
             // 트랙 식별 + 시간축 이벤트 (depth 유무 무관, 2D box 기반)
             auto events = stgraph.update(best->detections, best->timestamp_ns);
             for (const auto& ev : events) {
-                spdlog::info("EVENT loitering: track={} class={} dwell={:.1f}s "
-                             "box=[{},{},{},{}]",
-                             ev.track_id, ev.class_id, ev.dwell_sec,
-                             ev.box.x, ev.box.y, ev.box.width, ev.box.height);
+                event_queue.push(std::move(ev));
             }
 
             detection_queue.push(std::move(*best));
