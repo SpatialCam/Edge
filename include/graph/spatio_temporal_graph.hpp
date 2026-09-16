@@ -21,7 +21,9 @@ namespace edge::graph {
 
     struct LoiteringData {
         float dwell_sec = 0.0f;     // 머문 시간
-        cv::Point2f anchor{};       // 정착 기준 centroid (원본 좌표)
+        cv::Point3f anchor{};       // 정착 기준 centroid (원본 좌표)
+        bool metric_3d = false;     // anchor가 3D relative(m) 인지
+                                    // (false=2D image px, z 미사용 - 현재 구현)
     };
 
     struct FallData {

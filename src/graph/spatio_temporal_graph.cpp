@@ -62,7 +62,8 @@ namespace edge::graph {
                     const float dwell_sec = static_cast<float>(dwell_ns) / 1e9f;
                     out.push_back(Event{
                         EventType::Loitering, id, trk.class_id,
-                        trk.box, ts_ns, LoiteringData{dwell_sec, st.anchor}
+                        trk.box, ts_ns, LoiteringData{dwell_sec,
+                            cv::Point3f(st.anchor.x, st.anchor.y, 0.0f), false}
                     });
                     st.fired = true; // 같은 정착 구간 중복 발생 방지
                 }
@@ -93,6 +94,7 @@ namespace edge::graph {
         e.type = EventType::Loitering;
         e.track_id = track_id;
         e.class_id = class_id;
+        e.timestamp_ns = ts_ns;
         e.box = box;
         e.payload = std::move(d);
         return e;
@@ -104,6 +106,7 @@ namespace edge::graph {
         e.type = EventType::Fall;
         e.track_id = track_id;
         e.class_id = class_id;
+        e.timestamp_ns = ts_ns;
         e.box = box;
         e.payload = std::move(d);
         return e;
@@ -115,6 +118,7 @@ namespace edge::graph {
         e.type = EventType::Transit;
         e.track_id = track_id;
         e.class_id = class_id;
+        e.timestamp_ns = ts_ns;
         e.box = box;
         e.payload = std::move(d);
         return e;
@@ -136,7 +140,11 @@ namespace edge::graph {
         switch (e.type) {
         case EventType::Loitering: {
             const auto& d = std::get<LoiteringData>(e.payload);
-            os << " loitered " << d.dwell_sec << "s";
+            os << " loitered " << d.dwell_sec << "s at ";
+            if (d.metric_3d)
+                os << "(" << d.anchor.x << ", " << d.anchor.y << ", " << d.anchor.z << ")";
+            else
+                os << "(" << d.anchor.x << ", " << d.anchor.y << ")px";
             break;
         }
         case EventType::Fall: {
