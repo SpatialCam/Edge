@@ -22,6 +22,7 @@
 
 #include "spatial/pinhole_projector.hpp"
 #include "transmit/logging_transmitter.hpp"
+#include "transmit/grpc_client_agent.hpp"
 
 
 // main.cpp는 진입점이라 using 허용
@@ -176,9 +177,15 @@ int main() {
     // ----------------------------------------------
     // 폴백/1차 구현은 LoggingTransmitter(=기존 spdlog 동작). GrpcClientAgent 는
     // 다음 단계에서 USE_GRPC 가드로 이 자리를 대체(또는 감싼다).
-    std::unique_ptr<transmit::ITransmitter> transmitter =
-        std::make_unique<transmit::LoggingTransmitter>();
-    spdlog::info("Transmitter ready (backend=logging)");
+    std::unique_ptr<transmit::ITransmitter> transmitter;
+#ifdef USE_GRPC
+    transmit::GrpcClientAgent::Params gp;
+    if (const char* addr = std::getenv("GRPC_SERVER_ADDRESS")) gp.server_address = addr;
+    if (const char* cam  = std::getenv("CAMERA_ID"))           gp.camera_id = cam;
+    transmitter = std::make_unique<transmit::GrpcClientAgent>(std::move(gp));
+#else
+    transmitter = std::make_unique<transmit::LoggingTransmitter>();
+#endif
 
     // ----------------------------------------------
     // 2. 큐

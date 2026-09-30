@@ -110,6 +110,7 @@ list(APPEND EDGE_SOURCES
 if(USE_GRPC)
     list(APPEND EDGE_SOURCES
         src/transmit/event_mapper.cpp
+        src/transmit/grpc_client_agent.cpp
         ${PROTO_SRCS}
         ${GRPC_SRCS}
     )
