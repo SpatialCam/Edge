@@ -94,6 +94,25 @@ namespace edge::graph {
             float loiter_radius_ratio = 0.05f;
             // 이 시간 이상 anchor 반경 내 정착 시 loitering 1회 발생.
             float loiter_dwell_sec = 3.0f;
+            // 이 시간 이상 반경 내 머물면 "정착 확정" → Transit 의 B 확정 시점.
+            // loiter_dwell 보다 짧아야 정착 순간 Transit → 이후 Loitering 순으로
+            // 나온다(같으면 매번 동일 프레임 충돌 → arbitration 이 Loitering 을 삼킴).
+            float settle_sec = 1.0f;
+
+            // ---- 3D 판정 (k-단위). 기본값은 보수적 placeholder — 타겟(Jetson)
+            //      에서 debug 로그(평활 Z, disp, transit 거리)로 보정할 것. ----
+            // 정착 반경(3D). 평활 지터의 ~3배 이상이어야 정지 중 anchor 가 안 리셋됨.
+            float loiter_radius_rel = 0.10f;
+            // Transit 유의미 거리(3D). loiter_radius_rel 보다 충분히 커야 함.
+            float transit_dist_rel = 0.25f;
+            // Transit 유의미 거리(2D 폴백) = 프레임 폭 × 비율 (720p 폭 1280 → 192px).
+            float transit_dist_ratio = 0.15f;
+            // 3D 평활(현재 위치 추정): 최근 이 시간 안의 유효 position 축별 median.
+            float smooth_window_sec = 1.0f;
+            // 평활값·구간 3D 인정 최소 표본 수. 미만이면 "3D 없음" → 2D 폴백.
+            int smooth_min_samples = 2;
+            // ExitedFrame: 마지막 관측 box 가 프레임 경계에서 이 px 이내.
+            int exit_margin_px = 10;
 
             std::set<int> event_classes{0, 15, 16};
             // loitering 판정 대상 COCO class id 화이트리스트.
@@ -139,29 +158,95 @@ namespace edge::graph {
             spatial::Point3D position;
         };
 
+        // 3D 평활용 표본 (유효 position 만).
+        struct PosSample {
+            std::uint64_t ts_ns;
+            spatial::Point3D p;
+        };
+
         // 트랙별 이벤트 상태. tracker 의 트랙 생애와 동기화(소멸 시 제거).
         // (graph::TrackState 는 Re-ID 상태 enum 이라 이름 분리)
-        struct EventState {
-            // ---- settle / loitering ----
-            bool initialized = false;      // 첫 관측에서 anchor 설정 여부
-            cv::Point2f anchor{};          // 정착 기준 centroid
-            std::uint64_t since_ns = 0;    // 현재 정착 구간 시작 시각
-            bool loiter_fired = false;     // 이번 정착 구간 이벤트 발생 여부(중복 방지)
+         struct EventState {
+            bool initialized = false;      // 첫 관측에서 구간 시작 여부
+            bool settle_enabled = false;   // loitering/transit 대상 클래스
+            int class_id = -1;             // 소멸 시(ExitedFrame) 이벤트용
+
+            // ---- 3D 평활 ----
+            std::deque<PosSample> pos_hist;
+
+            // ---- 현재 정착 구간 (loitering / transit 공용) ----
+            cv::Point2f anchor{};              // 2D 기준점 (구간 시작 centroid)
+            // 3D 는 전부 "평활값" 시간축(비교값과 정합) → lag 는 판정을 일관되게
+            // 늦출 뿐 틀리게 하지 않는다. raw 로 기준을 찍으면 뒤처진 평활값이 기준을
+            // 뒤에서 통과하며 걷는 중 "정착" 오판이 난다(W9 시뮬레이션으로 확인).
+            // 반경 판정 기준점: 구간 첫 K 개 평활값 median 후 고정(creep 방지).
+            std::vector<spatial::Point3D> ref_samples;
+            bool ref3d_valid = false;
+            spatial::Point3D ref3d{};
+            // 구간 좌표(Transit A/B 의 3D, §5-2 정련): 구간 내 평활값 전체 median.
+            std::deque<spatial::Point3D> seg_samples;
+            bool seg3d_valid = false;
+            spatial::Point3D seg3d{};
+            std::uint64_t since_ns = 0;        // 구간 시작 시각
+            bool settled = false;              // dwell ≥ settle_sec 도달
+            bool loiter_fired = false;         // 구간당 1회
+            bool first_segment = true;         // 입장 구간(정착 없이 떠나도 A 후보)
+
+            // ---- Transit 출발점 A ----
+            bool has_origin = false;
+            cv::Point2f origin2d{};
+            bool origin3d_valid = false;
+            spatial::Point3D origin3d{};
+
+            // ---- 마지막 관측 (ExitedFrame 의 B; 3D 는 raw — 이동 중이라 평활 lag 회피) ----
+            cv::Rect last_box{};
+            std::uint64_t last_seen_ns = 0;
+            cv::Point2f last2d{};
+            bool last3d_valid = false;
+            spatial::Point3D last3d{};
+
             // ---- fall ----
             std::deque<FallSample> fall_hist;  // window 내 관측 이력
             bool fall_fired = false;           // 일어설 때까지(aspect 회복) 재발생 금지
         };
 
+        // checkSettle 결과: 같은 프레임에 두 후보가 날 수 있어 둘 다 반환
+        // → 우선순위 선택은 checkAnomalies(arbitration) 한 곳에서.
+        struct SettleResult {
+            std::optional<Event> transit;
+            std::optional<Event> loitering;
+        };
+
         void checkAnomalies(std::uint64_t ts_ns, std::vector<Event>& out);
+        std::optional<spatial::Point3D> smoothPosition(const Track& trk, EventState& st,
+                                                       std::uint64_t ts_ns) const;
         std::optional<Event> checkFall(const Track& trk, EventState& st,
                                        std::uint64_t ts_ns) const;
-        std::optional<Event> checkLoitering(const Track& trk, EventState& st,
-                                            std::uint64_t ts_ns) const;
+        SettleResult checkSettle(const Track& trk, EventState& st, std::uint64_t ts_ns,
+                                 const std::optional<spatial::Point3D>& s3) const;
+        std::optional<Event> checkExit(int track_id, const EventState& st) const;
+        std::optional<TransitData> makeTransit(
+            const cv::Point2f& a2, bool a3_valid, const spatial::Point3D& a3,
+            const cv::Point2f& b2, bool b3_valid, const spatial::Point3D& b3,
+            TransitEnd end) const;
+        void addSegmentSample(EventState& st,
+                              const std::optional<spatial::Point3D>& s3) const;
+        static void startSegment(EventState& st, const cv::Point2f& c,
+                                 std::uint64_t ts_ns);
 
         ObjectTracker tracker_;
+        int frame_width_;
         int frame_height_;
+        // settle / loitering / transit
         float loiter_radius_px_;
         std::uint64_t loiter_dwell_ns_;
+        std::uint64_t settle_ns_;
+        float loiter_radius_rel_;
+        float transit_dist_rel_;
+        float transit_dist_ratio_;
+        std::uint64_t smooth_window_ns_;
+        int smooth_min_samples_;
+        int exit_margin_px_;
         std::set<int> event_classes;
         // fall
         std::set<int> fall_classes_;
