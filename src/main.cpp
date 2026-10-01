@@ -180,10 +180,14 @@ int main() {
     std::unique_ptr<transmit::ITransmitter> transmitter;
 #ifdef USE_GRPC
     transmit::GrpcClientAgent::Params gp;
-    if (const char* addr = std::getenv("GRPC_SERVER_ADDRESS")) gp.server_address = addr;
-    if (const char* cam  = std::getenv("CAMERA_ID"))           gp.camera_id = cam;
+    if (!cfg.grpc_server_address.empty()) gp.server_address = cfg.grpc_server_address;
+    if (!cfg.camera_id.empty())           gp.camera_id      = cfg.camera_id;
     transmitter = std::make_unique<transmit::GrpcClientAgent>(std::move(gp));
 #else
+    if (!cfg.grpc_server_address.empty())
+        spdlog::warn("GRPC_SERVER_ADDRESS='{}' is set but built without USE_GRPC "
+                     "-> LoggingTransmitter (events are NOT sent)",
+                     cfg.grpc_server_address);
     transmitter = std::make_unique<transmit::LoggingTransmitter>();
 #endif
 
