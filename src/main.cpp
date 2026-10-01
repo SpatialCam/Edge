@@ -166,9 +166,9 @@ int main() {
     graph::SpatioTemporalGraph::Params graph_params;
     graph_params.event_classes = cfg.event_classes;
     graph::SpatioTemporalGraph stgraph(
-        cfg.width, graph_params);
-    spdlog::info("SpatioTemporalGraph ready (frame_width={}, loiter_classes={})",
-                 cfg.width,
+        cfg.width, cfg.height, graph_params);
+    spdlog::info("SpatioTemporalGraph ready ({}x{}, loiter_classes={})",
+                 cfg.width, cfg.height,
                  cfg.event_classes.empty() ? std::string("all")
                                            : std::to_string(cfg.event_classes.size()));
 

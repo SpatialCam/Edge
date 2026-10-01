@@ -6,6 +6,8 @@
 #include <opencv2/core/types.hpp>
 
 #include <cstdint>
+#include <deque>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <vector>
@@ -97,9 +99,23 @@ namespace edge::graph {
             // loitering 판정 대상 COCO class id 화이트리스트.
             // 비면(empty) = 전체 허용(필터 off). 기본 person(0)/cat(15)/dog(16).
             // 정적 가구(소파57/화분58/책73/꽃병75/식탁60)는 상시 오발생 → 제외.
+
+            // ---- Fall (bbox 1차, event_model §1.2 예외) ----
+            // 판정 대상. person 만 — aspect 휴리스틱은 직립 보행 체형 전제.
+            std::set<int> fall_classes{0};
+            // "서 있었다": window 안에 h/w ≥ 이 값인 관측이 있어야 함.
+            float fall_aspect_standing = 1.5f;
+            // "넘어졌다": 현재 h/w ≤ 이 값.
+            float fall_aspect_fallen = 0.7f;
+            // 서 있던 관측 → 현재 까지 허용 시간. 천천히 눕기(> window)와 구분.
+            float fall_window_sec = 1.0f;
+            // centroid 하강량 / 프레임 높이 ≥ 이 값. 줍기·숙이기(중심 하강 작음) 배제.
+            float fall_descent_min = 0.05f;
+            // depth_confirmed: 전·후 3D 의 |ΔZ|/Z ≤ 이 값 (같은 거리의 같은 물체).
+            float fall_z_consistency = 0.5f;
         };
 
-        SpatioTemporalGraph(int frame_width, Params params);
+        SpatioTemporalGraph(int frame_width, int frame_height, Params params);
 
         /**
          * 한 프레임 처리: detection 에 trackId 부여(in-place) + 이벤트 판별.
@@ -113,19 +129,48 @@ namespace edge::graph {
         const ObjectTracker& tracker() const { return tracker_; }
 
     private:
+        // Fall 판정용 관측 표본 (관측된 프레임만 쌓임).
+
+        struct FallSample {
+            std::uint64_t ts_ns;
+            float aspect;               // h / w
+            float cy;                   // box centroid y (원본 px)
+            bool has_position;
+            spatial::Point3D position;
+        };
+
+        // 트랙별 이벤트 상태. tracker 의 트랙 생애와 동기화(소멸 시 제거).
+        // (graph::TrackState 는 Re-ID 상태 enum 이라 이름 분리)
+        struct EventState {
+            // ---- settle / loitering ----
+            bool initialized = false;      // 첫 관측에서 anchor 설정 여부
+            cv::Point2f anchor{};          // 정착 기준 centroid
+            std::uint64_t since_ns = 0;    // 현재 정착 구간 시작 시각
+            bool loiter_fired = false;     // 이번 정착 구간 이벤트 발생 여부(중복 방지)
+            // ---- fall ----
+            std::deque<FallSample> fall_hist;  // window 내 관측 이력
+            bool fall_fired = false;           // 일어설 때까지(aspect 회복) 재발생 금지
+        };
+
         void checkAnomalies(std::uint64_t ts_ns, std::vector<Event>& out);
+        std::optional<Event> checkFall(const Track& trk, EventState& st,
+                                       std::uint64_t ts_ns) const;
+        std::optional<Event> checkLoitering(const Track& trk, EventState& st,
+                                            std::uint64_t ts_ns) const;
 
         ObjectTracker tracker_;
+        int frame_height_;
         float loiter_radius_px_;
         std::uint64_t loiter_dwell_ns_;
         std::set<int> event_classes;
+        // fall
+        std::set<int> fall_classes_;
+        float fall_aspect_standing_;
+        float fall_aspect_fallen_;
+        std::uint64_t fall_window_ns_;
+        float fall_descent_min_;
+        float fall_z_consistency_;
 
-        // 트랙별 정착(loitering) 상태. tracker 의 트랙 생애와 동기화(소멸 시 제거).
-        struct LoiterState {
-            cv::Point2f anchor;       // 정착 기준 centroid
-            std::uint64_t since_ns;   // 현재 정착 구간 시작 시각
-            bool fired;               // 이번 정착 구간 이벤트 발생 여부(중복 방지)
-        };
-        std::unordered_map<int, LoiterState> loiter_;
+        std::unordered_map<int, EventState> state_;
     };
 }
