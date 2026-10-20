@@ -27,6 +27,50 @@ float get_env_float(const char* key, float fallback) {
     try{return std::stof(v);} catch (...){ return fallback;}
 }
 
+    // 튜닝 키 전용 엄격 파싱 (W10-A).
+    //   미설정/빈 값      → nullopt, 로그 없음 (= 기본값 의도)
+    //   숫자 아님/잔여문자 → warn + nullopt ("0.1x", "abc" 거부)
+    //   범위 밖/NaN        → warn + nullopt
+    // 기존 get_env_float 은 실패를 조용히 삼키고 "0.1x" 를 0.1 로 받는다.
+    // 기존 키의 동작을 바꾸지 않기 위해 별도 함수로 둔다.
+    std::optional<float> get_env_opt_float(const char* key, float lo, float hi) {
+    const char* v = std::getenv(key);
+    if (!v || !*v) return std::nullopt;
+    float f = 0.0f;
+    try {
+        std::size_t pos = 0;
+        f = std::stof(v, &pos);
+        if (pos != std::strlen(v)) throw std::invalid_argument("trailing chars");
+    } catch (...) {
+        spdlog::warn("{}='{}' is not a number -> default", key, v);
+        return std::nullopt;
+    }
+    if (!(f >= lo && f <= hi)) {   // NaN 은 비교가 전부 false → 여기서 걸림
+        spdlog::warn("{}={} out of range [{}, {}] -> default", key, f, lo, hi);
+        return std::nullopt;
+    }
+    return f;
+}
+
+    std::optional<int> get_env_opt_int(const char* key, int lo, int hi) {
+    const char* v = std::getenv(key);
+    if (!v || !*v) return std::nullopt;
+    int n = 0;
+    try {
+        std::size_t pos = 0;
+        n = std::stoi(v, &pos);
+        if (pos != std::strlen(v)) throw std::invalid_argument("trailing chars");
+    } catch (...) {
+        spdlog::warn("{}='{}' is not an integer -> default", key, v);
+        return std::nullopt;
+    }
+    if (n < lo || n > hi) {
+        spdlog::warn("{}={} out of range [{}, {}] -> default", key, n, lo, hi);
+        return std::nullopt;
+    }
+    return n;
+}
+
 std::set<int> parse_int_csv(const std::string& s) {
     std::set<int> out;
     std::stringstream ss(s);
@@ -137,6 +181,36 @@ PipelineConfig PipelineConfig::from_env() {
                  cfg.camera_id.empty() ? std::string("(agent default)")
                                        : cfg.camera_id);
 
+    cfg.depth_engine_path = get_env("DEPTH_ENGINE_PATH",
+                                    "models/depth_anything_v2_vits.fp16.engine");
+
+    // ---- 튜닝 키 (W10-A). PIPELINE_STR early-return 보다 앞에서 파싱 ----
+    // 키 = <소유자 접두사> + 필드명 대문자. 범위는 "명백한 오입력" 차단용이고,
+    // 임계 간 관계(transit > loiter 등)는 SpatioTemporalGraph 생성자가 검사한다.
+    auto& t = cfg.tracker_tuning;
+    t.iou_thresh = get_env_opt_float("TRACKER_IOU_THRESH", 0.01f, 1.0f);
+    t.max_missed = get_env_opt_int  ("TRACKER_MAX_MISSED", 0, 1000);
+
+    auto& g = cfg.graph_tuning;
+    g.loiter_radius_ratio  = get_env_opt_float("GRAPH_LOITER_RADIUS_RATIO",  0.001f, 1.0f);
+    g.loiter_dwell_sec     = get_env_opt_float("GRAPH_LOITER_DWELL_SEC",     0.1f,  600.0f);
+    g.settle_sec           = get_env_opt_float("GRAPH_SETTLE_SEC",           0.1f,  600.0f);
+    g.loiter_radius_rel    = get_env_opt_float("GRAPH_LOITER_RADIUS_REL",    0.001f, 10.0f);
+    g.transit_dist_rel     = get_env_opt_float("GRAPH_TRANSIT_DIST_REL",     0.001f, 10.0f);
+    g.transit_dist_ratio   = get_env_opt_float("GRAPH_TRANSIT_DIST_RATIO",   0.001f, 1.0f);
+    g.smooth_window_sec    = get_env_opt_float("GRAPH_SMOOTH_WINDOW_SEC",    0.05f, 10.0f);
+    g.smooth_min_samples   = get_env_opt_int  ("GRAPH_SMOOTH_MIN_SAMPLES",   1, 64);
+    g.exit_margin_px       = get_env_opt_int  ("GRAPH_EXIT_MARGIN_PX",       0, 500);
+    g.fall_aspect_standing = get_env_opt_float("GRAPH_FALL_ASPECT_STANDING", 0.1f, 10.0f);
+    g.fall_aspect_fallen   = get_env_opt_float("GRAPH_FALL_ASPECT_FALLEN",   0.1f, 10.0f);
+    g.fall_window_sec      = get_env_opt_float("GRAPH_FALL_WINDOW_SEC",      0.1f, 10.0f);
+    g.fall_descent_min     = get_env_opt_float("GRAPH_FALL_DESCENT_MIN",     0.0f, 1.0f);
+    g.fall_z_consistency   = get_env_opt_float("GRAPH_FALL_Z_CONSISTENCY",   0.0f, 10.0f);
+
+    auto& s = cfg.sampler_tuning;
+    s.inner_ratio = get_env_opt_float("DEPTH_SAMPLER_INNER_RATIO", 0.0f, 1.0f);
+    s.percentile  = get_env_opt_float("DEPTH_SAMPLER_PERCENTILE",  0.0f, 1.0f);
+    s.max_samples = get_env_opt_int  ("DEPTH_SAMPLER_MAX_SAMPLES", 1, 1 << 20);
 
     // 1순위: 통째로 덮어쓰기
     std::string full = get_env("PIPELINE_STR", "");

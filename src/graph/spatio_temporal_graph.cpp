@@ -128,6 +128,10 @@ namespace edge::graph {
         if (settle_ns_ >= loiter_dwell_ns_)
             spdlog::warn("graph: settle_sec >= loiter_dwell_sec — Transit/Loitering "
                          "same-frame collision every settle");
+        if (fall_aspect_fallen_ >= fall_aspect_standing_)
+            spdlog::warn("graph: fall_aspect_fallen({}) >= fall_aspect_standing({}) "
+                         "— standing/fallen bands overlap",
+                         fall_aspect_fallen_, fall_aspect_standing_);
     }
 
     std::vector<Event> SpatioTemporalGraph::update(
