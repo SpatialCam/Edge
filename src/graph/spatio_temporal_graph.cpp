@@ -1,15 +1,134 @@
 #include "graph/spatio_temporal_graph.hpp"
 
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <iomanip>
+#include <sstream>
 
 namespace edge::graph {
-    SpatioTemporalGraph::SpatioTemporalGraph(int frame_width, Params params)
+    namespace {
+        float dist2(const cv::Point2f& a, const cv::Point2f& b) {
+            const float dx = a.x - b.x;
+            const float dy = a.y - b.y;
+            return std::sqrt(dx * dx + dy * dy);
+        }
+
+        float dist3(const spatial::Point3D& a, const spatial::Point3D& b) {
+            const float dx = a.x - b.x;
+            const float dy = a.y - b.y;
+            const float dz = a.z - b.z;
+            return std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+
+        cv::Point2f centroid(const cv::Rect& b) {
+            return cv::Point2f(b.x + b.width * 0.5f, b.y + b.height * 0.5f);
+        }
+
+        cv::Point3f toCv(const spatial::Point3D& p) { return cv::Point3f(p.x, p.y, p.z); }
+
+        // 축별 median (n 은 수~수십 개). 짝수면 상위 중앙값. 빈 범위면 nullopt.
+        template <class It>
+        std::optional<spatial::Point3D> median3(It begin, It end) {
+            if (begin == end) return std::nullopt;
+            std::array<std::vector<float>, 3> ax;
+            for (It it = begin; it != end; ++it) {
+                ax[0].push_back(it->x);
+                ax[1].push_back(it->y);
+                ax[2].push_back(it->z);
+            }
+            const std::size_t n = ax[0].size();
+            spatial::Point3D m;
+            float* out[3] = {&m.x, &m.y, &m.z};
+            for (int k = 0; k < 3; ++k) {
+                std::nth_element(ax[k].begin(), ax[k].begin() + n / 2, ax[k].end());
+                *out[k] = ax[k][n / 2];
+            }
+            return m;
+        }
+
+        constexpr std::size_t kMaxSegSamples = 32;  // 구간 3D 표본 상한(최근 우선)
+        // 반경 판정 기준점은 구간 첫 K 개 평활값의 median 으로 만든 뒤 고정.
+        // 계속 갱신하면 걷는 동안 기준점이 사람을 따라가(creep) 반경을 못 벗어난다.
+        // K 는 스윕(3/4/5)으로 선정: 3 만 느린 걸음 검출과 지터 내성을 둘 다 만족.
+        constexpr std::size_t kRefSamples = 3;
+
+        std::uint64_t toNs(float sec) { return static_cast<std::uint64_t>(sec * 1e9f); }
+
+        std::uint64_t elapsed(std::uint64_t now, std::uint64_t since) {
+            // ts 역전(언더플로) 방어: join nearest 로 ts 가 드물게 뒤섞일 수 있음.
+            return (now >= since) ? (now - since) : 0;
+        }
+    }
+
+    // ================= Segment / SettleState =================
+
+    SpatioTemporalGraph::Segment SpatioTemporalGraph::Segment::begin(
+        const cv::Point2f& c, std::uint64_t ts_ns) {
+        Segment s;
+        s.anchor = c;
+        s.since_ns = ts_ns;
+        return s;
+    }
+
+    void SpatioTemporalGraph::Segment::add(const std::optional<spatial::Point3D>& s3) {
+        if (!s3) return;
+        if (ref.size() < kRefSamples) ref.push_back(*s3);   // 첫 K 개 이후 기준점 고정
+        samples.push_back(*s3);
+        if (samples.size() > kMaxSegSamples) samples.pop_front();
+    }
+
+    std::optional<spatial::Point3D> SpatioTemporalGraph::Segment::ref3d() const {
+        return median3(ref.begin(), ref.end());
+    }
+
+    std::optional<spatial::Point3D> SpatioTemporalGraph::Segment::pos3d() const {
+        // 출발/도착 ramp 몇 프레임이 섞여도 정지 표본이 다수라 정지 위치로 수렴.
+        return median3(samples.begin(), samples.end());
+    }
+
+    SpatioTemporalGraph::Loc SpatioTemporalGraph::SettleState::lastLoc() const {
+        return Loc{centroid(last_box), last3d};
+    }
+
+    // ================= SpatioTemporalGraph =================
+
+    SpatioTemporalGraph::SpatioTemporalGraph(int frame_width, int frame_height,
+                                             Params params)
         : tracker_(params.tracker),
+          frame_width_(frame_width),
+          frame_height_(frame_height),
           loiter_radius_px_(static_cast<float>(frame_width) *
               params.loiter_radius_ratio),
-          loiter_dwell_ns_(static_cast<std::uint64_t>(
-              params.loiter_dwell_sec * 1e9f)),
-          event_classes(std::move(params.event_classes))  {}
+          loiter_dwell_ns_(toNs(params.loiter_dwell_sec)),
+          settle_ns_(toNs(params.settle_sec)),
+          loiter_radius_rel_(params.loiter_radius_rel),
+          transit_dist_rel_(params.transit_dist_rel),
+          transit_dist_ratio_(params.transit_dist_ratio),
+          smooth_window_ns_(toNs(params.smooth_window_sec)),
+          smooth_min_samples_(std::max(1, params.smooth_min_samples)),
+          exit_margin_px_(params.exit_margin_px),
+          event_classes_(std::move(params.event_classes)),
+          fall_classes_(std::move(params.fall_classes)),
+          fall_aspect_standing_(params.fall_aspect_standing),
+          fall_aspect_fallen_(params.fall_aspect_fallen),
+          fall_window_ns_(toNs(params.fall_window_sec)),
+          fall_descent_min_(params.fall_descent_min),
+          fall_z_consistency_(params.fall_z_consistency) {
+        // 임계 관계 sanity — 깨지면 정착 지터만으로 Transit 이 나거나
+        // 정착/이동 경계가 뒤집힌다. 동작은 시키되 경고로 드러낸다.
+        if (transit_dist_rel_ <= loiter_radius_rel_)
+            spdlog::warn("graph: transit_dist_rel({}) <= loiter_radius_rel({})",
+                         transit_dist_rel_, loiter_radius_rel_);
+        if (transit_dist_ratio_ * frame_width_ <= loiter_radius_px_)
+            spdlog::warn("graph: transit 2D dist({}px) <= loiter radius({}px)",
+                         transit_dist_ratio_ * frame_width_, loiter_radius_px_);
+        if (settle_ns_ >= loiter_dwell_ns_)
+            spdlog::warn("graph: settle_sec >= loiter_dwell_sec — Transit/Loitering "
+                         "same-frame collision every settle");
+    }
 
     std::vector<Event> SpatioTemporalGraph::update(
         std::vector<inference::Detection>& dets, std::uint64_t ts_ns) {
@@ -20,67 +139,350 @@ namespace edge::graph {
         return events;
     }
 
+    bool SpatioTemporalGraph::isSettleClass(int class_id) const {
+        // loitering/transit 대상: 빈 집합 = 전체 허용.
+        return event_classes_.empty() || event_classes_.count(class_id) > 0;
+    }
+
     void SpatioTemporalGraph::checkAnomalies(std::uint64_t ts_ns,
                                              std::vector<Event>& out) {
         const auto& tracks = tracker_.tracks();
 
-        // ---- 1) 트랙별 정착/이동 갱신 + loitering 판별 ----
+        // ---- 1) 트랙별 판정 + arbitration ----
         for (const auto& kv : tracks) {
             const int id = kv.first;
             const Track& trk = kv.second;
 
-            // loitering 은 사람/반려동물 행동만. 정적 가구(소파57/화분58/책73/
-            // 꽃병75/식탁60 등)는 제외 — 안 움직여서 항상 loitering 으로 오발생.
-            if (!event_classes.empty() &&
-                event_classes.count(trk.class_id) == 0)
-                continue;
+            // 대상 클래스: loitering/transit 은 사람/반려동물(event_classes),
+            // fall 은 person(fall_classes). 정적 가구는 둘 다 아님 → 상태도 안 만듦.
+            const bool want_settle = isSettleClass(trk.class_id);
+            const bool want_fall = fall_classes_.count(trk.class_id) > 0;
+            if (!want_settle && !want_fall) continue;
 
-            const cv::Point2f c(
-                trk.box.x + trk.box.width * 0.5f,
-                trk.box.y + trk.box.height * 0.5f);
+            // 관측 게이트: 이번 프레임 미매칭 트랙은 box 가 고정된 유령 —
+            // 판정에서 제외(ghost loitering 방지). 상태는 보존(재관측 시 이어감).
+            if (trk.missed_frames > 0) continue;
 
-            auto it = loiter_.find(id);
-            if (it == loiter_.end()) {
-                // 새 트랙: 현재 위치를 anchor 로 정착 시작
-                loiter_.emplace(id, LoiterState{c, ts_ns, false});
-                continue;
+            EventState& st = state_[id];
+            SettleState& ss = st.settle;
+            ss.class_id = trk.class_id;
+            const auto s3 = smoothPosition(trk, ss.pos_hist, ts_ns);
+
+            // Arbitration: Fall > Transit > Loitering. 낮은 쪽도 평가는 한다 —
+            // 상태 갱신은 매 관측마다 필요하고, 밀린 후보는 내부 fired 로 소비된다.
+            std::optional<Event> chosen;
+            if (want_fall) {
+                if (auto e = checkFall(trk, st.fall, ts_ns)) chosen = std::move(e);
             }
-
-            LoiterState& st = it->second;
-            const float dx = c.x - st.anchor.x;
-            const float dy = c.y - st.anchor.y;
-            const float disp = std::sqrt(dx * dx + dy * dy);
-
-            if (disp <= loiter_radius_px_) {
-                // anchor 반경 내 = 정착 유지. dwell 누적.
-                // ts 역전(언더플로) 방어: join nearest 로 ts 가 드물게 뒤섞일 수 있음.
-                const std::uint64_t dwell_ns =
-                    (ts_ns >= st.since_ns) ? (ts_ns - st.since_ns) : 0;
-                if (!st.fired && dwell_ns >= loiter_dwell_ns_) {
-                    const float dwell_sec = static_cast<float>(dwell_ns) / 1e9f;
-                    out.push_back(Event{
-                        EventType::Loitering, id, trk.class_id,
-                        trk.box, ts_ns, dwell_sec
-                    });
-                    st.fired = true; // 같은 정착 구간 중복 발생 방지
-                }
+            if (want_settle) {
+                SettleResult r = checkSettle(trk, ss, ts_ns, s3);
+                if (r.transit && !chosen) chosen = std::move(r.transit);
+                if (r.loitering && !chosen) chosen = std::move(r.loitering);
             }
-            else {
-                // 반경 이탈 = 이동. anchor/타이머 리셋.
-                st.anchor = c;
-                st.since_ns = ts_ns;
-                st.fired = false;
-            }
+            if (chosen) out.push_back(std::move(*chosen));
+
+            // 마지막 관측 (트랙 소멸 시 ExitedFrame 의 B)
+            ss.last_box = trk.box;
+            ss.last_seen_ns = ts_ns;
+            ss.last3d = trk.has_position ? std::optional<spatial::Point3D>(trk.position)
+                                         : std::nullopt;
         }
 
-        // ---- 2) 소멸 트랙의 loiter 상태 정리(메모리 동기화) ----
-        for (auto it = loiter_.begin(); it != loiter_.end();) {
+        // ---- 2) 소멸 트랙: ExitedFrame 판정 후 상태 정리 ----
+        // tracker 가 max_missed 초과로 지운 시점에 판정하므로 발생이 그만큼 늦다.
+        // timestamp 는 last_seen_ns(마지막 관측)라 데이터상 시각은 정확.
+        for (auto it = state_.begin(); it != state_.end();) {
             if (tracks.find(it->first) == tracks.end()) {
-                it = loiter_.erase(it);
+                if (auto e = checkExit(it->first, it->second.settle))
+                    out.push_back(std::move(*e));
+                it = state_.erase(it);
             }
             else {
                 ++it;
             }
         }
+    }
+
+    std::optional<spatial::Point3D> SpatioTemporalGraph::smoothPosition(
+        const Track& trk, std::deque<PosSample>& hist, std::uint64_t ts_ns) const {
+        // window 밖 표본 제거 (ts 역전 시 언더플로 방어 — checkFall 과 동일 규칙)
+        while (!hist.empty()) {
+            const std::uint64_t t0 = hist.front().ts_ns;
+            if (ts_ns > t0 && ts_ns - t0 > smooth_window_ns_) hist.pop_front();
+            else break;
+        }
+        if (trk.has_position) hist.push_back(PosSample{ts_ns, trk.position});
+
+        if (hist.size() < static_cast<std::size_t>(smooth_min_samples_))
+            return std::nullopt;
+        std::vector<spatial::Point3D> v;
+        v.reserve(hist.size());
+        for (const auto& s : hist) v.push_back(s.p);
+        return median3(v.begin(), v.end());
+    }
+
+    std::optional<TransitData> SpatioTemporalGraph::makeTransit(
+        const Loc& a, const Loc& b, TransitEnd end) const {
+        TransitData d;
+        d.end = end;
+        // §5-2: metric_3d = (A 3D) ∧ (B 3D). 하나라도 없으면 2D — 섞지 않는다.
+        if (a.p3 && b.p3) {
+            const float dist = dist3(*a.p3, *b.p3);
+            spdlog::debug("graph: transit cand 3D dist={:.3f} (thr {:.3f})",
+                          dist, transit_dist_rel_);
+            if (dist < transit_dist_rel_) return std::nullopt;
+            d.from = toCv(*a.p3);
+            d.to = toCv(*b.p3);
+            d.metric_3d = true;
+        }
+        else {
+            const float ratio = dist2(a.px, b.px) / static_cast<float>(frame_width_);
+            spdlog::debug("graph: transit cand 2D dist={:.3f}W (thr {:.3f}W)",
+                          ratio, transit_dist_ratio_);
+            if (ratio < transit_dist_ratio_) return std::nullopt;
+            d.from = cv::Point3f(a.px.x, a.px.y, 0.0f);
+            d.to = cv::Point3f(b.px.x, b.px.y, 0.0f);
+            d.metric_3d = false;
+        }
+        return d;
+    }
+
+    SpatioTemporalGraph::SettleResult SpatioTemporalGraph::checkSettle(
+        const Track& trk, SettleState& ss, std::uint64_t ts_ns,
+        const std::optional<spatial::Point3D>& s3) const {
+        SettleResult r;
+        const cv::Point2f c = centroid(trk.box);
+
+        if (!ss.seg) {
+            // 새 트랙: 입장 구간 시작 (first_segment = true 기본값)
+            ss.seg = Segment::begin(c, ts_ns);
+            ss.seg->add(s3);
+            return r;
+        }
+        Segment& seg = *ss.seg;
+
+        // 이동 판정: 3D 우선(현재 평활 3D·구간 기준점 모두 있음), 아니면 2D 폴백.
+        // 한 거리 계산에 2D/3D 혼합 금지.
+        const auto ref = seg.ref3d();
+        const bool use3d = s3 && ref;
+        const float disp = use3d ? dist3(*s3, *ref) : dist2(c, seg.anchor);
+        const float radius = use3d ? loiter_radius_rel_ : loiter_radius_px_;
+        spdlog::debug("graph: trk={} {} disp={:.3f} r={:.3f} Z={:.3f} dwell={:.1f}s",
+                      trk.track_id, use3d ? "3D" : "2D", disp, radius,
+                      s3 ? s3->z : -1.0f, elapsed(ts_ns, seg.since_ns) / 1e9);
+
+        if (disp > radius) {
+            // 구간 종료. 정착했던 구간(또는 입장 구간)이면 Transit 출발점 A 로 보존.
+            // 정착 없이 지나간 구간(이동 중 매 프레임 리셋)은 A 를 덮어쓰지 않는다.
+            if (seg.settled || ss.first_segment) ss.origin = seg.loc();
+            ss.first_segment = false;
+            seg = Segment::begin(c, ts_ns);
+            seg.add(s3);
+            return r;
+        }
+
+        // 반경 내 = 정착 유지.
+        seg.add(s3);
+        const std::uint64_t dwell_ns = elapsed(ts_ns, seg.since_ns);
+
+        // 정착 확정 → B 확정 → A→B Transit 판정. A 는 판정 후 소비(성립 여부 무관):
+        // 다음 Transit 은 이 B 를 떠날 때 새 A 로 시작.
+        if (!seg.settled && dwell_ns >= settle_ns_) {
+            seg.settled = true;
+            if (ss.origin) {
+                if (auto d = makeTransit(*ss.origin, seg.loc(), TransitEnd::Settled))
+                    r.transit = Event::transit(trk.track_id, trk.class_id, trk.box,
+                                               ts_ns, *d);
+                ss.origin.reset();
+            }
+        }
+
+        if (!seg.loiter_fired && dwell_ns >= loiter_dwell_ns_) {
+            seg.loiter_fired = true; // 구간당 1회(밀려도 소비)
+            LoiteringData d;
+            d.dwell_sec = static_cast<float>(dwell_ns) / 1e9f;
+            if (const auto p = seg.pos3d()) {
+                d.anchor = toCv(*p);
+                d.metric_3d = true;
+            }
+            else {
+                d.anchor = cv::Point3f(seg.anchor.x, seg.anchor.y, 0.0f);
+                d.metric_3d = false;
+            }
+            r.loitering = Event::loitering(trk.track_id, trk.class_id, trk.box,
+                                           ts_ns, d);
+        }
+        return r;
+    }
+
+    std::optional<Event> SpatioTemporalGraph::checkExit(int track_id,
+                                                        const SettleState& ss) const {
+        if (!ss.seg || !isSettleClass(ss.class_id)) return std::nullopt;
+
+        // 프레임 이탈 = 마지막 관측 box 가 경계 접촉 (+ 트랙 소멸 = 호출 시점).
+        // 경계가 아닌 곳에서 사라짐(가림/미검출/문 안으로)은 Transit 아님.
+        const cv::Rect& b = ss.last_box;
+        const bool at_border =
+            b.x <= exit_margin_px_ || b.y <= exit_margin_px_ ||
+            b.x + b.width >= frame_width_ - exit_margin_px_ ||
+            b.y + b.height >= frame_height_ - exit_margin_px_;
+        if (!at_border) return std::nullopt;
+
+        // A: 마지막 구간이 정착 상태였거나 입장 구간이면 그 구간 자체,
+        //    아니면(이동 중 이탈) 보존된 A.
+        std::optional<Loc> a;
+        if (ss.seg->settled || ss.first_segment) a = ss.seg->loc();
+        else a = ss.origin;
+        if (!a) return std::nullopt;
+
+        auto d = makeTransit(*a, ss.lastLoc(), TransitEnd::ExitedFrame);
+        if (!d) return std::nullopt;
+        return Event::transit(track_id, ss.class_id, ss.last_box, ss.last_seen_ns, *d);
+    }
+
+    std::optional<Event> SpatioTemporalGraph::checkFall(
+        const Track& trk, FallState& fs, std::uint64_t ts_ns) const {
+        if (trk.box.width <= 0 || trk.box.height <= 0) return std::nullopt;
+
+        const float aspect = static_cast<float>(trk.box.height) /
+                             static_cast<float>(trk.box.width);
+        const float cy = trk.box.y + trk.box.height * 0.5f;
+
+        // window 밖 표본 제거. ts 역전(join nearest) 시 언더플로 방어:
+        // 현재보다 미래 시각 표본은 오래된 것으로 보지 않고 남긴다.
+        while (!fs.hist.empty()) {
+            const std::uint64_t t0 = fs.hist.front().ts_ns;
+            if (ts_ns > t0 && ts_ns - t0 > fall_window_ns_) fs.hist.pop_front();
+            else break;
+        }
+
+        std::optional<Event> ev;
+
+        if (fs.fired) {
+            // 같은 낙하로 재발생 금지. 다시 서면(aspect 회복) 에피소드 종료.
+            if (aspect >= fall_aspect_standing_) fs.fired = false;
+        }
+        else if (aspect <= fall_aspect_fallen_) {
+            // window 안에서 "서 있던" 가장 최근 표본 → transition 최소로 측정.
+            for (auto it = fs.hist.rbegin(); it != fs.hist.rend(); ++it) {
+                if (it->aspect < fall_aspect_standing_) continue;
+
+                const float descent = (cy - it->cy) /
+                                      static_cast<float>(frame_height_);
+                if (descent < fall_descent_min_) break; // 최근 직립 표본 기준 미달 → 낙하 아님
+
+                FallData d;
+                d.aspect_before = it->aspect;
+                d.aspect_after = aspect;
+                d.descent_ratio = descent;
+                d.transition_sec = (ts_ns >= it->ts_ns)
+                    ? static_cast<float>(ts_ns - it->ts_ns) / 1e9f : 0.0f;
+                // depth 보조 확증: 전·후 모두 3D 이고, 같은 거리(Z 일관 —
+                // ID switch/겹침 artifact 아님)에서 Y(카메라 좌표, 아래 +)가 증가.
+                // ground-plane 이 없으므로 "바닥 도달" 증명은 아니다(§6).
+                if (it->has_position && trk.has_position && it->position.z > 0.0f) {
+                    const float dz = std::fabs(trk.position.z - it->position.z) /
+                                     it->position.z;
+                    d.depth_confirmed = (dz <= fall_z_consistency_) &&
+                                        (trk.position.y > it->position.y);
+                }
+                ev = Event::fall(trk.track_id, trk.class_id, trk.box, ts_ns, d);
+                fs.fired = true;
+                break;
+            }
+        }
+
+        fs.hist.push_back(FallSample{ts_ns, aspect, cy,
+                                          trk.has_position, trk.position});
+        return ev;
+    }
+
+    // -- Event 팩토리 (type/payload 생성) --
+    Event Event::loitering(int track_id, int class_id, cv::Rect box,
+                           std::uint64_t ts_ns, LoiteringData d) {
+        Event e;
+        e.type = EventType::Loitering;
+        e.track_id = track_id;
+        e.class_id = class_id;
+        e.timestamp_ns = ts_ns;
+        e.box = box;
+        e.payload = std::move(d);
+        return e;
+    }
+
+    Event Event::fall(int track_id, int class_id, cv::Rect box,
+                      std::uint64_t ts_ns, FallData d) {
+        Event e;
+        e.type = EventType::Fall;
+        e.track_id = track_id;
+        e.class_id = class_id;
+        e.timestamp_ns = ts_ns;
+        e.box = box;
+        e.payload = std::move(d);
+        return e;
+    }
+
+    Event Event::transit(int track_id, int class_id, cv::Rect box,
+                         std::uint64_t ts_ns, TransitData d) {
+        Event e;
+        e.type = EventType::Transit;
+        e.track_id = track_id;
+        e.class_id = class_id;
+        e.timestamp_ns = ts_ns;
+        e.box = box;
+        e.payload = std::move(d);
+        return e;
+    }
+
+    // -- describe: payload 별 RAG 시맨틱 태그 --
+    namespace {
+        std::string track_prefix(const Event& e) {
+            std::ostringstream os;
+            os << "track " << e.track_id << " (class " << e.class_id << ")";
+            return os.str();
+        }
+    }
+
+    std::string describe(const Event& e) {
+        std::ostringstream os;
+        os << track_prefix(e) << std::fixed << std::setprecision(1);
+
+        switch (e.type) {
+        case EventType::Loitering: {
+            const auto& d = std::get<LoiteringData>(e.payload);
+            os << " loitered " << d.dwell_sec << "s at ";
+            if (d.metric_3d)
+                os << "(" << d.anchor.x << ", " << d.anchor.y << ", " << d.anchor.z << ")";
+            else
+                os << "(" << d.anchor.x << ", " << d.anchor.y << ")px";
+            break;
+        }
+        case EventType::Fall: {
+            const auto& d = std::get<FallData>(e.payload);
+            os << " fell (h/w " << std::setprecision(2)
+                << d.aspect_before << "->" << d.aspect_after
+                << std::setprecision(1) << " in " << d.transition_sec << "s)";
+            if (d.depth_confirmed) os << "[depth-confirmed]";
+            break;
+        }
+        case EventType::Transit: {
+            const auto& d = std::get<TransitData>(e.payload);
+            auto pt = [&](const cv::Point3f& p) {
+                std::ostringstream s;
+                s << std::fixed << std::setprecision(1);
+                if (d.metric_3d) s << "(" << p.x << ", " << p.y << ", " << p.z << ")";
+                else             s << "(" << p.x << ", " << p.y << ")px";
+                return s.str();
+            };
+            if (d.end == TransitEnd::ExitedFrame)
+                os << " moved from " << pt(d.from)
+                   << " then left the frame at " << pt(d.to);
+            else
+                os << " moved from " << pt(d.from) << " to " << pt(d.to);
+            break;
+        }
+        }
+
+        return os.str();
     }
 }

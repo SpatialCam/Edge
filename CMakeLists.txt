@@ -4,6 +4,7 @@ cmake_minimum_required(VERSION 3.18)
 option(USE_CUDA "Build CUDA preprocessor" OFF)
 option(USE_VIC "Build VIC preprocessor (Jetson only)" OFF)
 option(ENABLE_VISUALIZATION "Draw detections + imshow (debug/dev only)" OFF)
+option(USE_GRPC "Build gRPC transmitter (needs protobuf + gRPC C++)" OFF)
 
 # 언어 설정 — CUDA는 옵션이 켜졌을 때만
 if(USE_CUDA)
@@ -26,6 +27,45 @@ pkg_check_modules(GST REQUIRED
     gstreamer-app-1.0)
 find_package(OpenCV REQUIRED)
 find_package(spdlog REQUIRED)
+
+if(USE_GRPC)
+    # protobuf/gRPC 는 빌드머신 설치 의존(엔진과 달리 GPU 아키텍처 종속은 아님).
+    # 미설치면 USE_GRPC=OFF 로 두면 LoggingTransmitter 폴백으로 전체 빌드된다.
+    find_package(Protobuf REQUIRED)
+    find_package(gRPC CONFIG)
+    if(NOT gRPC_FOUND)
+        # apt 설치본은 CMake config 를 안 깔기도 함 → pkg-config 폴백
+        pkg_check_modules(GRPCPP REQUIRED grpc++)
+    endif()
+    find_program(GRPC_CPP_PLUGIN grpc_cpp_plugin REQUIRED)
+
+    # ---- proto -> C++ 생성 ----
+    # 생성물은 빌드 디렉터리에만 둔다(레포 커밋 안 함). 툴체인 버전이 머신마다
+    # 다르고(MX450 <-> Jetson), 생성 코드는 소스가 아니라 빌드 산출물이라서.
+    set(PROTO_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/proto)
+    set(PROTO_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
+    file(MAKE_DIRECTORY ${PROTO_GEN_DIR})
+
+    set(EDGE_PROTO ${PROTO_SRC_DIR}/edge_event.proto)
+    set(PROTO_SRCS ${PROTO_GEN_DIR}/edge_event.pb.cc)
+    set(PROTO_HDRS ${PROTO_GEN_DIR}/edge_event.pb.h)
+    set(GRPC_SRCS  ${PROTO_GEN_DIR}/edge_event.grpc.pb.cc)
+    set(GRPC_HDRS  ${PROTO_GEN_DIR}/edge_event.grpc.pb.h)
+
+    add_custom_command(
+        OUTPUT ${PROTO_SRCS} ${PROTO_HDRS} ${GRPC_SRCS} ${GRPC_HDRS}
+        COMMAND ${Protobuf_PROTOC_EXECUTABLE}
+        ARGS -I ${PROTO_SRC_DIR}
+             --cpp_out=${PROTO_GEN_DIR}
+             --grpc_out=${PROTO_GEN_DIR}
+             --plugin=protoc-gen-grpc=${GRPC_CPP_PLUGIN}
+             ${EDGE_PROTO}
+        DEPENDS ${EDGE_PROTO}
+        COMMENT "Generating C++ sources from edge_event.proto"
+        VERBATIM)
+
+    add_compile_definitions(USE_GRPC)
+endif()
 
 if(USE_CUDA)
     find_package(CUDAToolkit REQUIRED)
@@ -64,6 +104,17 @@ list(APPEND EDGE_SOURCES
     src/graph/object_tracker.cpp
     src/graph/spatio_temporal_graph.cpp
 )
+
+# transmit 모듈. i_transmitter/logging_transmitter 는 header-only 라 소스 없음.
+# gRPC 매핑/구현부만 USE_GRPC 로 가드 → OFF 여도 파이프라인 전체가 빌드된다.
+if(USE_GRPC)
+    list(APPEND EDGE_SOURCES
+        src/transmit/event_mapper.cpp
+        src/transmit/grpc_client_agent.cpp
+        ${PROTO_SRCS}
+        ${GRPC_SRCS}
+    )
+endif()
 
 if(USE_CUDA)
     add_compile_definitions(USE_CUDA)
@@ -104,6 +155,17 @@ target_link_libraries(edge_capture PRIVATE
     pthread
 )
 
+if(USE_GRPC)
+    # 생성 헤더는 빌드 디렉터리에 있으므로 include path 추가
+    target_include_directories(edge_capture PRIVATE ${PROTO_GEN_DIR})
+    if(gRPC_FOUND)
+        target_link_libraries(edge_capture PRIVATE gRPC::grpc++ protobuf::libprotobuf)
+    else()
+        target_include_directories(edge_capture PRIVATE ${GRPCPP_INCLUDE_DIRS})
+        target_link_libraries(edge_capture PRIVATE ${GRPCPP_LIBRARIES} ${Protobuf_LIBRARIES})
+    endif()
+endif()
+
 if(USE_CUDA)
     target_link_directories(edge_capture PRIVATE
         ${TRT_INCLUDE_DIR}
@@ -122,7 +184,13 @@ message(STATUS "================================")
 message(STATUS "Build configuration:")
 message(STATUS "  USE_CUDA: ${USE_CUDA}")
 message(STATUS "  USE_VIC:  ${USE_VIC}")
-message(STATUS "  VISUALIZATION: ${ENABLE_VISUALIZATION}")   # ← 추가
+message(STATUS "  VISUALIZATION: ${ENABLE_VISUALIZATION}")
+message(STATUS "  USE_GRPC:      ${USE_GRPC}")
+if(USE_GRPC)
+    message(STATUS "  protoc:          ${Protobuf_PROTOC_EXECUTABLE}")
+    message(STATUS "  grpc_cpp_plugin: ${GRPC_CPP_PLUGIN}")
+    message(STATUS "  proto gen dir:   ${PROTO_GEN_DIR}")
+endif()
 if(USE_CUDA)
     message(STATUS "  CUDA arch:       ${CMAKE_CUDA_ARCHITECTURES}")
     message(STATUS "  TensorRT lib:    ${TRT_NVINFER}")

@@ -129,6 +129,15 @@ PipelineConfig PipelineConfig::from_env() {
              cfg.yolo_conf_thresh, cfg.yolo_nms_thresh);
     spdlog::info("preprocessor backend: {}", cfg.preprocessor_backend);
 
+    cfg.grpc_server_address = get_env("GRPC_SERVER_ADDRESS", "");
+    cfg.camera_id           = get_env("CAMERA_ID", "");
+    spdlog::info("grpc: server_address={}, camera_id={}",
+                 cfg.grpc_server_address.empty() ? std::string("(agent default)")
+                                                 : cfg.grpc_server_address,
+                 cfg.camera_id.empty() ? std::string("(agent default)")
+                                       : cfg.camera_id);
+
+
     // 1순위: 통째로 덮어쓰기
     std::string full = get_env("PIPELINE_STR", "");
     if (!full.empty()) {

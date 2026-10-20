@@ -1,0 +1,108 @@
+syntax = "proto3";
+
+// Edge → Cloud 이벤트 메타데이터 전송 스키마.
+
+package edge.event.v1;   // 버전드 패키지 — 스키마 진화 시 v2 로 분기 가능
+
+// 서버(Spring Boot) 측 생성 편의
+option java_package = "com.example.edge.event.v1";
+option java_multiple_files = true;
+
+// ─────────────── 기하 primitive ───────────────
+
+// 원본 프레임 좌표 박스 (cv::Rect 대응).
+message Rect {
+  int32 x = 1;
+  int32 y = 2;
+  int32 width = 3;
+  int32 height = 4;
+}
+
+// 3D relative 좌표 (cv::Point3f 대응) — transit from/to, loitering anchor.
+// 2D 폴백(metric_3d=false) 시엔 image 좌표를 x,y 에 담고 z 는 미사용.
+message Point3 {
+  float x = 1;
+  float y = 2;
+  float z = 3;
+}
+
+// ─────────────── 이벤트 종류 ───────────────
+
+// proto3 관례: 0 은 UNSPECIFIED(기본값). 필드 번호는 wire 식별자 → 재사용 금지.
+enum EventType {
+  EVENT_TYPE_UNSPECIFIED = 0;
+  EVENT_TYPE_LOITERING   = 1;
+  EVENT_TYPE_FALL        = 2;
+  EVENT_TYPE_TRANSIT     = 3;
+}
+
+enum TransitEnd {
+  TRANSIT_END_UNSPECIFIED = 0;
+  TRANSIT_END_SETTLED     = 1;   // B 에 정착(화면 안)
+  TRANSIT_END_EXITED_FRAME = 2;  // 프레임 밖 이탈(B = 마지막 관측)
+}
+
+// ─────────────── type별 payload (std::variant 대응) ───────────────
+
+message LoiteringData {
+  float  dwell_sec = 1;   // 머문 시간
+  Point3 anchor    = 2;   // 정착 기준 centroid
+  bool metric_3d   = 3;   // anchor가 3D relative(m) 인지(false=2D image px, z 미사용)
+}
+
+message FallData {
+  float aspect_before  = 1;   // 낙하 직전 h/w
+  float aspect_after   = 2;   // 낙하 후 h/w
+  float descent_ratio  = 3;   // centroid 하강량 / 프레임 높이
+  float transition_sec = 4;   // 전이 소요
+  bool  depth_confirmed = 5;  // has_position 시 3D Y 하강 확증
+}
+
+message TransitData {
+  Point3     from      = 1;   // A: 트랙 초기(안정) 위치
+  Point3     to        = 2;   // B: 정착점 또는 마지막 관측
+  bool       metric_3d = 3;   // from/to 가 3D relative(m) 인지(false=2D image px)
+  TransitEnd end       = 4;
+  // 거리 필드 없음 — from/to 에서 파생(edge 모델과 동일, 중복 제거).
+}
+
+// ─────────────── envelope ───────────────
+
+message EventDTO {
+  // 공통 (graph::Event envelope 대응)
+  EventType type         = 1;   // oneof 와 중복이나 서버 정형 인덱싱(Postgres)용.
+                                //   edge 가 payload 와 함께 동기 세팅(단일 출처=Event.type).
+  int32     track_id     = 2;
+  int32     class_id     = 3;
+  Rect      box          = 4;
+  uint64    timestamp_ns = 5;
+
+  // transmit 레이어에서 채움 (graph::Event 엔 없음 — 카메라 정체성은 배포 속성).
+  string    camera_id    = 6;
+
+  // describe() 출력 — 서버 벡터 임베딩(Pinecone)용 시맨틱 태그.
+  string    semantic_tag = 7;
+
+  // type별 데이터 (std::variant<LoiteringData, FallData, TransitData> 대응).
+  // oneof: 동시에 하나만 set → variant 의 sum type 의미와 일치.
+  oneof payload {
+    LoiteringData loitering = 8;
+    FallData      fall      = 9;
+    TransitData   transit   = 10;
+  }
+}
+
+// sendMetadata 응답. 최소 ack — 수신/수용 여부만.
+message Ack {
+  bool accepted = 1;
+}
+
+// ─────────────── service ───────────────
+
+service EdgeEventService {
+  // sendMetadata (unary) — 이벤트 1건 전송 후 ack 수신.
+  rpc SendMetadata(EventDTO) returns (Ack);
+
+  // streamVideoClip (client-streaming) 은 후속(클립 ring buffer 선행):
+  // rpc StreamVideoClip(stream ClipChunk) returns (Ack);
+}
