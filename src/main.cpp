@@ -68,6 +68,14 @@ namespace {
     inline std::uint64_t abs_diff(std::uint64_t a, std::uint64_t b) {
         return (a > b) ? (a - b) : (b - a);
     }
+
+    // .env 값이 있으면 Params 필드를 덮는다. 덮었으면 true(오버라이드 개수 집계용).
+   template <class T>
+    bool override_if_set(T& dst, const std::optional<T>& src) {
+        if (!src) return false;
+        dst = *src;
+        return true;
+    }
 }
 
 int main() {
@@ -140,9 +148,7 @@ int main() {
     // ----------------------------------------------
     std::unique_ptr<inference::DepthInferencePipeline> depth_pipeline;
     try {
-        // 불러오는 방식은 나중에 변경
-        const char* depth_engine_path = std::getenv("DEPTH_ENGINE_PATH");
-        depth_pipeline = std::make_unique<inference::DepthInferencePipeline>(depth_engine_path);
+        depth_pipeline = std::make_unique<inference::DepthInferencePipeline>(cfg.depth_engine_path);
     }
     catch (const std::exception& e) {
         spdlog::error("Failed to create depth inference pipeline: {}", e.what());
@@ -161,10 +167,58 @@ int main() {
                  cfg.cam_hfov_deg, cfg.width, cfg.height);
 
     // ----------------------------------------------
-    // 1.8. SpatioTemporalGraph 생성 (트래킹 + 이벤트)
+    // 1.8. SpatioTemporalGraph + depth sampler 파라미터
     // ----------------------------------------------
     graph::SpatioTemporalGraph::Params graph_params;
     graph_params.event_classes = cfg.event_classes;
+    spatial::BoxDepthParams depth_params;
+    int overridden = 0;
+    {
+        const auto& t = cfg.tracker_tuning;
+        overridden += override_if_set(graph_params.tracker.iou_thresh, t.iou_thresh);
+        overridden += override_if_set(graph_params.tracker.max_missed, t.max_missed);
+
+        const auto& g = cfg.graph_tuning;
+        overridden += override_if_set(graph_params.loiter_radius_ratio,  g.loiter_radius_ratio);
+        overridden += override_if_set(graph_params.loiter_dwell_sec,     g.loiter_dwell_sec);
+        overridden += override_if_set(graph_params.settle_sec,           g.settle_sec);
+        overridden += override_if_set(graph_params.loiter_radius_rel,    g.loiter_radius_rel);
+        overridden += override_if_set(graph_params.transit_dist_rel,     g.transit_dist_rel);
+        overridden += override_if_set(graph_params.transit_dist_ratio,   g.transit_dist_ratio);
+        overridden += override_if_set(graph_params.smooth_window_sec,    g.smooth_window_sec);
+        overridden += override_if_set(graph_params.smooth_min_samples,   g.smooth_min_samples);
+        overridden += override_if_set(graph_params.exit_margin_px,       g.exit_margin_px);
+        overridden += override_if_set(graph_params.fall_aspect_standing, g.fall_aspect_standing);
+        overridden += override_if_set(graph_params.fall_aspect_fallen,   g.fall_aspect_fallen);
+        overridden += override_if_set(graph_params.fall_window_sec,      g.fall_window_sec);
+        overridden += override_if_set(graph_params.fall_descent_min,     g.fall_descent_min);
+        overridden += override_if_set(graph_params.fall_z_consistency,   g.fall_z_consistency);
+
+        const auto& s = cfg.sampler_tuning;
+        overridden += override_if_set(depth_params.inner_ratio, s.inner_ratio);
+        overridden += override_if_set(depth_params.percentile,  s.percentile);
+        overridden += override_if_set(depth_params.max_samples, s.max_samples);
+    }
+
+    // 실효값(기본값 + 오버라이드 결과)을 기록 → 측정 로그만 보고 어떤 임계로
+    // 돌렸는지 재현 가능해야 한다(W10-B/C).
+    spdlog::info("tuning: {} param(s) overridden from env", overridden);
+    spdlog::info("tracker: iou_thresh={}, max_missed={}",
+                 graph_params.tracker.iou_thresh, graph_params.tracker.max_missed);
+    spdlog::info("graph settle: radius_ratio={}, dwell={}s, settle={}s, radius_rel={}, "
+                 "transit_rel={}, transit_ratio={}, smooth={}s/{}, exit_margin={}px",
+                 graph_params.loiter_radius_ratio, graph_params.loiter_dwell_sec,
+                 graph_params.settle_sec, graph_params.loiter_radius_rel,
+                 graph_params.transit_dist_rel, graph_params.transit_dist_ratio,
+                 graph_params.smooth_window_sec, graph_params.smooth_min_samples,
+                 graph_params.exit_margin_px);
+    spdlog::info("graph fall: standing>={}, fallen<={}, window={}s, descent>={}, z_cons<={}",
+                 graph_params.fall_aspect_standing, graph_params.fall_aspect_fallen,
+                 graph_params.fall_window_sec, graph_params.fall_descent_min,
+                 graph_params.fall_z_consistency);
+    spdlog::info("depth sampler: inner_ratio={}, percentile={}, max_samples={}",
+                 depth_params.inner_ratio, depth_params.percentile, depth_params.max_samples);
+
     graph::SpatioTemporalGraph stgraph(
         cfg.width, cfg.height, graph_params);
     spdlog::info("SpatioTemporalGraph ready ({}x{}, loiter_classes={})",
@@ -364,7 +418,8 @@ int main() {
                 for (auto& det : best->detections) {
                     det.depth = spatial::sampleBoxDepth(
                         best->depth_map, det.box,
-                        best->depth_scale, best->depth_pad_x, best->depth_pad_y);
+                        best->depth_scale, best->depth_pad_x, best->depth_pad_y,
+                        depth_params);
 
                     if (det.depth > 0.0f) {
                         const float u = det.box.x + det.box.width * 0.5f;
