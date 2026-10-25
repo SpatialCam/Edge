@@ -177,6 +177,28 @@ if(USE_CUDA)
             CUDA::nppidei
             ${TRT_NVINFER}
     )
+
+    # ---- R2: Re-ID 검증 도구 (edge_capture 와 분리) ----
+    # tensor 모드(R2a): TRT 엔진만 돌려 ORT 와 비교.
+    # crop 모드(R2b): C++ crop 전처리 + 엔진, 전처리 텐서 덤프 + crop 당 지연 측정.
+    # GStreamer 불필요. R3 에서 Re-ID 소스는 EDGE_SOURCES 로도 들어간다.
+    add_executable(reid_check
+        tools/reid_check/reid_check.cpp
+        src/inference/trt_reid_engine.cpp
+        src/inference/reid_inference_pipeline.cpp
+        src/preprocess/cuda/cuda_crop_preprocessor.cpp
+        src/preprocess/kernels/normalize.cu
+    )
+    target_include_directories(reid_check PRIVATE include ${TRT_INCLUDE_DIR} ${OpenCV_INCLUDE_DIRS})
+    target_link_libraries(reid_check PRIVATE
+        CUDA::cudart
+        CUDA::nppc
+        CUDA::nppig
+        CUDA::nppidei
+        ${OpenCV_LIBS}
+        spdlog::spdlog
+        ${TRT_NVINFER}
+    )
 endif()
 
 # ===== 빌드 정보 출력 =====
