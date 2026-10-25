@@ -35,6 +35,15 @@ namespace edge::graph {
         int missed_frames = 0; // 연속 미매칭 횟수(prune 트리거)
 
         // 정체성 (Re-ID) — 지금은 placeholder
+        // 샘플 누적: 정규화된 임베딩 여러 장(정책 ReIdPolicy::samples)의 평균 방향.
+        //   reid_sum       = 단위 벡터 합 (누적기, 직접 쓰지 말 것)
+        //   reid_embedding = normalize(reid_sum) — 매칭에 쓰는 값. 비면 샘플 없음.
+        // 쓰기는 ObjectTracker::attachEmbedding / markReIdAttempt 만 (불변식 유지).
+        std::vector<float> reid_sum;
+        std::vector<float> reid_embedding;
+        int reid_samples = 0;               // 누적된 유효 샘플 수
+        std::uint64_t reid_last_try_ns = 0; // 마지막 추출 시도 시각 (성공/실패 무관, 0 = 없음)
+
         std::string profile_id;  // 빈 문자열 = 미해석
     };
 }

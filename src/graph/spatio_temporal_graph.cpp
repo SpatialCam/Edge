@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <exception>
 #include <iomanip>
 #include <sstream>
 
@@ -96,7 +98,7 @@ namespace edge::graph {
     // ================= SpatioTemporalGraph =================
 
     SpatioTemporalGraph::SpatioTemporalGraph(int frame_width, int frame_height,
-                                             Params params)
+                                             Params params, IReIdExtractor* reid)
         : tracker_(params.tracker),
           frame_width_(frame_width),
           frame_height_(frame_height),
@@ -116,7 +118,11 @@ namespace edge::graph {
           fall_aspect_fallen_(params.fall_aspect_fallen),
           fall_window_ns_(toNs(params.fall_window_sec)),
           fall_descent_min_(params.fall_descent_min),
-          fall_z_consistency_(params.fall_z_consistency) {
+          fall_z_consistency_(params.fall_z_consistency),
+          reid_(reid),
+          reid_policy_(std::move(params.reid)),
+          // 음수 간격은 uint64 변환이 정의되지 않으므로 0 으로 막는다
+          reid_interval_ns_(toNs(std::max(0.0f, reid_policy_.sample_interval_sec))) {
         // 임계 관계 sanity — 깨지면 정착 지터만으로 Transit 이 나거나
         // 정착/이동 경계가 뒤집힌다. 동작은 시키되 경고로 드러낸다.
         if (transit_dist_rel_ <= loiter_radius_rel_)
@@ -132,15 +138,135 @@ namespace edge::graph {
             spdlog::warn("graph: fall_aspect_fallen({}) >= fall_aspect_standing({}) "
                          "— standing/fallen bands overlap",
                          fall_aspect_fallen_, fall_aspect_standing_);
+
+        if (reid_) {
+            auto& rp = reid_policy_;
+            rp.samples = std::max(1, rp.samples);
+            rp.max_per_frame = std::max(0, rp.max_per_frame);
+            if (rp.max_per_frame == 0)
+                spdlog::warn("graph: reid max_per_frame=0 — Re-ID never runs");
+            spdlog::info("graph: reid ON (classes={}, min_hits={}, min_box={}x{}, "
+                         "skip_border={}, samples={}, interval={}s, max_per_frame={})",
+                         rp.classes.size(), rp.min_hits, rp.min_box_w, rp.min_box_h,
+                         rp.skip_border, rp.samples,
+                         static_cast<double>(reid_interval_ns_) / 1e9, rp.max_per_frame);
+        } else {
+            spdlog::info("graph: reid OFF (no extractor)");
+        }
     }
 
     std::vector<Event> SpatioTemporalGraph::update(
-        std::vector<inference::Detection>& dets, std::uint64_t ts_ns) {
+        std::vector<inference::Detection>& dets, std::uint64_t ts_ns,
+        const cv::Mat& frame) {
         tracker_.update(dets, ts_ns); // trackId 부여(in-place)
+
+        // 이벤트 판별 전에 정체성 갱신 → R4 에서 이벤트에 profile 을 실을 수 있게.
+        if (reid_ && !frame.empty()) resolveIdentities(frame, ts_ns);
 
         std::vector<Event> events;
         checkAnomalies(ts_ns, events);
         return events;
+    }
+
+    bool SpatioTemporalGraph::atBorder(const cv::Rect& b) const {
+        return b.x <= exit_margin_px_ || b.y <= exit_margin_px_ ||
+               b.x + b.width >= frame_width_ - exit_margin_px_ ||
+               b.y + b.height >= frame_height_ - exit_margin_px_;
+    }
+
+    void SpatioTemporalGraph::resolveIdentities(const cv::Mat& frame, std::uint64_t ts_ns) {
+        const ReIdPolicy& rp = reid_policy_;
+        if (rp.max_per_frame <= 0) return;
+
+        // ---- 1) 후보 선별 (정책 게이트) ----
+        struct Cand {
+            int id;
+            int samples;
+            int area;
+            cv::Rect box;
+        };
+        std::vector<Cand> cands;
+        for (const auto& kv : tracker_.tracks()) {
+            const Track& t = kv.second;
+            if (rp.classes.count(t.class_id) == 0) continue;
+            // 관측 게이트: 미매칭 트랙의 box 는 과거 값 → 지금 프레임에서 crop 하면
+            // 엉뚱한 배경/다른 사람이 잡힌다 (ghost loitering 과 같은 이유).
+            if (t.missed_frames > 0) continue;
+            if (t.hits < rp.min_hits) continue;
+            if (t.reid_samples >= rp.samples) continue;  // 완료
+            if (t.reid_last_try_ns != 0 &&
+                elapsed(ts_ns, t.reid_last_try_ns) < reid_interval_ns_) continue;
+            if (t.box.width < rp.min_box_w || t.box.height < rp.min_box_h) continue;
+            if (rp.skip_border && atBorder(t.box)) continue;
+            cands.push_back({t.track_id, t.reid_samples, t.box.area(), t.box});
+        }
+        if (cands.empty()) return;
+
+        // ---- 2) 예산 배분: 샘플 적은 트랙 우선 → 큰 박스(품질) → id (결정적) ----
+        // 새로 등장한 사람이 첫 샘플을 빨리 얻게 하고, 같은 조건이면 선명한 쪽부터.
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+            if (a.samples != b.samples) return a.samples < b.samples;
+            if (a.area != b.area) return a.area > b.area;
+            return a.id < b.id;
+        });
+        const std::size_t n = std::min(cands.size(), static_cast<std::size_t>(rp.max_per_frame));
+
+        // ---- 3) 동기 추출 + 누적 ----
+        int in_frame = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const Cand& c = cands[i];
+            tracker_.markReIdAttempt(c.id, ts_ns);  // 성공/실패 무관 → 실패 재시도도 간격 준수
+
+            std::optional<inference::ReIdEmbedding> emb;
+            const auto t0 = std::chrono::steady_clock::now();
+            try {
+                emb = reid_->extract(frame, c.box);
+            } catch (const std::exception& e) {
+                // CUDA/엔진 오류: 매 프레임 반복 예외를 막기 위해 Re-ID 를 끈다.
+                spdlog::error("graph: reid extract threw ({}) -> Re-ID disabled", e.what());
+                reid_ = nullptr;
+                reid_stats_.disabled_by_error = true;
+                return;
+            }
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0).count();
+            ++in_frame;
+            ++reid_stats_.calls;
+            reid_stats_.total_ms += ms;
+            reid_stats_.max_ms = std::max(reid_stats_.max_ms, ms);
+
+            if (!emb || !emb->valid()) {
+                ++reid_stats_.failed;
+                spdlog::debug("graph: reid trk={} extract failed ({:.2f}ms)", c.id, ms);
+                continue;
+            }
+
+            // 새 샘플과 기존 평균의 일치도 — R4 매칭 임계를 정할 "같은 사람" 분포.
+            const Track& before = tracker_.tracks().at(c.id);
+            float cos_prev = -2.0f;  // -2 = 첫 샘플
+            if (!before.reid_embedding.empty() &&
+                before.reid_embedding.size() == emb->values.size()) {
+                double dot = 0.0;
+                for (std::size_t k = 0; k < emb->values.size(); ++k)
+                    dot += static_cast<double>(emb->values[k]) * before.reid_embedding[k];
+                cos_prev = static_cast<float>(dot);
+            }
+            if (!tracker_.attachEmbedding(c.id, emb->values)) {
+                ++reid_stats_.failed;
+                continue;
+            }
+            ++reid_stats_.ok;
+
+            const Track& after = tracker_.tracks().at(c.id);
+            spdlog::debug("graph: reid trk={} sample {}/{} norm={:.2f} cos_prev={:.3f} {:.2f}ms",
+                          c.id, after.reid_samples, rp.samples, emb->raw_norm, cos_prev, ms);
+            if (after.reid_samples == rp.samples) {
+                ++reid_stats_.completed;
+                spdlog::info("graph: reid trk={} embedding ready ({} samples)",
+                             c.id, after.reid_samples);
+            }
+        }
+        reid_stats_.max_in_frame = std::max(reid_stats_.max_in_frame, in_frame);
     }
 
     bool SpatioTemporalGraph::isSettleClass(int class_id) const {
@@ -325,12 +451,7 @@ namespace edge::graph {
 
         // 프레임 이탈 = 마지막 관측 box 가 경계 접촉 (+ 트랙 소멸 = 호출 시점).
         // 경계가 아닌 곳에서 사라짐(가림/미검출/문 안으로)은 Transit 아님.
-        const cv::Rect& b = ss.last_box;
-        const bool at_border =
-            b.x <= exit_margin_px_ || b.y <= exit_margin_px_ ||
-            b.x + b.width >= frame_width_ - exit_margin_px_ ||
-            b.y + b.height >= frame_height_ - exit_margin_px_;
-        if (!at_border) return std::nullopt;
+        if (!atBorder(ss.last_box)) return std::nullopt;
 
         // A: 마지막 구간이 정착 상태였거나 입장 구간이면 그 구간 자체,
         //    아니면(이동 중 이탈) 보존된 A.

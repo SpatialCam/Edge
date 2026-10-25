@@ -25,6 +25,19 @@ namespace edge::graph {
         // 현재 활성 트랙 조회(읽기 전용). 이벤트 판별에서 사용.
         const std::unordered_map<int, Track>& tracks() const { return tracks_; }
 
+        // ---- Re-ID 정체성 기록 (쓰기는 이 두 함수로만 → Track 불변식 유지) ----
+        // tracks() 를 non-const 로 열지 않는 이유: association 상태(box/hits/missed)를
+        // 외부가 건드릴 수 없게 하고, 정체성 필드만 좁은 API 로 연다.
+
+        // 추출 시도 시각 기록 (성공/실패 무관). 샘플 간격·재시도 간격의 기준.
+        // @return 트랙이 없으면 false (그 사이 prune 됨)
+        bool markReIdAttempt(int track_id, std::uint64_t ts_ns);
+
+        // 정규화된 임베딩 1장 누적 → reid_embedding 을 평균 방향으로 갱신.
+        // @param unit_vec L2 정규화된 벡터. 첫 샘플과 차원이 다르면 거부.
+        // @return 누적했으면 true (트랙 없음/차원 불일치/빈 벡터면 false)
+        bool attachEmbedding(int track_id, const std::vector<float>& unit_vec);
+
     private:
         Params params_{};
         std::unordered_map<int, Track> tracks_;

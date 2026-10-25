@@ -118,4 +118,44 @@ namespace edge::graph {
             }
         }
     }
+
+    bool ObjectTracker::markReIdAttempt(int track_id, std::uint64_t ts_ns) {
+        const auto it = tracks_.find(track_id);
+        if (it == tracks_.end()) return false;
+        it->second.reid_last_try_ns = ts_ns;
+        return true;
+    }
+
+    bool ObjectTracker::attachEmbedding(int track_id, const std::vector<float>& unit_vec) {
+        const auto it = tracks_.find(track_id);
+        if (it == tracks_.end() || unit_vec.empty()) return false;
+        Track& trk = it->second;
+
+        if (trk.reid_sum.empty()) {
+            trk.reid_sum.assign(unit_vec.size(), 0.0f);
+        } else if (trk.reid_sum.size() != unit_vec.size()) {
+            return false;  // 다른 모델 출력이 섞이는 것 방지
+        }
+
+        // 단위 벡터의 합 → 정규화 = 평균 방향 (mean of normalized features).
+        // 각 샘플이 같은 가중치를 갖고, 순서와 무관하다.
+        double sq = 0.0;
+        for (std::size_t i = 0; i < unit_vec.size(); ++i) {
+            trk.reid_sum[i] += unit_vec[i];
+            sq += static_cast<double>(trk.reid_sum[i]) * trk.reid_sum[i];
+        }
+        trk.reid_samples += 1;
+
+        // 합의 norm 이 0 근처 = 서로 정반대 샘플(사실상 불가). 그 경우 마지막 샘플을 쓴다.
+        const double n = std::sqrt(sq);
+        trk.reid_embedding.resize(unit_vec.size());
+        if (n > 1e-6) {
+            const float inv = static_cast<float>(1.0 / n);
+            for (std::size_t i = 0; i < unit_vec.size(); ++i)
+                trk.reid_embedding[i] = trk.reid_sum[i] * inv;
+        } else {
+            trk.reid_embedding = unit_vec;
+        }
+        return true;
+    }
 }
