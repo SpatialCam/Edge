@@ -63,6 +63,12 @@ struct PipelineConfig
         std::optional<int>   samples;
         std::optional<float> sample_interval_sec;
         std::optional<int>   max_per_frame;
+        // 갤러리 매칭 (기본값 단일 출처 = SpatioTemporalGraph::ReIdPolicy)
+        std::optional<float> match_thresh;
+        std::optional<int>   match_top_k;
+        // 갤러리 저장소 (기본값 단일 출처 = InMemoryProfileGallery::Params)
+        std::optional<int>   gallery_max_unknown;
+        std::optional<int>   prototype_window;
     };
     TrackerTuning      tracker_tuning;
     GraphTuning        graph_tuning;
@@ -74,6 +80,8 @@ struct PipelineConfig
     // 엔진은 GPU 아키텍처 종속 — MX450 엔진은 Jetson 에서 재빌드.
     bool        reid_enabled = true;
     std::string reid_engine_path;
+    // 갤러리 파일 (YAML). 빈 값 = 영속화 안 함(재시작 시 초기화).
+    std::string reid_gallery_file;
 
     static PipelineConfig from_env();
 };

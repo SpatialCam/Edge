@@ -225,7 +225,14 @@ PipelineConfig PipelineConfig::from_env() {
     r.sample_interval_sec = get_env_opt_float("REID_SAMPLE_INTERVAL_SEC", 0.0f, 60.0f);
     // 0 = 정책상 끔과 같음(graph 가 warn). 상한 16: 한 프레임에 그 이상은 사이클 붕괴.
     r.max_per_frame       = get_env_opt_int  ("REID_MAX_PER_FRAME",       0, 16);
-    spdlog::info("reid: enabled={}, engine={}", cfg.reid_enabled, cfg.reid_engine_path);
+    r.match_thresh        = get_env_opt_float("REID_MATCH_THRESH",        0.0f, 1.0f);
+    r.match_top_k         = get_env_opt_int  ("REID_MATCH_TOP_K",         1, 50);
+    r.gallery_max_unknown = get_env_opt_int  ("REID_GALLERY_MAX_UNKNOWN", 1, 100000);
+    r.prototype_window    = get_env_opt_int  ("REID_PROTOTYPE_WINDOW",    1, 1000);
+    cfg.reid_gallery_file = get_env("REID_GALLERY_FILE", "");
+    spdlog::info("reid: enabled={}, engine={}, gallery_file={}", cfg.reid_enabled,
+                 cfg.reid_engine_path,
+                 cfg.reid_gallery_file.empty() ? std::string("(none)") : cfg.reid_gallery_file);
 
     // 1순위: 통째로 덮어쓰기
     std::string full = get_env("PIPELINE_STR", "");

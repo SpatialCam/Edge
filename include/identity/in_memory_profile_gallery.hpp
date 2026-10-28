@@ -2,6 +2,7 @@
 
 #include "graph/i_profile_gallery.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -64,6 +65,14 @@ namespace edge::identity {
         const std::vector<Profile>& profiles() const { return profiles_; }  // 영속화/진단
         std::size_t dim() const { return dim_; }
         int nextUnknownSeq() const { return next_unknown_; }
+        const Params& params() const { return params_; }
+
+        // ---- 영속화 복원 전용 (gallery_file 이 사용) ----
+        // 저장된 프로필 1개를 그대로 복원. prototype 은 sum 에서 다시 계산한다.
+        // 거부: 빈 id, 중복 id, 빈 sum, 차원 불일치.
+        bool restore(Profile p);
+        // unknown-N 번호 카운터. 재시작 후 새 Unknown 이 기존 id 와 겹치지 않게 한다.
+        void setNextUnknownSeq(int seq) { next_unknown_ = std::max(next_unknown_, seq); }
 
     private:
         bool acceptDim(const std::vector<float>& v);  // 첫 벡터로 차원 고정

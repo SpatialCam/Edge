@@ -124,4 +124,14 @@ namespace edge::identity {
             --unknowns;
         }
     }
+
+    bool InMemoryProfileGallery::restore(Profile p) {
+        if (p.id.empty() || p.sum.empty() || !acceptDim(p.sum)) return false;
+        for (const auto& q : profiles_)
+            if (q.id == p.id) return false;
+        normalizeInto(p.sum, p.prototype);
+        p.observations = std::max(1, p.observations);
+        profiles_.push_back(std::move(p));
+        return true;
+    }
 }
