@@ -8,6 +8,7 @@
 #include <cmath>
 #include <exception>
 #include <iomanip>
+#include <set>
 #include <sstream>
 
 namespace edge::graph {
@@ -98,7 +99,8 @@ namespace edge::graph {
     // ================= SpatioTemporalGraph =================
 
     SpatioTemporalGraph::SpatioTemporalGraph(int frame_width, int frame_height,
-                                             Params params, IReIdExtractor* reid)
+                                             Params params, IReIdExtractor* reid,
+                                             IProfileGallery* gallery)
         : tracker_(params.tracker),
           frame_width_(frame_width),
           frame_height_(frame_height),
@@ -120,6 +122,7 @@ namespace edge::graph {
           fall_descent_min_(params.fall_descent_min),
           fall_z_consistency_(params.fall_z_consistency),
           reid_(reid),
+          gallery_(gallery),
           reid_policy_(std::move(params.reid)),
           // 음수 간격은 uint64 변환이 정의되지 않으므로 0 으로 막는다
           reid_interval_ns_(toNs(std::max(0.0f, reid_policy_.sample_interval_sec))) {
@@ -145,11 +148,17 @@ namespace edge::graph {
             rp.max_per_frame = std::max(0, rp.max_per_frame);
             if (rp.max_per_frame == 0)
                 spdlog::warn("graph: reid max_per_frame=0 — Re-ID never runs");
+            rp.match_top_k = std::max(1, rp.match_top_k);
             spdlog::info("graph: reid ON (classes={}, min_hits={}, min_box={}x{}, "
                          "skip_border={}, samples={}, interval={}s, max_per_frame={})",
                          rp.classes.size(), rp.min_hits, rp.min_box_w, rp.min_box_h,
                          rp.skip_border, rp.samples,
                          static_cast<double>(reid_interval_ns_) / 1e9, rp.max_per_frame);
+            if (gallery_)
+                spdlog::info("graph: gallery ON (match_thresh={}, top_k={}, profiles={})",
+                             rp.match_thresh, rp.match_top_k, gallery_->size());
+            else
+                spdlog::info("graph: gallery OFF — embeddings collected, identity not resolved");
         } else {
             spdlog::info("graph: reid OFF (no extractor)");
         }
@@ -160,10 +169,10 @@ namespace edge::graph {
         const cv::Mat& frame) {
         tracker_.update(dets, ts_ns); // trackId 부여(in-place)
 
-        // 이벤트 판별 전에 정체성 갱신 → R4 에서 이벤트에 profile 을 실을 수 있게.
-        if (reid_ && !frame.empty()) resolveIdentities(frame, ts_ns);
-
+        // 이벤트 판별 전에 정체성 갱신 → 같은 프레임의 이상 이벤트에 profile 이 실린다.
+        // UnknownDetected 가 먼저 out 에 들어가므로 서버는 프로필을 이벤트보다 먼저 받는다.
         std::vector<Event> events;
+        if (reid_ && !frame.empty()) resolveIdentities(frame, ts_ns, events);
         checkAnomalies(ts_ns, events);
         return events;
     }
@@ -174,7 +183,8 @@ namespace edge::graph {
                b.y + b.height >= frame_height_ - exit_margin_px_;
     }
 
-    void SpatioTemporalGraph::resolveIdentities(const cv::Mat& frame, std::uint64_t ts_ns) {
+    void SpatioTemporalGraph::resolveIdentities(const cv::Mat& frame, std::uint64_t ts_ns,
+                                                std::vector<Event>& out) {
         const ReIdPolicy& rp = reid_policy_;
         if (rp.max_per_frame <= 0) return;
 
@@ -264,9 +274,82 @@ namespace edge::graph {
                 ++reid_stats_.completed;
                 spdlog::info("graph: reid trk={} embedding ready ({} samples)",
                              c.id, after.reid_samples);
+                if (gallery_) resolveProfile(c.id, frame, ts_ns, out);
             }
         }
         reid_stats_.max_in_frame = std::max(reid_stats_.max_in_frame, in_frame);
+    }
+
+    void SpatioTemporalGraph::resolveProfile(int track_id, const cv::Mat& frame,
+                                             std::uint64_t ts_ns, std::vector<Event>& out) {
+        const Track& t = tracker_.tracks().at(track_id);
+        const ReIdPolicy& rp = reid_policy_;
+
+        // ---- 1) 상호 배제: 지금 화면에 동시에 보이는 다른 트랙이 쓰는 프로필은 후보 아님 ----
+        // 같은 순간 두 곳에 있는 사람은 같은 사람일 수 없다. "동시에 보임" = 이번 프레임
+        // 관측(missed_frames == 0). 끊겨서 사라진 이전 트랙(missed > 0)은 배제하지 않는다
+        // → 파편화된 같은 사람은 다시 같은 프로필로 묶인다.
+        std::set<std::string> in_use;
+        for (const auto& kv : tracker_.tracks()) {
+            const Track& o = kv.second;
+            if (o.track_id != track_id && o.missed_frames == 0 && !o.profile_id.empty())
+                in_use.insert(o.profile_id);
+        }
+
+        // ---- 2) 검색: 임계 이상 + 미점유 중 최고 점수 ----
+        const auto ranked = gallery_->rank(t.reid_embedding,
+                                           static_cast<std::size_t>(rp.match_top_k));
+        const ProfileMatch* pick = nullptr;
+        for (const auto& m : ranked) {
+            if (m.score < rp.match_thresh) break;  // 내림차순 → 이후는 전부 미달
+            if (in_use.count(m.profile_id)) {
+                spdlog::debug("graph: reid trk={} skip {} ({:.3f}) — in use by a visible track",
+                              track_id, m.profile_id, m.score);
+                continue;
+            }
+            pick = &m;
+            break;
+        }
+
+        // ---- 3a) 매칭: 프로필 대표값에 반영 + 트랙 해석 ----
+        if (pick) {
+            gallery_->observe(pick->profile_id, t.reid_embedding, ts_ns);
+            tracker_.markResolved(track_id,
+                                  pick->known ? TrackState::ResolvedKnown : TrackState::ResolvedUnknown,
+                                  pick->profile_id);
+            ++(pick->known ? reid_stats_.matched_known : reid_stats_.matched_unknown);
+            spdlog::info("graph: reid trk={} -> {} ({}, score={:.3f})", track_id,
+                         pick->profile_id, pick->known ? "known" : "seen-before", pick->score);
+            return;
+        }
+
+        // ---- 3b) 미매칭: 새 Unknown 프로필 + UnknownDetected 이벤트 ----
+        const std::string pid = gallery_->addUnknown(t.reid_embedding, ts_ns);
+        if (pid.empty()) {
+            spdlog::warn("graph: reid trk={} gallery rejected embedding (dim mismatch?)", track_id);
+            return;
+        }
+        tracker_.markResolved(track_id, TrackState::ResolvedUnknown, pid);
+        ++reid_stats_.new_unknown;
+
+        UnknownData d;
+        d.profile_id = pid;
+        d.embedding = t.reid_embedding;
+        // 스냅샷: 해석 시점 박스 crop. clone 으로 프레임 버퍼와 수명 분리 (큐에서 오래 살 수 있음).
+        const cv::Rect roi = t.box & cv::Rect(0, 0, frame.cols, frame.rows);
+        if (roi.area() > 0) d.snapshot = frame(roi).clone();
+        if (!ranked.empty()) {
+            d.best_score = ranked.front().score;
+            d.best_profile_id = ranked.front().profile_id;
+        }
+        spdlog::info("graph: reid trk={} -> NEW {} (best={} {:.3f}, gallery={})", track_id, pid,
+                     d.best_profile_id.empty() ? std::string("-") : d.best_profile_id,
+                     d.best_score, gallery_->size());
+
+        Event e = Event::unknown(track_id, t.class_id, t.box, ts_ns, std::move(d));
+        e.profile_id = pid;
+        e.profile_known = false;
+        out.push_back(std::move(e));
     }
 
     bool SpatioTemporalGraph::isSettleClass(int class_id) const {
@@ -309,9 +392,16 @@ namespace edge::graph {
                 if (r.transit && !chosen) chosen = std::move(r.transit);
                 if (r.loitering && !chosen) chosen = std::move(r.loitering);
             }
-            if (chosen) out.push_back(std::move(*chosen));
+            const bool known = trk.state == TrackState::ResolvedKnown;
+            if (chosen) {
+                chosen->profile_id = trk.profile_id;
+                chosen->profile_known = known;
+                out.push_back(std::move(*chosen));
+            }
 
             // 마지막 관측 (트랙 소멸 시 ExitedFrame 의 B)
+            ss.profile_id = trk.profile_id;
+            ss.profile_known = known;
             ss.last_box = trk.box;
             ss.last_seen_ns = ts_ns;
             ss.last3d = trk.has_position ? std::optional<spatial::Point3D>(trk.position)
@@ -462,7 +552,10 @@ namespace edge::graph {
 
         auto d = makeTransit(*a, ss.lastLoc(), TransitEnd::ExitedFrame);
         if (!d) return std::nullopt;
-        return Event::transit(track_id, ss.class_id, ss.last_box, ss.last_seen_ns, *d);
+        Event e = Event::transit(track_id, ss.class_id, ss.last_box, ss.last_seen_ns, *d);
+        e.profile_id = ss.profile_id;
+        e.profile_known = ss.profile_known;
+        return e;
     }
 
     std::optional<Event> SpatioTemporalGraph::checkFall(
@@ -559,11 +652,27 @@ namespace edge::graph {
         return e;
     }
 
+    Event Event::unknown(int track_id, int class_id, cv::Rect box,
+                         std::uint64_t ts_ns, UnknownData d) {
+        Event e;
+        e.type = EventType::UnknownDetected;
+        e.track_id = track_id;
+        e.class_id = class_id;
+        e.timestamp_ns = ts_ns;
+        e.box = box;
+        e.payload = std::move(d);
+        return e;
+    }
+
     // -- describe: payload 별 RAG 시맨틱 태그 --
     namespace {
         std::string track_prefix(const Event& e) {
             std::ostringstream os;
-            os << "track " << e.track_id << " (class " << e.class_id << ")";
+            os << "track " << e.track_id << " (class " << e.class_id;
+            // 정체성이 해석된 트랙이면 태그에 실어 "누가" 검색이 되게 한다 (REQ-03 연결)
+            if (!e.profile_id.empty())
+                os << ", " << (e.profile_known ? "profile " : "unknown profile ") << e.profile_id;
+            os << ")";
             return os.str();
         }
     }
@@ -604,6 +713,14 @@ namespace edge::graph {
                    << " then left the frame at " << pt(d.to);
             else
                 os << " moved from " << pt(d.from) << " to " << pt(d.to);
+            break;
+        }
+        case EventType::UnknownDetected: {
+            const auto& d = std::get<UnknownData>(e.payload);
+            os << " first seen: new unregistered person";
+            if (!d.best_profile_id.empty())
+                os << " (closest " << d.best_profile_id << " " << std::setprecision(2)
+                   << d.best_score << ")";
             break;
         }
         }

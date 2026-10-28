@@ -45,6 +45,6 @@ namespace edge::graph {
         int reid_samples = 0;               // 누적된 유효 샘플 수
         std::uint64_t reid_last_try_ns = 0; // 마지막 추출 시도 시각 (성공/실패 무관, 0 = 없음)
 
-        std::string profile_id;  // 빈 문자열 = 미해석
+        std::string profile_id;  // 빈 문자열 = 미해석. R4: 갤러리 매칭 결과 (known id 또는 unknown-N)
     };
 }

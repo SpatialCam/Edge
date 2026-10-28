@@ -159,4 +159,12 @@ namespace edge::graph {
         }
         return true;
     }
+
+    bool ObjectTracker::markResolved(int track_id, TrackState state, const std::string& profile_id) {
+        const auto it = tracks_.find(track_id);
+        if (it == tracks_.end()) return false;
+        it->second.state = state;
+        it->second.profile_id = profile_id;
+        return true;
+    }
 }

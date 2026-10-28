@@ -12,6 +12,7 @@
 #include "inference/detection.hpp"
 #include "spatial/depth_sampler.hpp"
 #include "graph/spatio_temporal_graph.hpp"
+#include "identity/in_memory_profile_gallery.hpp"
 
 #include <opencv2/opencv.hpp>
 #include <atomic>
@@ -261,8 +262,12 @@ int main() {
                      rp.sample_interval_sec, rp.max_per_frame);
     }
 
+    // 정체성 갤러리 (R4). 추출기가 없으면 쓸 일이 없지만 만들어 두는 비용은 0.
+    // R4b: 파일 로드/저장. 이후: Redis 백엔드 / 서버 동기화로 교체 (IProfileGallery 뒤).
+    identity::InMemoryProfileGallery gallery;
+
     graph::SpatioTemporalGraph stgraph(
-        cfg.width, cfg.height, graph_params, reid_extractor.get());
+        cfg.width, cfg.height, graph_params, reid_extractor.get(), &gallery);
 
     // Re-ID 계측 로그 (orchestrator 주기 / 종료 totals 공용).
     // 주기 로그는 orchestrator 스레드 안, totals 는 orchestrator.stop() 후 → 경합 없음.
@@ -270,11 +275,13 @@ int main() {
         const auto& st = stgraph.reidStats();
         if (st.calls == 0 && !st.disabled_by_error && !stgraph.reidEnabled()) return;
         spdlog::info("{}: reid calls={}, ok={}, failed={}, completed={}, "
-                     "mean={:.2f}ms, max={:.2f}ms, max_in_frame={}, enabled={}{}",
+                     "mean={:.2f}ms, max={:.2f}ms, max_in_frame={}, enabled={}{} | "
+                     "identity known={}, seen_before={}, new_unknown={}",
                      tag, st.calls, st.ok, st.failed, st.completed,
                      st.calls ? st.total_ms / static_cast<double>(st.calls) : 0.0,
                      st.max_ms, st.max_in_frame, stgraph.reidEnabled(),
-                     st.disabled_by_error ? " (disabled by error)" : "");
+                     st.disabled_by_error ? " (disabled by error)" : "",
+                     st.matched_known, st.matched_unknown, st.new_unknown);
     };
     spdlog::info("SpatioTemporalGraph ready ({}x{}, loiter_classes={})",
                  cfg.width, cfg.height,
@@ -601,6 +608,7 @@ int main() {
                  yolo_q.dropped(), depth_q.dropped(), detection_queue.dropped(),
                  event_queue.dropped());
     log_reid("totals");
+    spdlog::info("gallery: profiles={} (dim={})", gallery.size(), gallery.dim());
 
     return 0;
 }

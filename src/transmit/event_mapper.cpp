@@ -3,7 +3,11 @@
 #include "graph/spatio_temporal_graph.hpp"
 #include "edge_event.pb.h"      // 빌드 디렉터리(generated)에서 생성됨
 
+#include <opencv2/imgcodecs.hpp>
+#include <spdlog/spdlog.h>
+
 #include <variant>
+#include <vector>
 
 namespace edge::transmit {
 
@@ -22,6 +26,7 @@ namespace edge::transmit {
             case graph::EventType::Loitering: return pb::EVENT_TYPE_LOITERING;
             case graph::EventType::Fall:      return pb::EVENT_TYPE_FALL;
             case graph::EventType::Transit:   return pb::EVENT_TYPE_TRANSIT;
+            case graph::EventType::UnknownDetected: return pb::EVENT_TYPE_UNKNOWN_DETECTED;
             }
             return pb::EVENT_TYPE_UNSPECIFIED;
         }
@@ -60,6 +65,26 @@ namespace edge::transmit {
                 p->set_metric_3d(d.metric_3d);
                 p->set_end(toPbEnd(d.end));
             }
+            void operator()(const graph::UnknownData& d) const {
+                auto* p = dto.mutable_unknown();
+                p->set_profile_id(d.profile_id);
+                p->mutable_embedding()->Add(d.embedding.begin(), d.embedding.end());
+                p->set_best_score(d.best_score);
+                p->set_best_profile_id(d.best_profile_id);
+                // JPEG 인코딩은 여기(transmit 스레드)에서: graph(orchestrator)는 crop clone
+                // 만 하고 인코딩 비용(수 ms)을 실시간 경로 밖으로 뺀다.
+                if (!d.snapshot.empty()) {
+                    std::vector<unsigned char> jpg;
+                    const std::vector<int> params{cv::IMWRITE_JPEG_QUALITY, kSnapshotJpegQuality};
+                    if (cv::imencode(".jpg", d.snapshot, jpg, params))
+                        p->set_snapshot_jpeg(jpg.data(), jpg.size());
+                    else
+                        spdlog::warn("toDto: snapshot JPEG encode failed ({})", d.profile_id);
+                }
+            }
+
+            // 썸네일 용도라 85 면 충분 (사람 crop ~150x400 → 대략 10~20KB)
+            static constexpr int kSnapshotJpegQuality = 85;
         };
 
     }  // namespace
@@ -74,6 +99,8 @@ namespace edge::transmit {
         out.set_class_id(ev.class_id);
         out.set_timestamp_ns(ev.timestamp_ns);
         out.set_camera_id(camera_id);
+        out.set_profile_id(ev.profile_id);
+        out.set_profile_known(ev.profile_known);
 
         // 서버 벡터 임베딩(Pinecone)용 시맨틱 태그 — 엣지가 생성(Thread 3).
         out.set_semantic_tag(graph::describe(ev));

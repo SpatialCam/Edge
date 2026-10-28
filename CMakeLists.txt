@@ -103,6 +103,8 @@ list(APPEND EDGE_SOURCES
 list(APPEND EDGE_SOURCES
     src/graph/object_tracker.cpp
     src/graph/spatio_temporal_graph.cpp
+    # identity 모듈 (정체성 갤러리 — CUDA 무관)
+    src/identity/in_memory_profile_gallery.cpp
 )
 
 # transmit 모듈. i_transmitter/logging_transmitter 는 header-only 라 소스 없음.

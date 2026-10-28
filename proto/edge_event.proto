@@ -34,6 +34,9 @@ enum EventType {
   EVENT_TYPE_LOITERING   = 1;
   EVENT_TYPE_FALL        = 2;
   EVENT_TYPE_TRANSIT     = 3;
+  // 갤러리에 없는 새 사람 (REQ-02: 서버가 푸시 알림 → 사용자가 이름 등록).
+  // 이상 이벤트가 아니라 정체성 이벤트. 같은 사람 재등장 시엔 다시 오지 않는다.
+  EVENT_TYPE_UNKNOWN_DETECTED = 4;
 }
 
 enum TransitEnd {
@@ -66,6 +69,14 @@ message TransitData {
   // 거리 필드 없음 — from/to 에서 파생(edge 모델과 동일, 중복 제거).
 }
 
+message UnknownData {
+  string profile_id      = 1;   // 엣지가 만든 임시 id (unknown-N, 카메라 로컬). 등록 시 서버가 이 id 로 이름을 붙임
+  repeated float embedding = 2; // L2 정규화 Re-ID 특징 (OSNet 512-d) — Pinecone 등록용. proto3 repeated 스칼라는 기본 packed
+  bytes  snapshot_jpeg   = 3;   // 박스 crop JPEG — 푸시 알림/등록 화면 썸네일
+  float  best_score      = 4;   // 임계 미달이었던 최고 후보 점수 (-1 = 갤러리 비어 있었음)
+  string best_profile_id = 5;   // 그 후보 — 서버가 "혹시 이 사람?" 제안에 쓸 수 있음
+}
+
 // ─────────────── envelope ───────────────
 
 message EventDTO {
@@ -89,7 +100,13 @@ message EventDTO {
     LoiteringData loitering = 8;
     FallData      fall      = 9;
     TransitData   transit   = 10;
+    UnknownData   unknown   = 13;
   }
+
+  // 정체성 (REQ-02). 트랙이 Re-ID 로 해석되기 전 이벤트는 빈 값/false.
+  // 필드 추가만 → 기존 수신 측(구버전 서버/목)은 모르는 필드를 무시 (proto3 하위 호환).
+  string    profile_id    = 11;
+  bool      profile_known = 12;   // true = 사용자 등록 프로필, false = 임시 unknown-N
 }
 
 // sendMetadata 응답. 최소 ack — 수신/수용 여부만.

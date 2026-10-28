@@ -1,0 +1,127 @@
+#include "identity/in_memory_profile_gallery.hpp"
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <cmath>
+
+namespace edge::identity {
+    namespace {
+        void normalizeInto(const std::vector<float>& src, std::vector<float>& dst) {
+            double sq = 0.0;
+            for (const float v : src) sq += static_cast<double>(v) * v;
+            dst.resize(src.size());
+            const double n = std::sqrt(sq);
+            const float inv = n > 1e-12 ? static_cast<float>(1.0 / n) : 0.0f;
+            for (std::size_t i = 0; i < src.size(); ++i) dst[i] = src[i] * inv;
+        }
+
+        float dot(const std::vector<float>& a, const std::vector<float>& b) {
+            double s = 0.0;
+            for (std::size_t i = 0; i < a.size(); ++i) s += static_cast<double>(a[i]) * b[i];
+            return static_cast<float>(s);
+        }
+    }
+
+    InMemoryProfileGallery::InMemoryProfileGallery() : InMemoryProfileGallery(Params{}) {}
+
+    InMemoryProfileGallery::InMemoryProfileGallery(Params params) : params_(params) {
+        params_.prototype_window = std::max(1, params_.prototype_window);
+    }
+
+    bool InMemoryProfileGallery::acceptDim(const std::vector<float>& v) {
+        if (v.empty()) return false;
+        if (dim_ == 0) dim_ = v.size();
+        return v.size() == dim_;
+    }
+
+    void InMemoryProfileGallery::accumulate(Profile& p, const std::vector<float>& v) const {
+        if (p.sum.empty()) p.sum.assign(v.size(), 0.0f);
+        // window 개까지는 단순 합(= 평균 방향), 그 뒤엔 지수 감쇠.
+        const float decay = (p.observations >= params_.prototype_window)
+            ? 1.0f - 1.0f / static_cast<float>(params_.prototype_window) : 1.0f;
+        for (std::size_t i = 0; i < v.size(); ++i) p.sum[i] = p.sum[i] * decay + v[i];
+        p.observations += 1;
+        normalizeInto(p.sum, p.prototype);
+    }
+
+    std::vector<graph::ProfileMatch> InMemoryProfileGallery::rank(
+        const std::vector<float>& unit_vec, std::size_t k) const {
+        std::vector<graph::ProfileMatch> out;
+        if (k == 0 || unit_vec.empty() || unit_vec.size() != dim_) return out;
+        out.reserve(profiles_.size());
+        for (const auto& p : profiles_) out.push_back({p.id, dot(unit_vec, p.prototype), p.known});
+        // 점수 내림차순, 동점이면 id (결정적)
+        std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+            return a.score != b.score ? a.score > b.score : a.profile_id < b.profile_id;
+        });
+        if (out.size() > k) out.resize(k);
+        return out;
+    }
+
+    std::string InMemoryProfileGallery::addUnknown(const std::vector<float>& unit_vec,
+                                                   std::uint64_t ts_ns) {
+        if (!acceptDim(unit_vec)) return {};
+        Profile p;
+        p.id = "unknown-" + std::to_string(next_unknown_++);
+        p.known = false;
+        p.first_seen_ns = p.last_seen_ns = ts_ns;
+        accumulate(p, unit_vec);
+        profiles_.push_back(std::move(p));
+        const std::string id = profiles_.back().id;
+        evictUnknownIfNeeded();
+        return id;
+    }
+
+    bool InMemoryProfileGallery::observe(const std::string& profile_id,
+                                         const std::vector<float>& unit_vec,
+                                         std::uint64_t ts_ns) {
+        if (!acceptDim(unit_vec)) return false;
+        for (auto& p : profiles_) {
+            if (p.id != profile_id) continue;
+            accumulate(p, unit_vec);
+            p.last_seen_ns = std::max(p.last_seen_ns, ts_ns);
+            return true;
+        }
+        return false;
+    }
+
+    bool InMemoryProfileGallery::upsertKnown(const std::string& id, const std::string& label,
+                                             const std::vector<float>& unit_vec,
+                                             std::uint64_t ts_ns) {
+        if (id.empty() || !acceptDim(unit_vec)) return false;
+        for (auto& p : profiles_) {
+            if (p.id != id) continue;
+            // 승격/갱신: 관측 이력은 유지하고 등록 벡터를 한 번 더 반영
+            p.known = true;
+            p.label = label;
+            accumulate(p, unit_vec);
+            if (ts_ns) p.last_seen_ns = std::max(p.last_seen_ns, ts_ns);
+            return true;
+        }
+        Profile p;
+        p.id = id;
+        p.known = true;
+        p.label = label;
+        p.first_seen_ns = p.last_seen_ns = ts_ns;
+        accumulate(p, unit_vec);
+        profiles_.push_back(std::move(p));
+        return true;
+    }
+
+    void InMemoryProfileGallery::evictUnknownIfNeeded() {
+        std::size_t unknowns = 0;
+        for (const auto& p : profiles_) unknowns += p.known ? 0 : 1;
+        while (unknowns > params_.max_unknown) {
+            auto oldest = profiles_.end();
+            for (auto it = profiles_.begin(); it != profiles_.end(); ++it) {
+                if (it->known) continue;
+                if (oldest == profiles_.end() || it->last_seen_ns < oldest->last_seen_ns) oldest = it;
+            }
+            if (oldest == profiles_.end()) break;
+            spdlog::debug("gallery: evict {} (last_seen={})", oldest->id, oldest->last_seen_ns);
+            profiles_.erase(oldest);
+            --unknowns;
+        }
+    }
+}

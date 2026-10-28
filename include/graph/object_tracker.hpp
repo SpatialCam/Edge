@@ -38,6 +38,10 @@ namespace edge::graph {
         // @return 누적했으면 true (트랙 없음/차원 불일치/빈 벡터면 false)
         bool attachEmbedding(int track_id, const std::vector<float>& unit_vec);
 
+        // 갤러리 매칭 결과 기록 (R4, 설계문서 markResolved). Pending -> ResolvedKnown/Unknown.
+        // @return 트랙이 없으면 false
+        bool markResolved(int track_id, TrackState state, const std::string& profile_id);
+
     private:
         Params params_{};
         std::unordered_map<int, Track> tracks_;

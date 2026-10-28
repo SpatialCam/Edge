@@ -1,5 +1,6 @@
 #pragma once
 
+#include "graph/i_profile_gallery.hpp"
 #include "graph/i_reid_extractor.hpp"
 #include "graph/object_tracker.hpp"
 #include "inference/detection.hpp"
@@ -20,7 +21,11 @@ namespace edge::graph {
     enum class EventType {
         Loitering,      // 한 트랙이 일정 구역에 dwell 임계 이상 머묾
         Fall,           // 서 있던 트랙이 금격히 넘어짐
-        Transit         // 트랙 초기 위치 A -> B 로 유의미한 이동 (정착 / 프레임 이탈)
+        Transit,        // 트랙 초기 위치 A -> B 로 유의미한 이동 (정착 / 프레임 이탈)
+        // 갤러리에 없는 새 사람 (REQ-02 시나리오 3단계: 스냅샷 + 벡터를 서버로).
+        // 이상 이벤트가 아니라 정체성 이벤트 → arbitration(Fall>Transit>Loitering) 대상 아님.
+        // 같은 사람이 트랙이 끊긴 뒤 다시 나타나면 기존 unknown-N 에 매칭되어 재발생하지 않는다.
+        UnknownDetected
     };
 
     struct LoiteringData {
@@ -50,13 +55,25 @@ namespace edge::graph {
         TransitEnd end = TransitEnd::Settled;
     };
 
+    struct UnknownData {
+        std::string profile_id;          // 새로 만든 임시 프로필 (unknown-N)
+        std::vector<float> embedding;    // 트랙 평균 임베딩 (L2 정규화) — 서버 Pinecone 등록용
+        cv::Mat snapshot;                // 박스 crop (BGR, clone). JPEG 인코딩은 transmit 레이어
+        float best_score = -1.0f;        // 임계 미달이었던 최고 후보 점수 (-1 = 갤러리 비어 있음)
+        std::string best_profile_id;     // 그 후보 (임계 보정용 진단)
+    };
+
     struct Event {
         EventType type = EventType::Loitering;
         int track_id = -1;
         int class_id = -1;
         cv::Rect box;                  // 발생 시점 박스(원본 좌표, 클립/시각화용)
         std::uint64_t timestamp_ns = 0;
-        std::variant<LoiteringData, FallData, TransitData> payload;
+        std::variant<LoiteringData, FallData, TransitData, UnknownData> payload;
+
+        // 정체성 (R4). 트랙이 Re-ID 해석되기 전(샘플 S 장 누적 전) 이벤트는 빈 값.
+        std::string profile_id;
+        bool profile_known = false;    // true = 사용자 등록 프로필
 
         // type/payload 동기화를 위해 팩토리 사용 권장. Event 는 aggregate 유지
         // (static 멤버함수는 aggregate 성질 안 깸) → 큐의 기본생성/이동 요건 충족.
@@ -66,6 +83,8 @@ namespace edge::graph {
                           std::uint64_t ts_ns, FallData d);
         static Event transit(int track_id, int class_id, cv::Rect box,
                              std::uint64_t ts_ns, TransitData d);
+        static Event unknown(int track_id, int class_id, cv::Rect box,
+                             std::uint64_t ts_ns, UnknownData d);
     };
 
     // payload 를 스위치해 RAG 시맨틱 태그 생성(설계문서 Thread3 텍스트 태그).
@@ -133,6 +152,13 @@ namespace edge::graph {
             float sample_interval_sec = 0.5f;
             // 프레임당 추출 상한 K. orchestrator 사이클(Jetson 30fps = 33ms) 보호.
             int max_per_frame = 2;
+
+            // ---- 갤러리 매칭 (R4) ----
+            // cosine ≥ 이 값이면 같은 프로필. placeholder — "같은 사람" 분포(cos_prev,
+            // 트랙 간 동일인)와 "다른 사람" 분포를 실측해 그 사이로 보정할 것.
+            float match_thresh = 0.6f;
+            // 검색 후보 수. 상위 후보가 다른 활성 트랙에 점유돼 있으면 다음 후보로 넘어간다.
+            int match_top_k = 5;
         };
 
         // Re-ID 계측 (main 이 주기 로그). 시간은 extract() 호출 wall time.
@@ -145,6 +171,10 @@ namespace edge::graph {
             double max_ms = 0.0;
             int max_in_frame = 0;     // 한 프레임 최대 호출 수 (≤ max_per_frame 확인용)
             bool disabled_by_error = false;
+            // 갤러리 매칭 (R4)
+            long long matched_known = 0;    // 등록 프로필로 해석
+            long long matched_unknown = 0;  // 기존 unknown-N 으로 재인식 (파편화 흡수)
+            long long new_unknown = 0;      // 새 unknown-N 생성 (= UnknownDetected 이벤트)
         };
 
         struct Params {
@@ -199,11 +229,13 @@ namespace edge::graph {
         };
 
         /**
-         * @param reid Re-ID 추출기 (비소유, nullable). nullptr = Re-ID 끔.
-         *             수명은 graph 보다 길어야 한다 (main 이 소유).
+         * @param reid    Re-ID 추출기 (비소유, nullable). nullptr = Re-ID 끔.
+         * @param gallery 정체성 갤러리 (비소유, nullable). nullptr = 임베딩만 모으고 판정 안 함.
+         *                둘 다 수명은 graph 보다 길어야 한다 (main 이 소유).
          */
         SpatioTemporalGraph(int frame_width, int frame_height, Params params,
-                            IReIdExtractor* reid = nullptr);
+                            IReIdExtractor* reid = nullptr,
+                            IProfileGallery* gallery = nullptr);
 
         /**
          * 한 프레임 처리: trackId 부여(in-place) → Re-ID(정책 통과 트랙) → 이벤트 판별.
@@ -278,6 +310,9 @@ namespace edge::graph {
             cv::Rect last_box{};
             std::uint64_t last_seen_ns = 0;
             std::optional<spatial::Point3D> last3d;
+            // 마지막 관측 시 정체성 (ExitedFrame 이벤트는 트랙 소멸 후라 여기서 꺼낸다)
+            std::string profile_id;
+            bool profile_known = false;
 
             Loc lastLoc() const;
         };
@@ -301,7 +336,9 @@ namespace edge::graph {
             std::optional<Event> loitering;
         };
 
-        void resolveIdentities(const cv::Mat& frame, std::uint64_t ts_ns);
+        void resolveIdentities(const cv::Mat& frame, std::uint64_t ts_ns, std::vector<Event>& out);
+        void resolveProfile(int track_id, const cv::Mat& frame, std::uint64_t ts_ns,
+                            std::vector<Event>& out);
         bool atBorder(const cv::Rect& b) const;
         void checkAnomalies(std::uint64_t ts_ns, std::vector<Event>& out);
         std::optional<spatial::Point3D> smoothPosition(const Track& trk,
@@ -342,6 +379,7 @@ namespace edge::graph {
 
         // re-id
         IReIdExtractor* reid_ = nullptr;   // 비소유. 예외 발생 시 nullptr 로 끈다
+        IProfileGallery* gallery_ = nullptr;  // 비소유
         ReIdPolicy reid_policy_;
         std::uint64_t reid_interval_ns_ = 0;
         ReIdStats reid_stats_;
