@@ -212,6 +212,21 @@ PipelineConfig PipelineConfig::from_env() {
     s.percentile  = get_env_opt_float("DEPTH_SAMPLER_PERCENTILE",  0.0f, 1.0f);
     s.max_samples = get_env_opt_int  ("DEPTH_SAMPLER_MAX_SAMPLES", 1, 1 << 20);
 
+    // ---- Re-ID  ----
+    // REID_ENABLED 는 0/1 엄격 파싱. 잘못된 값이면 warn 후 기본값(켜짐).
+    if (const auto en = get_env_opt_int("REID_ENABLED", 0, 1)) cfg.reid_enabled = (*en == 1);
+    cfg.reid_engine_path = get_env("REID_ENGINE_PATH", "models/osnet_x1_0.fp16.engine");
+    auto& r = cfg.reid_tuning;
+    r.min_hits            = get_env_opt_int  ("REID_MIN_HITS",            1, 1000);
+    r.min_box_w           = get_env_opt_int  ("REID_MIN_BOX_W",           1, 4096);
+    r.min_box_h           = get_env_opt_int  ("REID_MIN_BOX_H",           1, 4096);
+    if (const auto sb = get_env_opt_int("REID_SKIP_BORDER", 0, 1)) r.skip_border = (*sb == 1);
+    r.samples             = get_env_opt_int  ("REID_SAMPLES",             1, 32);
+    r.sample_interval_sec = get_env_opt_float("REID_SAMPLE_INTERVAL_SEC", 0.0f, 60.0f);
+    // 0 = 정책상 끔과 같음(graph 가 warn). 상한 16: 한 프레임에 그 이상은 사이클 붕괴.
+    r.max_per_frame       = get_env_opt_int  ("REID_MAX_PER_FRAME",       0, 16);
+    spdlog::info("reid: enabled={}, engine={}", cfg.reid_enabled, cfg.reid_engine_path);
+
     // 1순위: 통째로 덮어쓰기
     std::string full = get_env("PIPELINE_STR", "");
     if (!full.empty()) {

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace edge::graph {
 
@@ -34,7 +35,7 @@ namespace edge::graph {
         int hits = 0;          // 매칭 누적 횟수(연속성 신뢰도)
         int missed_frames = 0; // 연속 미매칭 횟수(prune 트리거)
 
-        // 정체성 (Re-ID) — 지금은 placeholder
+        // ---- 정체성 (Re-ID, REQ-02) ----
         // 샘플 누적: 정규화된 임베딩 여러 장(정책 ReIdPolicy::samples)의 평균 방향.
         //   reid_sum       = 단위 벡터 합 (누적기, 직접 쓰지 말 것)
         //   reid_embedding = normalize(reid_sum) — 매칭에 쓰는 값. 비면 샘플 없음.

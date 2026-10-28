@@ -127,6 +127,11 @@ if(USE_CUDA)
          src/inference/depth_inference_pipeline.cpp
          src/spatial/depth_sampler.cpp
          src/spatial/pinhole_projector.cpp
+         # Re-ID (REQ-02): crop 전처리 + TRT 엔진 + graph 용 Adapter
+         src/preprocess/cuda/cuda_crop_preprocessor.cpp
+         src/inference/trt_reid_engine.cpp
+         src/inference/reid_inference_pipeline.cpp
+         src/inference/cuda_reid_extractor.cpp
      )
 endif()
 

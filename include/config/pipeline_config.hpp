@@ -25,7 +25,7 @@ struct PipelineConfig
     std::string grpc_server_address;
     std::string camera_id;
 
-    // ---- 이벤트/트래킹 튜닝 (W10-A) ----
+    // ---- 이벤트/트래킹 튜닝 ----
     // nullopt = .env 미지정 → 소유자 Params 의 기본값 사용.
     // 기본값의 단일 출처는 graph/spatial 헤더에 남긴다(grpc 와 같은 원칙).
     // config 는 primitive 만 들고, graph/spatial 헤더를 include 하지 않는다.
@@ -54,9 +54,26 @@ struct PipelineConfig
         std::optional<float> percentile;
         std::optional<int>   max_samples;
     };
+    // Re-ID 발동 정책. 기본값 단일 출처 = SpatioTemporalGraph::ReIdPolicy.
+    struct ReIdTuning {
+        std::optional<int>   min_hits;
+        std::optional<int>   min_box_w;
+        std::optional<int>   min_box_h;
+        std::optional<bool>  skip_border;          // .env 는 0/1
+        std::optional<int>   samples;
+        std::optional<float> sample_interval_sec;
+        std::optional<int>   max_per_frame;
+    };
     TrackerTuning      tracker_tuning;
     GraphTuning        graph_tuning;
     DepthSamplerTuning sampler_tuning;
+    ReIdTuning         reid_tuning;
+
+    // ---- Re-ID (REQ-02) ----
+    // enabled=false 거나 엔진 로드 실패 시 Re-ID 없이 동작(이벤트는 그대로).
+    // 엔진은 GPU 아키텍처 종속 — MX450 엔진은 Jetson 에서 재빌드.
+    bool        reid_enabled = true;
+    std::string reid_engine_path;
 
     static PipelineConfig from_env();
 };
