@@ -29,6 +29,12 @@ message Point3 {
 // ─────────────── 이벤트 종류 ───────────────
 
 // proto3 관례: 0 은 UNSPECIFIED(기본값). 필드 번호는 wire 식별자 → 재사용 금지.
+//
+// forward-compat 계약 (모든 enum 공통): 수신 측은 모르는 enum 값을 오류로 거부하지
+// 않는다. 엣지가 먼저 새 값을 추가해도 서버는 이벤트를 수용(ack.accepted=true)하고
+// 값만 "미지정/미인식"으로 저장한다 (Java proto3 의 UNRECOGNIZED 를 예외로 던지지 말 것).
+// wire 하위 호환만으로는 부족하다 — 애플리케이션이 거부하면 엣지는 그 이벤트를
+// 영구 실패(dead-letter)로 분류하게 된다.
 enum EventType {
   EVENT_TYPE_UNSPECIFIED = 0;
   EVENT_TYPE_LOITERING   = 1;
@@ -80,13 +86,18 @@ message UnknownData {
 // ─────────────── envelope ───────────────
 
 message EventDTO {
+  // 5 = 구 timestamp_ns(엣지 steady_clock, 부팅 기준 상대값). 서버에겐 의미가 없고
+  // 버퍼링 후 지연 전송/재시작 시 발생 시각을 복원할 수 없어 wall_time_unix_ms 로 대체.
+  // 번호·이름 재사용 금지.
+  reserved 5;
+  reserved "timestamp_ns";
+
   // 공통 (graph::Event envelope 대응)
   EventType type         = 1;   // oneof 와 중복이나 서버 정형 인덱싱(Postgres)용.
                                 //   edge 가 payload 와 함께 동기 세팅(단일 출처=Event.type).
   int32     track_id     = 2;
   int32     class_id     = 3;
   Rect      box          = 4;
-  uint64    timestamp_ns = 5;
 
   // transmit 레이어에서 채움 (graph::Event 엔 없음 — 카메라 정체성은 배포 속성).
   string    camera_id    = 6;
@@ -107,6 +118,19 @@ message EventDTO {
   // 필드 추가만 → 기존 수신 측(구버전 서버/목)은 모르는 필드를 무시 (proto3 하위 호환).
   string    profile_id    = 11;
   bool      profile_known = 12;   // true = 사용자 등록 프로필, false = 임시 unknown-N
+
+  // 전달 보장 (transmit 레이
+  // 어에서 채움 — graph::Event 엔 없음).
+  // 엣지는 저장 후 재전송(at-least-once)하므로 같은 이벤트가 두 번 올 수 있다
+  // (서버 저장 후 ack 유실). 서버는 event_id 를 unique key 로 중복을 버린다.
+  // 형식: "<camera_id>-<process_start_unix_ms>-<seq>" — 엣지 프로세스 안에서 유일,
+  // 재시작해도 시작 시각이 달라 충돌하지 않는다. 서버는 불투명 문자열로만 다룰 것.
+  string    event_id          = 14;
+
+  // 발생 시각 (Unix epoch, ms, UTC). 엣지 내부 steady 시각을 이벤트 수용 시점에
+  // 한 번 wall clock 으로 환산해 고정한다 → 몇 시간 뒤 전송돼도 발생 시각 유지.
+  // 서버의 시간 정렬/검색 기준. 엣지 시계가 NTP 로 맞춰져 있다는 배포 전제.
+  int64     wall_time_unix_ms = 15;
 }
 
 // sendMetadata 응답. 최소 ack — 수신/수용 여부만.

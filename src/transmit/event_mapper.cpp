@@ -1,4 +1,5 @@
 #include "transmit/event_mapper.hpp"
+#include "transmit/event_stamp.hpp"
 
 #include "graph/spatio_temporal_graph.hpp"
 #include "edge_event.pb.h"      // 빌드 디렉터리(generated)에서 생성됨
@@ -91,14 +92,16 @@ namespace edge::transmit {
 
     void toDto(const graph::Event& ev,
                const std::string& camera_id,
+               const EventStamp& stamp,
                pb::EventDTO& out) {
         out.Clear();   // 재사용되는 DTO 일 수 있으므로(oneof 잔재 방지) 초기화
 
         out.set_type(toPbType(ev.type));
         out.set_track_id(ev.track_id);
         out.set_class_id(ev.class_id);
-        out.set_timestamp_ns(ev.timestamp_ns);
         out.set_camera_id(camera_id);
+        out.set_event_id(stamp.event_id);
+        out.set_wall_time_unix_ms(stamp.wall_time_unix_ms);
         out.set_profile_id(ev.profile_id);
         out.set_profile_known(ev.profile_known);
 

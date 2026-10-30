@@ -1,6 +1,7 @@
 #include "transmit/grpc_client_agent.hpp"
 
 #include "transmit/event_mapper.hpp"
+#include "transmit/event_stamp.hpp"
 #include "graph/spatio_temporal_graph.hpp"
 
 #include "edge_event.grpc.pb.h"   // 빌드 디렉터리(generated)
@@ -21,10 +22,13 @@ namespace edge::transmit {
         // DTO 를 재사용한다(이벤트마다 할당 안 하려고). toDto 가 Clear() 하므로
         // oneof 잔재 없음. 전송 워커 단일 스레드 전제.
         pb::EventDTO dto;
+        // event_id/wall time 부여. 스탬프는 재시도 루프 밖에서 1회 → 재시도해도 같은 id.
+        // (저장 후 전송 구조로 바뀌면 스탬프 위치는 저장 직전으로 옮겨간다.)
+        EventStamper stamper;
         std::uint64_t sent = 0;
         std::uint64_t failed = 0;
 
-        explicit Impl(Params p) : params(std::move(p)) {
+        explicit Impl(Params p) : params(std::move(p)), stamper(params.camera_id) {
             // InsecureChannelCredentials: 1차는 평문. 사내망/로컬 목 서버 기준이며
             // 실배포 시 TLS(SslCredentials) 로 교체해야 한다(보안 NFR).
             channel = grpc::CreateChannel(params.server_address,
@@ -57,7 +61,8 @@ namespace edge::transmit {
     }
 
     void GrpcClientAgent::send(const graph::Event& ev) {
-        toDto(ev, impl_->params.camera_id, impl_->dto);
+        const EventStamp stamp = impl_->stamper.stamp(ev.timestamp_ns);
+        toDto(ev, impl_->params.camera_id, stamp, impl_->dto);
 
         grpc::Status status;
         auto delay = impl_->params.backoff_base;
@@ -65,8 +70,8 @@ namespace edge::transmit {
         for (int tries = 0; tries <= impl_->params.max_retries; ++tries) {
             if (impl_->attempt(status)) {
                 ++impl_->sent;
-                spdlog::debug("sendMetadata ok (track={}, tries={})",
-                              ev.track_id, tries + 1);
+                spdlog::debug("sendMetadata ok (id={}, track={}, tries={})",
+                              stamp.event_id, ev.track_id, tries + 1);
                 return;
             }
 
@@ -82,9 +87,10 @@ namespace edge::transmit {
         // 최종 실패: 이벤트 드롭. 1차 범위에선 여기까지(장기 버퍼링은
         // RedisLocalCache 후속). 태그를 남겨 무엇이 유실됐는지는 추적 가능하게.
         ++impl_->failed;
-        spdlog::error("sendMetadata dropped after {} tries: {} | {}",
+        spdlog::error("sendMetadata dropped after {} tries: {} | id={} {}",
                       impl_->params.max_retries + 1,
                       status.error_message(),
+                      stamp.event_id,
                       graph::describe(ev));
     }
 

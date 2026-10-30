@@ -18,16 +18,22 @@ namespace edge::event::v1 { class EventDTO; }   // proto 생성 클래스
 
 namespace edge::transmit {
 
+    struct EventStamp;   // event_stamp.hpp
+
     /**
      * Event 를 EventDTO 로 변환한다.
      * @param ev         graph 가 생산한 도메인 이벤트.
      * @param camera_id  카메라 정체성(배포 속성) — graph 는 모르므로 여기서 주입.
+     * @param stamp      전송 메타(event_id, wall time). 이벤트당 한 번 찍은 값을 넘긴다
+     *                   — 매퍼는 시계를 읽지 않는다(순수 함수 유지, 재전송 시 같은 값).
      * @param out        채워질 DTO(호출자 소유). 기존 내용은 덮어쓴다.
      *
      * semantic_tag 는 graph::describe(ev) 결과로 채운다(서버 벡터 임베딩용).
+     * ev.timestamp_ns(steady)는 wire 로 나가지 않는다 — stamp.wall_time_unix_ms 가 대체.
      */
     void toDto(const graph::Event& ev,
                const std::string& camera_id,
+               const EventStamp& stamp,
                event::v1::EventDTO& out);
 
 }
