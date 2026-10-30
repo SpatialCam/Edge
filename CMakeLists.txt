@@ -5,6 +5,7 @@ option(USE_CUDA "Build CUDA preprocessor" OFF)
 option(USE_VIC "Build VIC preprocessor (Jetson only)" OFF)
 option(ENABLE_VISUALIZATION "Draw detections + imshow (debug/dev only)" OFF)
 option(USE_GRPC "Build gRPC transmitter (needs protobuf + gRPC C++)" OFF)
+option(USE_REDIS "Build Redis event store (needs hiredis)" OFF)
 
 # 언어 설정 — CUDA는 옵션이 켜졌을 때만
 if(USE_CUDA)
@@ -119,6 +120,14 @@ if(USE_GRPC)
     )
 endif()
 
+# 이벤트 영속 버퍼(Redis). hiredis 만 필요 — redis-server 는 실행 시 의존이며
+# 없어도 빌드/기동은 된다(버퍼링만 꺼짐).
+if(USE_REDIS)
+    pkg_check_modules(HIREDIS REQUIRED hiredis)
+    add_compile_definitions(USE_REDIS)
+    list(APPEND EDGE_SOURCES src/transmit/redis_event_store.cpp)
+endif()
+
 if(USE_CUDA)
     add_compile_definitions(USE_CUDA)
      list(APPEND EDGE_SOURCES
@@ -174,6 +183,19 @@ if(USE_GRPC)
     endif()
 endif()
 
+if(USE_REDIS)
+    target_include_directories(edge_capture PRIVATE ${HIREDIS_INCLUDE_DIRS})
+    target_link_libraries(edge_capture PRIVATE ${HIREDIS_LIBRARIES})
+
+    # RedisEventStore 자가 검증 + 지연 측정 (redis-server 필요). GStreamer/CUDA 불필요.
+    add_executable(event_store_check
+        tools/event_store_check/event_store_check.cpp
+        src/transmit/redis_event_store.cpp
+    )
+    target_include_directories(event_store_check PRIVATE include ${HIREDIS_INCLUDE_DIRS})
+    target_link_libraries(event_store_check PRIVATE ${HIREDIS_LIBRARIES} spdlog::spdlog)
+endif()
+
 if(USE_CUDA)
     target_link_directories(edge_capture PRIVATE
         ${TRT_INCLUDE_DIR}
@@ -216,6 +238,7 @@ message(STATUS "  USE_CUDA: ${USE_CUDA}")
 message(STATUS "  USE_VIC:  ${USE_VIC}")
 message(STATUS "  VISUALIZATION: ${ENABLE_VISUALIZATION}")
 message(STATUS "  USE_GRPC:      ${USE_GRPC}")
+message(STATUS "  USE_REDIS:     ${USE_REDIS}")
 if(USE_GRPC)
     message(STATUS "  protoc:          ${Protobuf_PROTOC_EXECUTABLE}")
     message(STATUS "  grpc_cpp_plugin: ${GRPC_CPP_PLUGIN}")
