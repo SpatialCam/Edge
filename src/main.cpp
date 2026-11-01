@@ -24,7 +24,11 @@
 
 #include "spatial/pinhole_projector.hpp"
 #include "transmit/logging_transmitter.hpp"
+#ifdef USE_GRPC
+#include "transmit/event_forwarder.hpp"
+#include "transmit/event_mapper.hpp"
 #include "transmit/grpc_client_agent.hpp"
+#endif
 #ifdef USE_CUDA
 #include "inference/cuda_reid_extractor.hpp"
 #endif
@@ -319,17 +323,20 @@ int main() {
                                            : std::to_string(cfg.event_classes.size()));
 
     // ----------------------------------------------
-    // 1.9. Transmitter (이벤트 전송 — DIP 인터페이스 뒤로)
+    // 1.9. Transmit (이벤트 전송 — DIP 인터페이스 뒤로)
     // ----------------------------------------------
-    // 폴백/1차 구현은 LoggingTransmitter(=기존 spdlog 동작). GrpcClientAgent 는
-    // 다음 단계에서 USE_GRPC 가드로 이 자리를 대체(또는 감싼다).
-    std::unique_ptr<transmit::ITransmitter> transmitter;
+    // USE_GRPC: GrpcClientAgent(1회 전송 + 결과 분류) 를 EventForwarder(5.5)가 감싸
+    //   보관·재시도·순서를 맡는다. 서버가 죽어도 drop 하지 않고 복구까지 보관.
+    // 그 외: LoggingTransmitter(이벤트를 로그로만).
 #ifdef USE_GRPC
+    const std::string camera_id = cfg.camera_id.empty() ? std::string("cam-01") : cfg.camera_id;
     transmit::GrpcClientAgent::Params gp;
     if (!cfg.grpc_server_address.empty()) gp.server_address = cfg.grpc_server_address;
-    if (!cfg.camera_id.empty())           gp.camera_id      = cfg.camera_id;
-    transmitter = std::make_unique<transmit::GrpcClientAgent>(std::move(gp));
+    transmit::GrpcClientAgent grpc_agent(std::move(gp));
+    // 영속 저장소. nullptr = 메모리 보관만(프로세스 종료 시 소실).
+    transmit::IEventStore* event_store = nullptr;
 #else
+    std::unique_ptr<transmit::ITransmitter> transmitter;
     if (!cfg.grpc_server_address.empty())
         spdlog::warn("GRPC_SERVER_ADDRESS='{}' is set but built without USE_GRPC "
                      "-> LoggingTransmitter (events are NOT sent)",
@@ -547,11 +554,24 @@ int main() {
         });
 
     // ----------------------------------------------
-    // 5.5. Transmit worker — event_queue 를 소비해 transmitter 로 전송
+    // 5.5. Transmit worker — event_queue 를 소비해 전송
     // ----------------------------------------------
+    // 이 스레드가 네트워크 지연을 흡수하므로 orchestrator 는 event_queue.push 만
+    // 하고 즉시 다음 depth 로 넘어간다.
+#ifdef USE_GRPC
+    // EventForwarder: 수용(스탬프+직렬화+보관) 과 배출(FIFO 1건씩 전송) 을 한 스레드에서.
+    // memory_capacity 를 event_queue 와 같게 → 서버 단절 시 메모리 보관 상한이 기존과 동일.
+    transmit::EventForwarder::Params fp;
+    fp.camera_id = camera_id;
+    fp.memory_capacity = event_queue.capacity();
+    transmit::EventForwarder transmit_worker(
+        fp, event_queue, grpc_agent, event_store,
+        [camera_id](const graph::Event& ev, const transmit::EventStamp& st) {
+            return transmit::encode(ev, camera_id, st);
+        });
+#else
     // Worker<graph::Event>: event_queue.pop() 이 트리거(blocking). 핸들러는
-    // transmitter->send(ev) 한 번. 이 스레드가 네트워크 지연을 흡수하므로
-    // orchestrator 는 event_queue.push 만 하고 즉시 다음 depth 로 넘어간다.
+    // transmitter->send(ev) 한 번.
     int transmitted = 0;
     common::Worker<graph::Event> transmit_worker(
         "transmit", event_queue,
@@ -563,6 +583,7 @@ int main() {
                              transmitted, event_queue.size(), event_queue.dropped());
             }
         });
+#endif
 
     // ----------------------------------------------
     // 6. display worker — 시각화는 ENABLE_VISUALIZATION 빌드에서만
@@ -627,6 +648,9 @@ int main() {
     orchestrator.stop();
     transmit_worker.stop();
     display_worker.stop();
+#ifdef USE_GRPC
+    const auto transmitted = transmit_worker.stats().sent;
+#endif
 
     spdlog::info("totals: yolo_inferred={}, depth_inferred={}, "
                  "joined={}, miss={}, stale={}, displayed={}, transmitted={}",

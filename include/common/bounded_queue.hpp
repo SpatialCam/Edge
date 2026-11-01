@@ -4,7 +4,7 @@
 #include <optional>
 #include <queue>
 #include <atomic>
-#include <cstddef>
+#include <chrono>
 
 namespace edge::common {
 
@@ -114,6 +114,32 @@ public:
 
     size_t dropped() const {return dropped_.load();}
     size_t capacity() const {return capacity_;}
+
+    /**
+     * timed pop. 최대 timeout 까지 기다린다.
+     * @return 원소, 또는 nullopt (timeout 이거나, shutdown 이고 비어 있음).
+     *         둘의 구분이 필요하면 is_shutdown() 을 본다.
+     *
+     * 용도: 전송 워커처럼 "새 원소" 와 "시간 경과(재시도 시각 도래)" 두 가지에
+     *       모두 깨어나야 하는 소비자. pop() 은 원소가 올 때까지 무한 대기라
+     *       backoff 만료를 놓치고, try_pop + sleep 은 shutdown 에 늦게 반응한다.
+     * shutdown 후에도 남은 원소는 계속 꺼내 준다(pop() 과 같은 의미).
+     */
+    template <typename Rep, typename Period>
+    std::optional<T> pop_for(const std::chrono::duration<Rep, Period>& timeout) {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait_for(lk, timeout, [this] { return !q_.empty() || shutdown_; });
+        if (q_.empty()) return std::nullopt;   // timeout, 또는 shutdown + 비어 있음
+
+        T item = std::move(q_.front());
+        q_.pop();
+        return item;
+    }
+
+    bool is_shutdown() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return shutdown_;
+    }
 
 private:
     mutable std::mutex mu_;

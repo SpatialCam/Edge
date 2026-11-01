@@ -36,4 +36,13 @@ namespace edge::transmit {
                const EventStamp& stamp,
                event::v1::EventDTO& out);
 
+    /**
+     * Event → 직렬화된 EventDTO bytes (저장/전송 단위).
+     * 저장소에 넣는 것도, 서버로 보내는 것도 이 bytes 다 → 재전송이 원본과 바이트 단위로 같다.
+     * UnknownDetected 의 JPEG 인코딩도 여기서 1회만 일어난다.
+     */
+    std::string encode(const graph::Event& ev,
+                       const std::string& camera_id,
+                       const EventStamp& stamp);
+
 }
