@@ -1,0 +1,44 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+
+namespace edge::identity {
+    class InMemoryProfileGallery;
+
+    /**
+     * 갤러리 파일 영속화 (YAML, cv::FileStorage).
+     *
+     * 왜 YAML / FileStorage:
+     *  - 이미 의존하는 OpenCV core 에 있다 → 새 라이브러리 없음.
+     *  - 사람이 편집 가능 → 시연용 Known 등록 경로: 저장된 파일에서
+     *      id: "unknown-0"  ->  id: "seungjun",  known: 1,  label: "성준"
+     *    으로 고치고 재시작하면 그 사람이 ResolvedKnown 으로 인식된다.
+     *    (정식 경로는 서버 등록 → SyncService 동기화. 이 파일은 그 전까지의 대체 + 오프라인 백업)
+     *
+     * 저장 내용: 프로필별 id / known / label / observations / sum(감쇠 합, 512 float).
+     *  prototype 은 sum 에서 다시 계산되므로 저장하지 않는다 (중복 = 불일치 위험).
+     *  타임스탬프는 저장하지 않는다: 프로세스 내 시각은 steady_clock(부팅 기준)이라
+     *  재시작 후에는 비교 의미가 없다. 복원된 프로필은 last_seen=0 → Top-N 축출 시
+     *  이전 세션 Unknown 이 이번 세션 Unknown 보다 먼저 빠진다 (의도된 동작).
+     *
+     * 안전:
+     *  - 저장은 임시 파일에 쓴 뒤 rename (중간에 죽어도 기존 파일이 깨지지 않음).
+     *  - 로드는 형식/버전/차원/중복 id 를 검사하고, 하나라도 틀리면 전부 거부한다
+     *    (반쯤 로드된 갤러리로 돌다가 그 상태를 저장해 원본을 덮어쓰는 사고 방지).
+     */
+    struct GalleryLoadResult {
+        bool ok = false;           // 파일이 없거나(=새 갤러리) 정상 로드면 true
+        bool file_found = false;
+        std::size_t profiles = 0;
+        std::size_t known = 0;
+        std::string error;         // ok == false 일 때 원인
+    };
+
+    // 빈 갤러리에만 로드한다 (이미 프로필이 있으면 실패).
+    GalleryLoadResult loadGallery(const std::string& path, InMemoryProfileGallery& gallery);
+
+    // @return 성공 여부. 실패 시 error 에 원인.
+    bool saveGallery(const std::string& path, const InMemoryProfileGallery& gallery,
+                     std::string* error = nullptr);
+}

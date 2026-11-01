@@ -1,0 +1,163 @@
+#include "identity/gallery_file.hpp"
+#include "identity/in_memory_profile_gallery.hpp"
+
+#include <opencv2/core/persistence.hpp>
+
+#include <algorithm>
+#include <cstdio>
+#include <exception>
+#include <set>
+#include <vector>
+
+namespace edge::identity {
+    namespace {
+        constexpr const char* kFormat = "spatialcam-gallery";
+        constexpr int kVersion = 1;
+        constexpr const char* kUnknownPrefix = "unknown-";
+
+        bool fileExists(const std::string& path) {
+            if (FILE* f = std::fopen(path.c_str(), "rb")) {
+                std::fclose(f);
+                return true;
+            }
+            return false;
+        }
+
+        // "unknown-12" -> 12, 아니면 -1. 사용자가 이름을 바꾼 프로필은 -1.
+        int unknownSeq(const std::string& id) {
+            const std::string pre(kUnknownPrefix);
+            if (id.size() <= pre.size() || id.compare(0, pre.size(), pre) != 0) return -1;
+            int n = 0;
+            for (std::size_t i = pre.size(); i < id.size(); ++i) {
+                if (id[i] < '0' || id[i] > '9') return -1;
+                n = n * 10 + (id[i] - '0');
+                if (n > 100000000) return -1;
+            }
+            return n;
+        }
+    }
+
+    GalleryLoadResult loadGallery(const std::string& path, InMemoryProfileGallery& gallery) {
+        GalleryLoadResult r;
+        if (gallery.size() != 0) {
+            r.error = "gallery not empty";
+            return r;
+        }
+        if (!fileExists(path)) {   // 첫 실행: 새 갤러리로 시작
+            r.ok = true;
+            return r;
+        }
+        r.file_found = true;
+
+        // 전부 검사한 뒤 한 번에 넣는다 (부분 로드 금지).
+        std::vector<InMemoryProfileGallery::Profile> staged;
+        int saved_next = 0;
+        try {
+            cv::FileStorage fs(path, cv::FileStorage::READ);
+            if (!fs.isOpened()) {
+                r.error = "cannot parse file";
+                return r;
+            }
+            if (static_cast<std::string>(fs["format"]) != kFormat) {
+                r.error = "not a spatialcam gallery file";
+                return r;
+            }
+            if (static_cast<int>(fs["version"]) != kVersion) {
+                r.error = "unsupported version " + std::to_string(static_cast<int>(fs["version"]));
+                return r;
+            }
+            const int dim = static_cast<int>(fs["dim"]);
+            saved_next = static_cast<int>(fs["next_unknown"]);
+
+            const cv::FileNode list = fs["profiles"];
+            if (!list.isSeq() && !list.empty()) {
+                r.error = "profiles is not a list";
+                return r;
+            }
+            std::set<std::string> ids;
+            for (const auto& n : list) {
+                InMemoryProfileGallery::Profile p;
+                p.id = static_cast<std::string>(n["id"]);
+                p.known = static_cast<int>(n["known"]) != 0;
+                p.label = static_cast<std::string>(n["label"]);
+                p.observations = static_cast<int>(n["observations"]);
+                n["sum"] >> p.sum;
+                if (p.id.empty()) {
+                    r.error = "profile with empty id";
+                    return r;
+                }
+                if (!ids.insert(p.id).second) {
+                    r.error = "duplicate id '" + p.id + "'";
+                    return r;
+                }
+                if (dim <= 0 || static_cast<int>(p.sum.size()) != dim) {
+                    r.error = "profile '" + p.id + "' has " + std::to_string(p.sum.size()) +
+                              " values, expected dim " + std::to_string(dim);
+                    return r;
+                }
+                staged.push_back(std::move(p));
+            }
+        } catch (const std::exception& e) {   // cv::Exception 포함 (깨진 YAML 등)
+            r.error = std::string("parse error: ") + e.what();
+            return r;
+        }
+
+        // unknown-N 카운터: 저장값과 실제 id 중 큰 쪽 + 1. 사용자가 파일을 고쳐도 충돌 없음.
+        int next = std::max(0, saved_next);
+        for (const auto& p : staged) {
+            const int seq = unknownSeq(p.id);
+            if (seq >= 0) next = std::max(next, seq + 1);
+            r.known += p.known ? 1 : 0;
+        }
+        for (auto& p : staged) {
+            if (!gallery.restore(std::move(p))) {   // 위에서 검사했으므로 정상이면 오지 않음
+                r.error = "restore rejected a profile";
+                return r;
+            }
+        }
+        gallery.setNextUnknownSeq(next);
+        r.profiles = gallery.size();
+        r.ok = true;
+        return r;
+    }
+
+    bool saveGallery(const std::string& path, const InMemoryProfileGallery& gallery,
+                     std::string* error) {
+        const std::string tmp = path + ".tmp";
+        try {
+            // 확장자(.tmp)로 형식을 추정하지 않도록 YAML 을 명시
+            cv::FileStorage fs(tmp, cv::FileStorage::WRITE | cv::FileStorage::FORMAT_YAML);
+            if (!fs.isOpened()) {
+                if (error) *error = "cannot open " + tmp + " for writing";
+                return false;
+            }
+            fs << "format" << kFormat;
+            fs << "version" << kVersion;
+            fs << "dim" << static_cast<int>(gallery.dim());
+            fs << "next_unknown" << gallery.nextUnknownSeq();
+            fs << "profiles" << "[";
+            for (const auto& p : gallery.profiles()) {
+                fs << "{";
+                fs << "id" << p.id;
+                fs << "known" << (p.known ? 1 : 0);
+                fs << "label" << p.label;
+                fs << "observations" << p.observations;
+                fs << "sum" << p.sum;
+                fs << "}";
+            }
+            fs << "]";
+            fs.release();
+        } catch (const std::exception& e) {
+            if (error) *error = std::string("write error: ") + e.what();
+            std::remove(tmp.c_str());
+            return false;
+        }
+        // 같은 파일시스템 안의 rename 은 원자적 → 저장 중 죽어도 기존 파일은 온전
+        if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+            if (error) *error = "cannot rename " + tmp + " -> " + path;
+            std::remove(tmp.c_str());
+            return false;
+        }
+        return true;
+    }
+}

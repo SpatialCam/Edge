@@ -12,6 +12,8 @@
 #include "inference/detection.hpp"
 #include "spatial/depth_sampler.hpp"
 #include "graph/spatio_temporal_graph.hpp"
+#include "identity/gallery_file.hpp"
+#include "identity/in_memory_profile_gallery.hpp"
 
 #include <opencv2/opencv.hpp>
 #include <atomic>
@@ -23,6 +25,9 @@
 #include "spatial/pinhole_projector.hpp"
 #include "transmit/logging_transmitter.hpp"
 #include "transmit/grpc_client_agent.hpp"
+#ifdef USE_CUDA
+#include "inference/cuda_reid_extractor.hpp"
+#endif
 
 
 // main.cpp는 진입점이라 using 허용
@@ -85,6 +90,8 @@ int main() {
     auto cfg = config::PipelineConfig::from_env();
 
     std::signal(SIGINT, on_signal);
+    // SIGTERM(IDE 의 Stop, systemd stop, kill)도 정상 종료 경로로 → 갤러리 저장이 실행된다.
+    std::signal(SIGTERM, on_signal);
 
     // ----------------------------------------------
     // 1. Preprocessor 생성 + init
@@ -172,6 +179,7 @@ int main() {
     graph::SpatioTemporalGraph::Params graph_params;
     graph_params.event_classes = cfg.event_classes;
     spatial::BoxDepthParams depth_params;
+    identity::InMemoryProfileGallery::Params gallery_params;
     int overridden = 0;
     {
         const auto& t = cfg.tracker_tuning;
@@ -198,6 +206,23 @@ int main() {
         overridden += override_if_set(depth_params.inner_ratio, s.inner_ratio);
         overridden += override_if_set(depth_params.percentile,  s.percentile);
         overridden += override_if_set(depth_params.max_samples, s.max_samples);
+
+        const auto& r = cfg.reid_tuning;
+        auto& rp = graph_params.reid;
+        overridden += override_if_set(rp.min_hits,            r.min_hits);
+        overridden += override_if_set(rp.min_box_w,           r.min_box_w);
+        overridden += override_if_set(rp.min_box_h,           r.min_box_h);
+        overridden += override_if_set(rp.skip_border,         r.skip_border);
+        overridden += override_if_set(rp.samples,             r.samples);
+        overridden += override_if_set(rp.sample_interval_sec, r.sample_interval_sec);
+        overridden += override_if_set(rp.max_per_frame,       r.max_per_frame);
+        overridden += override_if_set(rp.match_thresh,        r.match_thresh);
+        overridden += override_if_set(rp.match_top_k,         r.match_top_k);
+        if (r.gallery_max_unknown) {   // optional<int> -> size_t 라 override_if_set 대신 직접
+            gallery_params.max_unknown = static_cast<std::size_t>(*r.gallery_max_unknown);
+            ++overridden;
+        }
+        overridden += override_if_set(gallery_params.prototype_window, r.prototype_window);
     }
 
     // 실효값(기본값 + 오버라이드 결과)을 기록 → 측정 로그만 보고 어떤 임계로
@@ -219,8 +244,75 @@ int main() {
     spdlog::info("depth sampler: inner_ratio={}, percentile={}, max_samples={}",
                  depth_params.inner_ratio, depth_params.percentile, depth_params.max_samples);
 
+    // ----------------------------------------------
+    // 1.85. Re-ID 추출기 (REQ-02) — graph 에 비소유 포인터로 주입
+    // ----------------------------------------------
+    // 실패 정책: 엔진 누락/로드 실패/USE_CUDA 없음 → warn 후 Re-ID 없이 계속.
+    // Re-ID 는 부가 기능이라 이벤트 감지(핵심)를 막지 않는다. 런타임 CUDA 오류는
+    // graph 가 잡아서 끈다(R3a). 선언 순서상 stgraph 보다 먼저 → 나중에 파괴(수명 보장).
+    std::unique_ptr<graph::IReIdExtractor> reid_extractor;
+    if (cfg.reid_enabled) {
+#ifdef USE_CUDA
+        try {
+            reid_extractor = std::make_unique<inference::CudaReIdExtractor>(cfg.reid_engine_path);
+        }
+        catch (const std::exception& e) {
+            spdlog::warn("Re-ID disabled: extractor init failed ({}). "
+                         "Build the engine on this device: tools/model_export/build_reid_engine.sh",
+                         e.what());
+        }
+#else
+        spdlog::warn("REID_ENABLED=1 but built without USE_CUDA -> Re-ID disabled");
+#endif
+    }
+    {
+        const auto& rp = graph_params.reid;
+        spdlog::info("reid policy: min_hits={}, min_box={}x{}, skip_border={}, samples={}, "
+                     "interval={}s, max_per_frame={}",
+                     rp.min_hits, rp.min_box_w, rp.min_box_h, rp.skip_border, rp.samples,
+                     rp.sample_interval_sec, rp.max_per_frame);
+    }
+
+    // 정체성 갤러리. 이후: Redis 백엔드 / 서버 동기화로 교체 (IProfileGallery 뒤).
+    identity::InMemoryProfileGallery gallery(gallery_params);
+
+    // 파일 로드. 실패(깨진 파일/형식 불일치)면 빈 갤러리로 돌되 종료 시 저장하지 않는다
+    // → 사람이 고치던 파일이나 다른 버전 파일을 빈 갤러리로 덮어써 날리는 사고 방지.
+    bool gallery_save_enabled = !cfg.reid_gallery_file.empty();
+    if (gallery_save_enabled) {
+        const auto lr = identity::loadGallery(cfg.reid_gallery_file, gallery);
+        if (!lr.ok) {
+            gallery_save_enabled = false;
+            spdlog::error("gallery: load failed ({}): {} -> starting empty, will NOT save on exit",
+                          cfg.reid_gallery_file, lr.error);
+        } else if (lr.file_found) {
+            spdlog::info("gallery: loaded {} profile(s) ({} known) from {}, next unknown-{}",
+                         lr.profiles, lr.known, cfg.reid_gallery_file, gallery.nextUnknownSeq());
+        } else {
+            spdlog::info("gallery: {} not found -> new gallery (saved on exit)",
+                         cfg.reid_gallery_file);
+        }
+    }
+    spdlog::info("gallery params: max_unknown={}, prototype_window={}",
+                 gallery.params().max_unknown, gallery.params().prototype_window);
+
     graph::SpatioTemporalGraph stgraph(
-        cfg.width, cfg.height, graph_params);
+        cfg.width, cfg.height, graph_params, reid_extractor.get(), &gallery);
+
+    // Re-ID 계측 로그 (orchestrator 주기 / 종료 totals 공용).
+    // 주기 로그는 orchestrator 스레드 안, totals 는 orchestrator.stop() 후 → 경합 없음.
+    auto log_reid = [&stgraph](const char* tag) {
+        const auto& st = stgraph.reidStats();
+        if (st.calls == 0 && !st.disabled_by_error && !stgraph.reidEnabled()) return;
+        spdlog::info("{}: reid calls={}, ok={}, failed={}, completed={}, "
+                     "mean={:.2f}ms, max={:.2f}ms, max_in_frame={}, enabled={}{} | "
+                     "identity known={}, seen_before={}, new_unknown={}",
+                     tag, st.calls, st.ok, st.failed, st.completed,
+                     st.calls ? st.total_ms / static_cast<double>(st.calls) : 0.0,
+                     st.max_ms, st.max_in_frame, stgraph.reidEnabled(),
+                     st.disabled_by_error ? " (disabled by error)" : "",
+                     st.matched_known, st.matched_unknown, st.new_unknown);
+    };
     spdlog::info("SpatioTemporalGraph ready ({}x{}, loiter_classes={})",
                  cfg.width, cfg.height,
                  cfg.event_classes.empty() ? std::string("all")
@@ -434,8 +526,10 @@ int main() {
             }
 
 
-            // 트랙 식별 + 시간축 이벤트 (depth 유무 무관, 2D box 기반)
-            auto events = stgraph.update(best->detections, best->timestamp_ns);
+            // 트랙 식별 + Re-ID + 시간축 이벤트 (depth 유무 무관, 2D box 기반)
+            // best->frame: 원본 BGR (박스 좌표계와 같음). display 의 drawDetections 는
+            // detection_queue push 이후라, Re-ID crop 은 그리기 전 원본을 본다.
+            auto events = stgraph.update(best->detections, best->timestamp_ns, best->frame);
             for (const auto& ev : events) {
                 event_queue.push(std::move(ev));
             }
@@ -448,6 +542,7 @@ int main() {
                              joined, join_miss, join_stale,
                              best_diff / 1000000ULL,
                              yolo_q.size(), depth_q.size(), detection_queue.size());
+                log_reid("orchestrator");
             }
         });
 
@@ -542,6 +637,16 @@ int main() {
                  yolo_frame_queue.dropped(), depth_frame_queue.dropped(),
                  yolo_q.dropped(), depth_q.dropped(), detection_queue.dropped(),
                  event_queue.dropped());
+    log_reid("totals");
+    spdlog::info("gallery: profiles={} (dim={})", gallery.size(), gallery.dim());
+    // orchestrator.stop() 이후라 갤러리를 만지는 스레드가 없다 → 경합 없이 저장.
+    if (gallery_save_enabled) {
+        std::string err;
+        if (identity::saveGallery(cfg.reid_gallery_file, gallery, &err))
+            spdlog::info("gallery: saved {} profile(s) to {}", gallery.size(), cfg.reid_gallery_file);
+        else
+            spdlog::error("gallery: save failed: {}", err);
+    }
 
     return 0;
 }

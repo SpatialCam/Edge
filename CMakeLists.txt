@@ -5,6 +5,7 @@ option(USE_CUDA "Build CUDA preprocessor" OFF)
 option(USE_VIC "Build VIC preprocessor (Jetson only)" OFF)
 option(ENABLE_VISUALIZATION "Draw detections + imshow (debug/dev only)" OFF)
 option(USE_GRPC "Build gRPC transmitter (needs protobuf + gRPC C++)" OFF)
+option(USE_REDIS "Build Redis event store (needs hiredis)" OFF)
 
 # 언어 설정 — CUDA는 옵션이 켜졌을 때만
 if(USE_CUDA)
@@ -103,6 +104,9 @@ list(APPEND EDGE_SOURCES
 list(APPEND EDGE_SOURCES
     src/graph/object_tracker.cpp
     src/graph/spatio_temporal_graph.cpp
+    # identity 모듈 (정체성 갤러리 — CUDA 무관)
+    src/identity/in_memory_profile_gallery.cpp
+    src/identity/gallery_file.cpp
 )
 
 # transmit 모듈. i_transmitter/logging_transmitter 는 header-only 라 소스 없음.
@@ -116,6 +120,14 @@ if(USE_GRPC)
     )
 endif()
 
+# 이벤트 영속 버퍼(Redis). hiredis 만 필요 — redis-server 는 실행 시 의존이며
+# 없어도 빌드/기동은 된다(버퍼링만 꺼짐).
+if(USE_REDIS)
+    pkg_check_modules(HIREDIS REQUIRED hiredis)
+    add_compile_definitions(USE_REDIS)
+    list(APPEND EDGE_SOURCES src/transmit/redis_event_store.cpp)
+endif()
+
 if(USE_CUDA)
     add_compile_definitions(USE_CUDA)
      list(APPEND EDGE_SOURCES
@@ -127,6 +139,11 @@ if(USE_CUDA)
          src/inference/depth_inference_pipeline.cpp
          src/spatial/depth_sampler.cpp
          src/spatial/pinhole_projector.cpp
+         # Re-ID (REQ-02): crop 전처리 + TRT 엔진 + graph 용 Adapter
+         src/preprocess/cuda/cuda_crop_preprocessor.cpp
+         src/inference/trt_reid_engine.cpp
+         src/inference/reid_inference_pipeline.cpp
+         src/inference/cuda_reid_extractor.cpp
      )
 endif()
 
@@ -166,6 +183,19 @@ if(USE_GRPC)
     endif()
 endif()
 
+if(USE_REDIS)
+    target_include_directories(edge_capture PRIVATE ${HIREDIS_INCLUDE_DIRS})
+    target_link_libraries(edge_capture PRIVATE ${HIREDIS_LIBRARIES})
+
+    # RedisEventStore 자가 검증 + 지연 측정 (redis-server 필요). GStreamer/CUDA 불필요.
+    add_executable(event_store_check
+        tools/event_store_check/event_store_check.cpp
+        src/transmit/redis_event_store.cpp
+    )
+    target_include_directories(event_store_check PRIVATE include ${HIREDIS_INCLUDE_DIRS})
+    target_link_libraries(event_store_check PRIVATE ${HIREDIS_LIBRARIES} spdlog::spdlog)
+endif()
+
 if(USE_CUDA)
     target_link_directories(edge_capture PRIVATE
         ${TRT_INCLUDE_DIR}
@@ -177,6 +207,28 @@ if(USE_CUDA)
             CUDA::nppidei
             ${TRT_NVINFER}
     )
+
+    # ---- R2: Re-ID 검증 도구 (edge_capture 와 분리) ----
+    # tensor 모드(R2a): TRT 엔진만 돌려 ORT 와 비교.
+    # crop 모드(R2b): C++ crop 전처리 + 엔진, 전처리 텐서 덤프 + crop 당 지연 측정.
+    # GStreamer 불필요. R3 에서 Re-ID 소스는 EDGE_SOURCES 로도 들어간다.
+    add_executable(reid_check
+        tools/reid_check/reid_check.cpp
+        src/inference/trt_reid_engine.cpp
+        src/inference/reid_inference_pipeline.cpp
+        src/preprocess/cuda/cuda_crop_preprocessor.cpp
+        src/preprocess/kernels/normalize.cu
+    )
+    target_include_directories(reid_check PRIVATE include ${TRT_INCLUDE_DIR} ${OpenCV_INCLUDE_DIRS})
+    target_link_libraries(reid_check PRIVATE
+        CUDA::cudart
+        CUDA::nppc
+        CUDA::nppig
+        CUDA::nppidei
+        ${OpenCV_LIBS}
+        spdlog::spdlog
+        ${TRT_NVINFER}
+    )
 endif()
 
 # ===== 빌드 정보 출력 =====
@@ -186,6 +238,7 @@ message(STATUS "  USE_CUDA: ${USE_CUDA}")
 message(STATUS "  USE_VIC:  ${USE_VIC}")
 message(STATUS "  VISUALIZATION: ${ENABLE_VISUALIZATION}")
 message(STATUS "  USE_GRPC:      ${USE_GRPC}")
+message(STATUS "  USE_REDIS:     ${USE_REDIS}")
 if(USE_GRPC)
     message(STATUS "  protoc:          ${Protobuf_PROTOC_EXECUTABLE}")
     message(STATUS "  grpc_cpp_plugin: ${GRPC_CPP_PLUGIN}")

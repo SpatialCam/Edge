@@ -1,5 +1,7 @@
 #pragma once
 
+#include "graph/i_profile_gallery.hpp"
+#include "graph/i_reid_extractor.hpp"
 #include "graph/object_tracker.hpp"
 #include "inference/detection.hpp"
 
@@ -19,7 +21,11 @@ namespace edge::graph {
     enum class EventType {
         Loitering,      // 한 트랙이 일정 구역에 dwell 임계 이상 머묾
         Fall,           // 서 있던 트랙이 금격히 넘어짐
-        Transit         // 트랙 초기 위치 A -> B 로 유의미한 이동 (정착 / 프레임 이탈)
+        Transit,        // 트랙 초기 위치 A -> B 로 유의미한 이동 (정착 / 프레임 이탈)
+        // 갤러리에 없는 새 사람 (REQ-02 시나리오 3단계: 스냅샷 + 벡터를 서버로).
+        // 이상 이벤트가 아니라 정체성 이벤트 → arbitration(Fall>Transit>Loitering) 대상 아님.
+        // 같은 사람이 트랙이 끊긴 뒤 다시 나타나면 기존 unknown-N 에 매칭되어 재발생하지 않는다.
+        UnknownDetected
     };
 
     struct LoiteringData {
@@ -49,13 +55,25 @@ namespace edge::graph {
         TransitEnd end = TransitEnd::Settled;
     };
 
+    struct UnknownData {
+        std::string profile_id;          // 새로 만든 임시 프로필 (unknown-N)
+        std::vector<float> embedding;    // 트랙 평균 임베딩 (L2 정규화) — 서버 Pinecone 등록용
+        cv::Mat snapshot;                // 박스 crop (BGR, clone). JPEG 인코딩은 transmit 레이어
+        float best_score = -1.0f;        // 임계 미달이었던 최고 후보 점수 (-1 = 갤러리 비어 있음)
+        std::string best_profile_id;     // 그 후보 (임계 보정용 진단)
+    };
+
     struct Event {
         EventType type = EventType::Loitering;
         int track_id = -1;
         int class_id = -1;
         cv::Rect box;                  // 발생 시점 박스(원본 좌표, 클립/시각화용)
         std::uint64_t timestamp_ns = 0;
-        std::variant<LoiteringData, FallData, TransitData> payload;
+        std::variant<LoiteringData, FallData, TransitData, UnknownData> payload;
+
+        // 정체성 (R4). 트랙이 Re-ID 해석되기 전(샘플 S 장 누적 전) 이벤트는 빈 값.
+        std::string profile_id;
+        bool profile_known = false;    // true = 사용자 등록 프로필
 
         // type/payload 동기화를 위해 팩토리 사용 권장. Event 는 aggregate 유지
         // (static 멤버함수는 aggregate 성질 안 깸) → 큐의 기본생성/이동 요건 충족.
@@ -65,6 +83,8 @@ namespace edge::graph {
                           std::uint64_t ts_ns, FallData d);
         static Event transit(int track_id, int class_id, cv::Rect box,
                              std::uint64_t ts_ns, TransitData d);
+        static Event unknown(int track_id, int class_id, cv::Rect box,
+                             std::uint64_t ts_ns, UnknownData d);
     };
 
     // payload 를 스위치해 RAG 시맨틱 태그 생성(설계문서 Thread3 텍스트 태그).
@@ -99,10 +119,64 @@ namespace edge::graph {
      * 대신 트랙별 평활값(최근 window 의 축별 median)을 쓴다. depth 결손 시 2D 폴백,
      * 한 거리 계산 안에서 2D/3D 를 섞지 않는다.
      *
+     * 정체성 (Re-ID, REQ-02 / 설계문서 resolveTrackIdentity):
+     * update() 안에서 tracker 갱신 직후, 이벤트 판별 전에 IReIdExtractor 를 동기
+     * 호출한다. 매 프레임·매 트랙이 아니라 ReIdPolicy 를 통과한 트랙만, 프레임당
+     * 최대 max_per_frame 개. 추출기가 nullptr 이거나 frame 이 비면 Re-ID 는 꺼진 채
+     * 기존 동작과 같다. 추출기 예외(CUDA 오류)는 잡아서 Re-ID 만 끄고 이벤트 감지는
+     * 계속한다 — 부가 기능 장애가 핵심 기능(이벤트)을 멈추지 않게.
+     *
      * 스레드: thread-safe 아님. orchestrator 단일 스레드에서만 호출.
      */
     class SpatioTemporalGraph {
     public:
+        /**
+         * Re-ID 발동 정책. 기본값은 MX450 실측(crop+infer 4.05ms, p99 7.7ms) 기준
+         * 보수적 값 — Jetson 측정 후 .env 로 보정.
+         */
+        struct ReIdPolicy {
+            // 대상 클래스. OSNet 은 사람 Re-ID 모델 → person 만.
+            std::set<int> classes{0};
+            // 트랙 안정화: 이 hits 미만 트랙은 오검출/ID 미확정일 수 있어 보류.
+            int min_hits = 5;
+            // 최소 박스(px). OSNet 학습 crop(Market1501 128x64)보다 많이 작으면
+            // upscale 된 흐린 특징이 된다. 품질 게이트이지 기하 제약 아님.
+            int min_box_w = 32;
+            int min_box_h = 64;
+            // 프레임 경계에 닿은 박스(몸이 잘림) 제외. 경계 판정은 exit_margin_px 공유.
+            bool skip_border = true;
+            // 트랙당 누적 샘플 수 S. 평균 방향으로 합쳐 가림/흔들림 1장에 덜 휘둘림.
+            int samples = 3;
+            // 샘플(및 실패 후 재시도) 최소 간격. 연속 프레임은 거의 같은 crop 이라
+            // 평균 효과가 없으므로 시간을 벌린다.
+            float sample_interval_sec = 0.5f;
+            // 프레임당 추출 상한 K. orchestrator 사이클(Jetson 30fps = 33ms) 보호.
+            int max_per_frame = 2;
+
+            // ---- 갤러리 매칭 (R4) ----
+            // cosine ≥ 이 값이면 같은 프로필. placeholder — "같은 사람" 분포(cos_prev,
+            // 트랙 간 동일인)와 "다른 사람" 분포를 실측해 그 사이로 보정할 것.
+            float match_thresh = 0.6f;
+            // 검색 후보 수. 상위 후보가 다른 활성 트랙에 점유돼 있으면 다음 후보로 넘어간다.
+            int match_top_k = 5;
+        };
+
+        // Re-ID 계측 (main 이 주기 로그). 시간은 extract() 호출 wall time.
+        struct ReIdStats {
+            long long calls = 0;      // extract 호출 수
+            long long ok = 0;         // 유효 임베딩 반환
+            long long failed = 0;     // nullopt
+            long long completed = 0;  // samples 에 도달한 트랙 수
+            double total_ms = 0.0;
+            double max_ms = 0.0;
+            int max_in_frame = 0;     // 한 프레임 최대 호출 수 (≤ max_per_frame 확인용)
+            bool disabled_by_error = false;
+            // 갤러리 매칭 (R4)
+            long long matched_known = 0;    // 등록 프로필로 해석
+            long long matched_unknown = 0;  // 기존 unknown-N 으로 재인식 (파편화 흡수)
+            long long new_unknown = 0;      // 새 unknown-N 생성 (= UnknownDetected 이벤트)
+        };
+
         struct Params {
             ObjectTracker::Params tracker{};
             // anchor 유지 반경 = 프레임 폭 × 비율. 해상도 독립을 위해 픽셀 절대값
@@ -150,20 +224,33 @@ namespace edge::graph {
             // depth_confirmed: 전·후 3D 의 |ΔZ|/Z ≤ 이 값 (같은 거리의 같은 물체).
             // MX450 실측 Z 지터(정지 ±20%, 이동 시 더 큼)를 감안해 0.5 로 완화.
             float fall_z_consistency = 0.5f;
+
+            ReIdPolicy reid{};
         };
 
-        SpatioTemporalGraph(int frame_width, int frame_height, Params params);
+        /**
+         * @param reid    Re-ID 추출기 (비소유, nullable). nullptr = Re-ID 끔.
+         * @param gallery 정체성 갤러리 (비소유, nullable). nullptr = 임베딩만 모으고 판정 안 함.
+         *                둘 다 수명은 graph 보다 길어야 한다 (main 이 소유).
+         */
+        SpatioTemporalGraph(int frame_width, int frame_height, Params params,
+                            IReIdExtractor* reid = nullptr,
+                            IProfileGallery* gallery = nullptr);
 
         /**
-         * 한 프레임 처리: detection 에 trackId 부여(in-place) + 이벤트 판별.
+         * 한 프레임 처리: trackId 부여(in-place) → Re-ID(정책 통과 트랙) → 이벤트 판별.
          * @param dets   join 끝난 원본 좌표 detection (position 은 채워졌을 수도).
          * @param ts_ns  프레임 캡처 시각.
+         * @param frame  원본 BGR 프레임 (Re-ID crop 용). 비면 이 프레임은 Re-ID 생략.
          * @return 이번 프레임에 발생한 이벤트(없으면 빈 벡터).
          */
         std::vector<Event> update(std::vector<inference::Detection>& dets,
-                                  std::uint64_t ts_ns);
+                                  std::uint64_t ts_ns,
+                                  const cv::Mat& frame = cv::Mat());
 
         const ObjectTracker& tracker() const { return tracker_; }
+        const ReIdStats& reidStats() const { return reid_stats_; }
+        bool reidEnabled() const { return reid_ != nullptr; }
 
     private:
         // ---- 공용 값 타입 ----
@@ -223,6 +310,9 @@ namespace edge::graph {
             cv::Rect last_box{};
             std::uint64_t last_seen_ns = 0;
             std::optional<spatial::Point3D> last3d;
+            // 마지막 관측 시 정체성 (ExitedFrame 이벤트는 트랙 소멸 후라 여기서 꺼낸다)
+            std::string profile_id;
+            bool profile_known = false;
 
             Loc lastLoc() const;
         };
@@ -246,6 +336,10 @@ namespace edge::graph {
             std::optional<Event> loitering;
         };
 
+        void resolveIdentities(const cv::Mat& frame, std::uint64_t ts_ns, std::vector<Event>& out);
+        void resolveProfile(int track_id, const cv::Mat& frame, std::uint64_t ts_ns,
+                            std::vector<Event>& out);
+        bool atBorder(const cv::Rect& b) const;
         void checkAnomalies(std::uint64_t ts_ns, std::vector<Event>& out);
         std::optional<spatial::Point3D> smoothPosition(const Track& trk,
                                                        std::deque<PosSample>& hist,
@@ -282,5 +376,12 @@ namespace edge::graph {
         float fall_z_consistency_;
 
         std::unordered_map<int, EventState> state_;
+
+        // re-id
+        IReIdExtractor* reid_ = nullptr;   // 비소유. 예외 발생 시 nullptr 로 끈다
+        IProfileGallery* gallery_ = nullptr;  // 비소유
+        ReIdPolicy reid_policy_;
+        std::uint64_t reid_interval_ns_ = 0;
+        ReIdStats reid_stats_;
     };
 }
