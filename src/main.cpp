@@ -29,6 +29,9 @@
 #include "transmit/event_mapper.hpp"
 #include "transmit/grpc_client_agent.hpp"
 #endif
+#ifdef USE_REDIS
+#include "transmit/redis_event_store.hpp"
+#endif
 #ifdef USE_CUDA
 #include "inference/cuda_reid_extractor.hpp"
 #endif
@@ -330,11 +333,34 @@ int main() {
     // 그 외: LoggingTransmitter(이벤트를 로그로만).
 #ifdef USE_GRPC
     const std::string camera_id = cfg.camera_id.empty() ? std::string("cam-01") : cfg.camera_id;
+    const auto& xt = cfg.transmit_tuning;
     transmit::GrpcClientAgent::Params gp;
     if (!cfg.grpc_server_address.empty()) gp.server_address = cfg.grpc_server_address;
+    if (xt.rpc_timeout_ms) gp.rpc_timeout = std::chrono::milliseconds(*xt.rpc_timeout_ms);
     transmit::GrpcClientAgent grpc_agent(std::move(gp));
+
     // 영속 저장소. nullptr = 메모리 보관만(프로세스 종료 시 소실).
-    transmit::IEventStore* event_store = nullptr;
+    // Redis 가 지금 꺼져 있어도 객체는 만든다 — 연결 실패면 store 가 warn 후 주기적으로
+    // 재연결하고, 그동안 forwarder 는 메모리로 보관하다가 복구되면 옮긴다(장애 격리).
+    // 선언 위치(5.5 의 forwarder 보다 앞) = 소멸 순서: forwarder 가 먼저 끝난다.
+    std::unique_ptr<transmit::IEventStore> event_store_owner;
+#ifdef USE_REDIS
+    if (cfg.event_store_enabled) {
+        transmit::RedisEventStore::Params rp;
+        if (!cfg.redis_host.empty())   rp.host = cfg.redis_host;
+        if (xt.redis_port)             rp.port = *xt.redis_port;
+        if (xt.store_max_pending)      rp.max_pending = *xt.store_max_pending;
+        if (xt.store_max_dead_letter)  rp.max_dead_letter = *xt.store_max_dead_letter;
+        rp.key_prefix = "edge:" + camera_id;   // 카메라별 키 (같은 Redis 를 공유해도 안 섞임)
+        event_store_owner = std::make_unique<transmit::RedisEventStore>(std::move(rp));
+    } else {
+        spdlog::info("event store: disabled (EVENT_STORE_ENABLED=0) -> memory only");
+    }
+#else
+    spdlog::info("event store: built without USE_REDIS -> memory only "
+                 "(events held in memory are lost on restart)");
+#endif
+    transmit::IEventStore* event_store = event_store_owner.get();
 #else
     std::unique_ptr<transmit::ITransmitter> transmitter;
     if (!cfg.grpc_server_address.empty())
@@ -564,6 +590,8 @@ int main() {
     transmit::EventForwarder::Params fp;
     fp.camera_id = camera_id;
     fp.memory_capacity = event_queue.capacity();
+    if (xt.backoff_base_ms) fp.backoff_base = std::chrono::milliseconds(*xt.backoff_base_ms);
+    if (xt.backoff_max_ms)  fp.backoff_max  = std::chrono::milliseconds(*xt.backoff_max_ms);
     transmit::EventForwarder transmit_worker(
         fp, event_queue, grpc_agent, event_store,
         [camera_id](const graph::Event& ev, const transmit::EventStamp& st) {
