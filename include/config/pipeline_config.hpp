@@ -70,10 +70,23 @@ struct PipelineConfig
         std::optional<int>   gallery_max_unknown;
         std::optional<int>   prototype_window;
     };
+
+    // 전송/버퍼링. 기본값 단일 출처 = GrpcClientAgent::Params / EventForwarder::Params /
+    // RedisEventStore::Params. config 는 transmit 헤더를 include 하지 않는다.
+    struct TransmitTuning {
+        std::optional<int> rpc_timeout_ms;      // GrpcClientAgent
+        std::optional<int> backoff_base_ms;     // EventForwarder
+        std::optional<int> backoff_max_ms;      // EventForwarder (= 복구 후 재개까지 최대 지연)
+        std::optional<int> redis_port;          // RedisEventStore
+        std::optional<int> store_max_pending;
+        std::optional<int> store_max_dead_letter;
+    };
+
     TrackerTuning      tracker_tuning;
     GraphTuning        graph_tuning;
     DepthSamplerTuning sampler_tuning;
     ReIdTuning         reid_tuning;
+    TransmitTuning     transmit_tuning;
 
     // ---- Re-ID (REQ-02) ----
     // enabled=false 거나 엔진 로드 실패 시 Re-ID 없이 동작(이벤트는 그대로).
@@ -83,6 +96,11 @@ struct PipelineConfig
     // 갤러리 파일 (YAML). 빈 값 = 영속화 안 함(재시작 시 초기화).
     std::string reid_gallery_file;
 
+    // ---- 이벤트 영속 버퍼 (USE_REDIS 빌드에서만 소비) ----
+    // false 거나 Redis 에 못 붙으면 메모리 보관만(재시작/정전 시 소실), 전송은 그대로.
+    bool        event_store_enabled = true;
+    std::string redis_host;   // 빈 값 = RedisEventStore::Params 기본값
+    
     static PipelineConfig from_env();
 };
 

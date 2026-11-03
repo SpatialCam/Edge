@@ -234,6 +234,22 @@ PipelineConfig PipelineConfig::from_env() {
                  cfg.reid_engine_path,
                  cfg.reid_gallery_file.empty() ? std::string("(none)") : cfg.reid_gallery_file);
 
+    // ---- 전송 / 이벤트 버퍼 ----
+    // 범위는 명백한 오입력 차단용. backoff base ≤ max 는 EventForwarder 가 보정한다.
+    auto& x = cfg.transmit_tuning;
+    x.rpc_timeout_ms        = get_env_opt_int("GRPC_RPC_TIMEOUT_MS",         100, 60000);
+    x.backoff_base_ms       = get_env_opt_int("TRANSMIT_BACKOFF_BASE_MS",     10, 60000);
+    x.backoff_max_ms        = get_env_opt_int("TRANSMIT_BACKOFF_MAX_MS",     100, 600000);
+    if (const auto en = get_env_opt_int("EVENT_STORE_ENABLED", 0, 1))
+        cfg.event_store_enabled = (*en == 1);
+    cfg.redis_host          = get_env("REDIS_HOST", "");
+    x.redis_port            = get_env_opt_int("REDIS_PORT",                    1, 65535);
+    x.store_max_pending     = get_env_opt_int("EVENT_STORE_MAX_PENDING",       1, 10000000);
+    x.store_max_dead_letter = get_env_opt_int("EVENT_STORE_MAX_DEAD_LETTER",   1, 1000000);
+    spdlog::info("event store: enabled={}, redis_host={}, redis_port={}", cfg.event_store_enabled,
+                 cfg.redis_host.empty() ? std::string("(store default)") : cfg.redis_host,
+                 x.redis_port ? std::to_string(*x.redis_port) : std::string("(store default)"));
+
     // 1순위: 통째로 덮어쓰기
     std::string full = get_env("PIPELINE_STR", "");
     if (!full.empty()) {

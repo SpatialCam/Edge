@@ -9,6 +9,7 @@
 
 #include <variant>
 #include <vector>
+#include <stdexcept>
 
 namespace edge::transmit {
 
@@ -115,6 +116,19 @@ namespace edge::transmit {
         box->set_height(ev.box.height);
 
         std::visit(PayloadVisitor{out}, ev.payload);
+    }
+
+    std::string encode(const graph::Event& ev,
+                       const std::string& camera_id,
+                       const EventStamp& stamp) {
+        pb::EventDTO dto;
+        toDto(ev, camera_id, stamp, dto);
+        std::string out;
+        // 실패 조건은 필수 필드 누락뿐인데 proto3 엔 required 가 없다 → 사실상 불가.
+        // 그래도 계약상 실패를 무시하지 않는다(빈 bytes 저장 방지).
+        if (!dto.SerializeToString(&out))
+            throw std::runtime_error("encode: SerializeToString failed");
+        return out;
     }
 
 }

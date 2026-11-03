@@ -1,9 +1,8 @@
 #pragma once
 
-#include "transmit/i_transmitter.hpp"
+#include "transmit/i_event_sender.hpp"
 
 #include <chrono>
-#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -12,26 +11,33 @@ namespace edge::transmit {
     /**
      * gRPC 전송 구현 (설계문서 GrpcClientAgent).
      *
-     * sendMetadata = unary RPC. 전송 워커 스레드에서만 호출된다(단일 스레드
-     * 가정) — orchestrator 는 event_queue 에 push 만 하므로 네트워크 지연이
-     * 파이프라인(depth 페이스)을 막지 않는다.
+     * sendMetadata = unary RPC 1회 + 결과 분류. 재시도·backoff·보관은 하지 않는다
+     * — EventForwarder 가 분류를 보고 결정한다(전송 수단과 신뢰성 정책 분리).
+     * 이전 버전의 "4회 backoff 후 drop" 은 여기서 빠지고, 재시도는 forwarder 에서
+     * 서버가 돌아올 때까지(보관 상한 안에서) 계속된다.
      *
-     * 재시도: exponential backoff. 1차 범위는 "연결되면 보내고 최종 실패는
-     * 로그" — 네트워크 단절 장기 버퍼링(RedisLocalCache, 1시간 back-filling)은
-     * 후속 단계. 그래서 여기서의 재시도 총 시간은 짧게 묶는다(뒤에 큐가 쌓임).
+     * 분류 (gRPC status code):
+     *   Transient : UNAVAILABLE, DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED
+     *               (서버 다운/네트워크/과부하 — 시간이 지나면 성공할 수 있음)
+     *   Permanent : 그 외 non-OK, 그리고 OK 이지만 ack.accepted=false
+     *               (서버가 이 이벤트를 거부 — 같은 bytes 로 재시도해도 같음)
+     * 서버는 모르는 enum 값을 거부하지 않는다는 계약(proto 주석)이 있으므로,
+     * Permanent 는 서버 버그/계약 위반 신호로 보고 dead-letter 로 보존한다.
      *
-     * pimpl: grpc++ / edge_event.pb.h 를 이 헤더에서 격리. main.cpp 등 사용처가
-     * gRPC 헤더를 끌어오지 않게 한다(빌드 시간 + 헤더 의존성 최소화).
+     * pimpl: grpc++ / edge_event.pb.h 를 이 헤더에서 격리.
+     * 스레드: 전송 워커 단일 스레드 전제(DTO 재사용).
      */
-    class GrpcClientAgent final : public ITransmitter {
+    class GrpcClientAgent final : public IEventSender {
     public:
         struct Params {
             std::string server_address = "localhost:50051";
-            std::string camera_id = "cam-01";
-            // 1회 RPC deadline. 넘기면 실패로 보고 backoff 재시도.
+            // 1회 RPC deadline. 넘기면 DEADLINE_EXCEEDED → Transient.
             std::chrono::milliseconds rpc_timeout{2000};
-            int max_retries = 3;              // 최초 시도 후 재시도 횟수
-            std::chrono::milliseconds backoff_base{200};  // 200 → 400 → 800 ...
+            // gRPC 채널 자체의 재연결 backoff 상한. 기본값(1s → ×1.6 → 최대 120s)을 두면
+            // 연결 실패 중 RPC 는 연결 시도 없이 즉시 UNAVAILABLE 이 되고, 서버가 돌아와도
+            // 채널이 다음 재연결 시각까지 모른다(실측: 3s 단절 → 복구 7s 늦게 감지).
+            // 재시도 간격은 EventForwarder 가 정하므로 채널 쪽은 짧게 묶는다.
+            std::chrono::milliseconds reconnect_backoff_max{1000};
         };
 
         explicit GrpcClientAgent(Params params);
@@ -40,13 +46,15 @@ namespace edge::transmit {
         GrpcClientAgent(const GrpcClientAgent&) = delete;
         GrpcClientAgent& operator=(const GrpcClientAgent&) = delete;
 
-        // 전송. 실패해도 예외를 던지지 않는다(워커 스레드를 죽이지 않기 위해)
-        // — 최종 실패는 로그로 남기고 이벤트는 드롭된다.
-        void send(const graph::Event& ev) override;
+        SendResult sendOnce(const std::string& record) override;
 
     private:
         struct Impl;
         std::unique_ptr<Impl> impl_;
     };
+
+    // gRPC status code(정수) → Transient 여부. 분류 규칙의 단일 출처
+    // (grpc 헤더 없이 테스트할 수 있게 정수로 받는다: grpc::StatusCode 값과 동일).
+    bool isTransientGrpcCode(int code);
 
 }
