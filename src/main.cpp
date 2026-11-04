@@ -197,6 +197,7 @@ int main() {
         overridden += override_if_set(graph_params.loiter_radius_ratio,  g.loiter_radius_ratio);
         overridden += override_if_set(graph_params.loiter_dwell_sec,     g.loiter_dwell_sec);
         overridden += override_if_set(graph_params.settle_sec,           g.settle_sec);
+        overridden += override_if_set(graph_params.loiter_leave_sec,     g.loiter_leave_sec);
         overridden += override_if_set(graph_params.loiter_radius_rel,    g.loiter_radius_rel);
         overridden += override_if_set(graph_params.transit_dist_rel,     g.transit_dist_rel);
         overridden += override_if_set(graph_params.transit_dist_ratio,   g.transit_dist_ratio);
@@ -237,10 +238,11 @@ int main() {
     spdlog::info("tuning: {} param(s) overridden from env", overridden);
     spdlog::info("tracker: iou_thresh={}, max_missed={}",
                  graph_params.tracker.iou_thresh, graph_params.tracker.max_missed);
-    spdlog::info("graph settle: radius_ratio={}, dwell={}s, settle={}s, radius_rel={}, "
+    spdlog::info("graph settle: radius_ratio={}, dwell={}s, settle={}s, leave={}s, radius_rel={}, "
                  "transit_rel={}, transit_ratio={}, smooth={}s/{}, exit_margin={}px",
                  graph_params.loiter_radius_ratio, graph_params.loiter_dwell_sec,
-                 graph_params.settle_sec, graph_params.loiter_radius_rel,
+                 graph_params.settle_sec, graph_params.loiter_leave_sec,
+                 graph_params.loiter_radius_rel,
                  graph_params.transit_dist_rel, graph_params.transit_dist_ratio,
                  graph_params.smooth_window_sec, graph_params.smooth_min_samples,
                  graph_params.exit_margin_px);

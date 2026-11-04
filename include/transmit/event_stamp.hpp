@@ -22,6 +22,10 @@ namespace edge::transmit {
     struct EventStamp {
         std::string event_id;
         std::int64_t wall_time_unix_ms = 0;
+        // "<camera_id>-<process_start_unix_ms>" = event_id 의 접두어. 프로세스 안에서 상수.
+        // graph 가 매긴 프로세스-로컬 번호(Loitering episode_seq)를 전역 키로 만들 때 쓴다
+        // — 시계 환산값을 키로 쓰면 이벤트마다 따로 환산되어 수 ms 어긋날 수 있다.
+        std::string instance_id;
     };
 
     /**
@@ -54,16 +58,16 @@ namespace edge::transmit {
     class EventStamper {
     public:
         explicit EventStamper(std::string camera_id)
-            : camera_id_(std::move(camera_id)),
-              start_unix_ms_(systemNowMs()) {}
+            : start_unix_ms_(systemNowMs()),
+              instance_id_(std::move(camera_id) + '-' + std::to_string(start_unix_ms_)) {}
 
         // 시계를 주입하는 오버로드 (테스트용). 운영 코드는 아래 stamp(ts) 를 쓴다.
         EventStamp stamp(std::uint64_t event_steady_ns,
                          std::uint64_t steady_now_ns,
                          std::int64_t system_now_ms) {
             EventStamp s;
-            s.event_id = camera_id_ + '-' + std::to_string(start_unix_ms_) + '-' +
-                         std::to_string(next_seq_++);
+            s.event_id = instance_id_ + '-' + std::to_string(next_seq_++);
+            s.instance_id = instance_id_;
             s.wall_time_unix_ms =
                 steadyToWallMs(event_steady_ns, steady_now_ns, system_now_ms);
             return s;
@@ -88,8 +92,9 @@ namespace edge::transmit {
                        std::chrono::system_clock::now().time_since_epoch()).count();
         }
 
-        std::string camera_id_;
+        // 선언 순서 = 초기화 순서: instance_id_ 가 start_unix_ms_ 를 쓴다.
         std::int64_t start_unix_ms_;
+        std::string instance_id_;
         std::uint64_t next_seq_ = 0;
     };
 

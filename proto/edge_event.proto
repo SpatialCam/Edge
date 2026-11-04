@@ -51,12 +51,27 @@ enum TransitEnd {
   TRANSIT_END_EXITED_FRAME = 2;  // 프레임 밖 이탈(B = 마지막 관측)
 }
 
+// 한 번의 체류(episode)는 STARTED(dwell 임계 도달) → ENDED(떠남 확정 또는 트랙 소멸) 2건.
+// 구 엣지는 phase 를 안 채움(UNSPECIFIED) → 수신 측은 STARTED 로 취급.
+enum LoiteringPhase {
+  LOITERING_PHASE_UNSPECIFIED = 0;
+  LOITERING_PHASE_STARTED     = 1;
+  LOITERING_PHASE_ENDED       = 2;
+}
+
 // ─────────────── type별 payload (std::variant 대응) ───────────────
 
 message LoiteringData {
   float  dwell_sec = 1;   // 머문 시간
   Point3 anchor    = 2;   // 정착 기준 centroid
   bool metric_3d   = 3;   // anchor가 3D relative(m) 인지(false=2D image px, z 미사용)
+
+  LoiteringPhase phase = 4;
+   // STARTED 와 ENDED 를 묶는 키. "<camera_id>-<process_start_unix_ms>-ep<seq>" — event_id 와
+  // 같은 접두어라 재시작 간 충돌 없음. 서버는 불투명 문자열로만 다룰 것.
+  // 엣지가 체류 중 종료/크래시하면 ENDED 는 오지 않는다 → "미종료" 상태 허용.
+  string episode_id = 5;
+  int64 episode_start_wall_ms = 6;
 }
 
 message FallData {
