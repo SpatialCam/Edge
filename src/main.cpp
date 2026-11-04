@@ -644,10 +644,29 @@ int main() {
     // ----------------------------------------------
     // 7. Capture
     // ----------------------------------------------
-    capture::FrameGrabber grabber(cfg.pipeline_str);
+    capture::FrameGrabber grabber(cfg.pipeline_str, cfg.pipeline_str_fallback);
     grabber.set_callback([&](const common::FrameHandle& fh) {
         yolo_frame_queue.push(fh);
         depth_frame_queue.push(fh);
+    });
+
+    // 클립 분기 패킷. GStreamer streaming thread 에서 호출 → 집계만 하고 즉시 반환.
+    // (클립 링버퍼가 붙으면 여기서 링에 넣는다.) 로그는 메인 루프에서 주기적으로.
+    struct ClipCounters {
+        std::atomic<std::uint64_t> packets{0}, bytes{0}, keyframes{0};
+        std::atomic<std::uint64_t> last_key_ns{0}, gop_sum_ns{0}, gop_n{0};
+    } clip_ctr;
+    grabber.set_packet_callback([&](capture::EncodedPacket&& pkt) {
+        ++clip_ctr.packets;
+        clip_ctr.bytes += pkt.data.size();
+        if (pkt.keyframe) {
+            ++clip_ctr.keyframes;
+            const auto prev = clip_ctr.last_key_ns.exchange(pkt.pts_steady_ns);
+            if (prev != 0 && pkt.pts_steady_ns > prev) {
+                clip_ctr.gop_sum_ns += pkt.pts_steady_ns - prev;
+                ++clip_ctr.gop_n;
+            }
+        }
     });
 
     // ----------------------------------------------
@@ -664,8 +683,31 @@ int main() {
     }
 
     spdlog::info("running.. Ctrl+C to quit");
+    // 클립 분기 계측: 실효 비트레이트·패킷 크기·키프레임 간격(= 클립 자르기 정밀도)과
+    // 추론 프레임 / 클립 패킷의 "나이"(PTS 대비 도착 지연). frame 나이 = 이벤트 시각과
+    // 클립 시각의 정렬 오차. x264 CPU 비용은 이 로그를 켠 채 top/tegrastats 로 본다.
+    constexpr auto kClipLogEvery = std::chrono::seconds(5);
+    auto clip_log_at = std::chrono::steady_clock::now() + kClipLogEvery;
+    std::uint64_t last_bytes = 0, last_packets = 0;
     while (g_running.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (grabber.has_clip_branch() && std::chrono::steady_clock::now() >= clip_log_at) {
+            clip_log_at += kClipLogEvery;
+            const auto bytes = clip_ctr.bytes.load(), packets = clip_ctr.packets.load();
+            const auto gop_n = clip_ctr.gop_n.exchange(0), gop_sum = clip_ctr.gop_sum_ns.exchange(0);
+            const auto age = grabber.take_age_stats();
+            const double secs = std::chrono::duration<double>(kClipLogEvery).count();
+            spdlog::info("clip: {:.0f} kbps, {:.1f} pkt/s, avg {:.1f} KB/pkt, gop={:.2f}s, "
+                         "keyframes={}, age frame={:.1f}ms packet={:.1f}ms",
+                         (bytes - last_bytes) * 8 / secs / 1000.0,
+                         (packets - last_packets) / secs,
+                         packets > last_packets
+                             ? (bytes - last_bytes) / 1024.0 / (packets - last_packets) : 0.0,
+                         gop_n ? gop_sum / 1e9 / gop_n : 0.0, clip_ctr.keyframes.load(),
+                         age.frame_ms, age.packet_ms);
+            last_bytes = bytes;
+            last_packets = packets;
+        }
     }
 
     // ----------------------------------------------

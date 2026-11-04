@@ -122,16 +122,24 @@ std::string source_for(const std::string& kind) {
     return "videotestsrc is-live=true";
 }
 
-// caps + 변환 + appsink 공통 꼬리
-std::string tail_for(const std::string& kind, int w, int h, int fps) {
+// csi 만: tee 앞에 두는 NVMM caps. 두 분기가 같은 NVMM 버퍼를 받아 각자 nvvidconv(VIC)로
+// 변환한다 → 클립 축소도 CPU 가 아니라 VIC 에서. 그 외 소스는 빈 문자열.
+std::string head_for(const std::string& kind, int w, int h, int fps) {
+    if (kind != "csi") return "";
+    std::ostringstream oss;
+    oss << " ! video/x-raw(memory:NVMM),width=" << w
+        << ",height=" << h
+        << ",framerate=" << fps << "/1,format=NV12";
+    return oss.str();
+}
+
+// 추론 분기: 변환 + appsink "sink" (클립 유무와 무관하게 기존과 같은 문자열)
+std::string infer_branch_for(const std::string& kind, int w, int h) {
     std::ostringstream oss;
 
     if (kind == "csi") {
         // Jetson 전용: NVMM 유지하면서 nvvidconv로 변환
-        oss << " ! video/x-raw(memory:NVMM),width=" << w
-            << ",height=" << h
-            << ",framerate=" << fps << "/1,format=NV12"
-            << " ! nvvidconv"
+        oss << " ! nvvidconv"
             << " ! video/x-raw,format=BGRx"
             << " ! videoconvert"
             << " ! video/x-raw,format=BGR";
@@ -151,6 +159,55 @@ std::string tail_for(const std::string& kind, int w, int h, int fps) {
         << " drop=true";
 
     return oss.str();
+}
+
+// 클립 분기: fps 제한 + 축소 + I420 → x264 → Annex-B AU → appsink "clipsink".
+std::string clip_branch_for(const std::string& kind, const PipelineConfig::ClipEncode& c) {
+    std::ostringstream oss;
+    // 인코더 앞 raw 단계에서 버린다(leaky). 인코딩 뒤 패킷을 버리면 다음 키프레임까지
+    // 디코딩이 깨지지만, 인코더 입력 프레임이 빠지면 GOP 는 온전하다(프레임 간격만 벌어짐).
+    oss << " t. ! queue max-size-buffers=4 max-size-bytes=0 max-size-time=0 leaky=downstream";
+    if (kind == "csi") {
+        // VIC 로 축소·변환 후 system memory 로 (x264 는 NVMM 을 못 읽음 — pitch-linear CPU 메모리 필요)
+        oss << " ! nvvidconv"
+            << " ! video/x-raw,format=I420,width=" << c.width << ",height=" << c.height
+            << " ! videorate drop-only=true max-rate=" << c.fps;
+    } else {
+        // fps 를 먼저 줄여 뒤 단계(축소/변환)가 버릴 프레임까지 처리하지 않게
+        oss << " ! videorate drop-only=true max-rate=" << c.fps
+            << " ! videoscale ! videoconvert"
+            << " ! video/x-raw,format=I420,width=" << c.width << ",height=" << c.height;
+    }
+    // zerolatency: lookahead/B-frame 끔 → 프레임 단위 지연. key-int-max=fps → GOP ≈ 1 s.
+    // config-interval=-1: SPS/PPS 를 매 IDR 앞에 → 어느 키프레임에서 잘라도 단독 디코딩 가능.
+    oss << " ! x264enc tune=zerolatency speed-preset=ultrafast bframes=0"
+        << " key-int-max=" << c.fps
+        << " bitrate=" << c.bitrate_kbps
+        << " threads=" << c.threads
+        << " byte-stream=true"
+        << " ! h264parse config-interval=-1"
+        << " ! video/x-h264,stream-format=byte-stream,alignment=au"
+        // drop=false: 링 콜백이 늦으면 여기서 막혀 위의 leaky queue 가 raw 를 버린다(패킷 유실 없음)
+        << " ! appsink name=clipsink emit-signals=true sync=false max-buffers=60 drop=false";
+    return oss.str();
+}
+
+// caps + 변환 + appsink 공통 꼬리. clip == nullptr 이면 기존(클립 분기 없음)과 같은 문자열.
+std::string tail_for(const std::string& kind, int w, int h, int fps,
+                     const PipelineConfig::ClipEncode* clip) {
+    const std::string head = head_for(kind, w, h, fps);
+    if (!clip) return head + infer_branch_for(kind, w, h);
+    // tee 앞 framerate 고정: 소스 fps 가 유동적이면(videotestsrc, v4l2 웹캠) 클립 분기 videorate 가
+    // caps 협상에 참여해 소스 자체를 클립 fps(15)로 고정시킨다 → 추론까지 15 fps 로 떨어짐(실측).
+    // csi 는 head 에 이미 고정, file 은 파일이 정함(강제하면 25 fps 파일 등에서 협상 실패).
+    const std::string pin = (kind == "csi" || kind == "file")
+        ? std::string() : " ! video/x-raw,framerate=" + std::to_string(fps) + "/1";
+    // 추론 분기 queue 는 non-leaky: 파일 소스(sync=true)는 appsink 가 블로킹해 재생 속도를
+    // 맞추는데, leaky 면 디코딩이 실시간보다 빨라져 클립 분기에 과속 프레임이 들어간다.
+    return head + pin + " ! tee name=t"
+                + " t. ! queue max-size-buffers=2 max-size-bytes=0 max-size-time=0"
+                + infer_branch_for(kind, w, h)
+                + clip_branch_for(kind, *clip);
 }
 
 }  // namespace anonymous
@@ -251,17 +308,39 @@ PipelineConfig PipelineConfig::from_env() {
                  cfg.redis_host.empty() ? std::string("(store default)") : cfg.redis_host,
                  x.redis_port ? std::to_string(*x.redis_port) : std::string("(store default)"));
 
-    // 1순위: 통째로 덮어쓰기
+    // ---- 이벤트 클립 인코딩 ----
+    // 범위는 명백한 오입력 차단용. 폭/높이는 I420(4:2:0) 이라 짝수로 내림.
+    auto& c = cfg.clip;
+    if (const auto en = get_env_opt_int("CLIP_ENABLED", 0, 1)) c.enabled = (*en == 1);
+    c.width        = get_env_opt_int("CLIP_WIDTH",           16, 3840).value_or(c.width) & ~1;
+    c.height       = get_env_opt_int("CLIP_HEIGHT",          16, 2160).value_or(c.height) & ~1;
+    c.fps          = get_env_opt_int("CLIP_FPS",              1, 60).value_or(c.fps);
+    c.bitrate_kbps = get_env_opt_int("CLIP_BITRATE_KBPS",    50, 50000).value_or(c.bitrate_kbps);
+    c.threads      = get_env_opt_int("CLIP_ENCODER_THREADS",  0, 16).value_or(c.threads);
+    spdlog::info("clip encode: enabled={}, {}x{}@{}, {} kbps, x264 threads={}", c.enabled,
+                 c.width, c.height, c.fps, c.bitrate_kbps,
+                 c.threads == 0 ? std::string("auto") : std::to_string(c.threads));
+
+    // 1순위: 통째로 덮어쓰기. 클립을 쓰려면 문자열에 appsink name=clipsink 분기를 직접 넣어야 한다
+    // (.env.example 의 Jetson 예시). 재시도용 fallback 은 만들 수 없음(사용자 문자열).
     std::string full = get_env("PIPELINE_STR", "");
     if (!full.empty()) {
         cfg.pipeline_str = full;
-        spdlog::info("using PIPELINE_STR override");
+        spdlog::info("using PIPELINE_STR override (clip branch: {})",
+                     full.find("name=clipsink") != std::string::npos ? "present" : "absent");
         return cfg;
     }
 
     // 2순위: VIDEO_SOURCE로 조립
     std::string kind = get_env("VIDEO_SOURCE", "test");
-    cfg.pipeline_str = source_for(kind) + tail_for(kind, cfg.width, cfg.height, cfg.fps);
+    const std::string src = source_for(kind);
+    const std::string no_clip = src + tail_for(kind, cfg.width, cfg.height, cfg.fps, nullptr);
+    if (c.enabled) {
+        cfg.pipeline_str = src + tail_for(kind, cfg.width, cfg.height, cfg.fps, &c);
+        cfg.pipeline_str_fallback = no_clip;
+    } else {
+        cfg.pipeline_str = no_clip;
+    }
 
     spdlog::info("pipeline: {}", cfg.pipeline_str);
     return cfg;
