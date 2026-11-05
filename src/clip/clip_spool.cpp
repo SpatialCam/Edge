@@ -1,0 +1,466 @@
+#include "clip/clip_spool.hpp"
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+
+namespace edge::clip {
+
+    namespace {
+        constexpr const char* kHdr = ".hdr";
+
+        std::uint64_t nowMs() {
+            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        }
+
+        bool validExt(const std::string& e) { return e == ".mp4" || e == ".h264"; }
+
+        // 파일명에 쓸 수 있는 문자만 남긴다(event_id 는 보통 [A-Za-z0-9_-] 지만 방어적으로).
+        std::string safe(const std::string& s) {
+            std::string o;
+            o.reserve(s.size());
+            for (char c : s) o += (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.') ? c : '_';
+            return o;
+        }
+
+        // <wall_ms 13자리>_<event_id> — 사전순 = 시간순 (13자리 = 2286년까지)
+        std::string makeName(std::int64_t wall_ms, const std::string& event_id) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%013lld", static_cast<long long>(std::max<std::int64_t>(0, wall_ms)));
+            return std::string(buf) + "_" + safe(event_id);
+        }
+
+        bool parseName(const std::string& name, std::int64_t& wall_ms, std::string& event_id) {
+            if (name.size() < 15 || name[13] != '_') return false;
+            for (int i = 0; i < 13; ++i) if (!std::isdigit(static_cast<unsigned char>(name[i]))) return false;
+            wall_ms = std::stoll(name.substr(0, 13));
+            event_id = name.substr(14);
+            return true;
+        }
+
+        // 쓰기 + (선택) fsync. 실패 시 errno 를 남기고 false.
+        bool writeAll(const std::string& path, const std::string& data, bool do_fsync) {
+            const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (fd < 0) return false;
+            const char* p = data.data();
+            std::size_t left = data.size();
+            while (left > 0) {
+                const ssize_t n = ::write(fd, p, left);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    const int e = errno; ::close(fd); errno = e; return false;
+                }
+                p += n;
+                left -= static_cast<std::size_t>(n);
+            }
+            if (do_fsync && ::fsync(fd) != 0) { const int e = errno; ::close(fd); errno = e; return false; }
+            return ::close(fd) == 0;
+        }
+
+        // rename 결과(디렉터리 엔트리)를 디스크에 고정. 없으면 정전 시 rename 이 사라질 수 있다.
+        bool fsyncDir(const std::string& dir) {
+            const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (fd < 0) return false;
+            const bool ok = ::fsync(fd) == 0;
+            ::close(fd);
+            return ok;
+        }
+
+        bool readAll(const std::string& path, std::string& out) {
+            const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return false;
+            struct stat st {};
+            if (::fstat(fd, &st) != 0) { ::close(fd); return false; }
+            out.resize(static_cast<std::size_t>(st.st_size));
+            std::size_t got = 0;
+            while (got < out.size()) {
+                const ssize_t n = ::read(fd, out.data() + got, out.size() - got);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) { ::close(fd); return false; }
+                got += static_cast<std::size_t>(n);
+            }
+            ::close(fd);
+            return true;
+        }
+
+        void unlinkQuiet(const std::string& p) { ::unlink(p.c_str()); }
+    }
+
+    ClipSpool::ClipSpool(Params p) : p_(std::move(p)) {
+        if (!p_.root.empty()) {
+            tmp_ = p_.root + "/tmp";
+            pending_ = p_.root + "/pending";
+            dead_ = p_.root + "/dead";
+        }
+        std::lock_guard<std::mutex> lk(m_);
+        if (p_.root.empty()) {
+            spdlog::warn("clip spool: no directory configured -> memory only ({} clips)", p_.memory_cap);
+            return;
+        }
+        if (ensureDirs()) {
+            disk_ok_ = true;
+            recover();
+            spdlog::info("clip spool: {} ready (recovered pending={} / {:.1f} MB, removed_partial={}, dead={}, "
+                         "max={:.1f} GB, min_free={:.1f} GB)",
+                         p_.root, pending_idx_.size(), st_.pending_bytes / 1e6, st_.removed_partial, st_.dead,
+                         p_.max_bytes / 1073741824.0, p_.min_free_bytes / 1073741824.0);
+        } else {
+            disk_retry_at_ms_ = nowMs() + p_.retry_disk_ms;
+            spdlog::warn("clip spool: cannot use {} ({}) -> memory until disk is usable", p_.root, std::strerror(errno));
+        }
+    }
+
+    bool ClipSpool::ensureDirs() {
+        std::error_code ec;
+        for (const auto* d : {&tmp_, &pending_, &dead_}) {
+            fs::create_directories(*d, ec);
+            if (ec || !fs::is_directory(*d, ec)) { errno = ec ? ec.value() : ENOTDIR; return false; }
+        }
+        // 실제로 쓸 수 있는지(읽기 전용 마운트 등)는 작은 파일로 확인
+        const std::string probe = tmp_ + "/.probe";
+        if (!writeAll(probe, "", false)) return false;
+        unlinkQuiet(probe);
+        return true;
+    }
+
+    void ClipSpool::recover() {
+        std::error_code ec;
+        // 1) tmp/ = 쓰다 만 것 → 전부 삭제
+        for (const auto& de : fs::directory_iterator(tmp_, ec)) {
+            fs::remove(de.path(), ec);
+            ++st_.removed_partial;
+        }
+        // 2) pending/: .hdr 있는 것만 완성. payload 만 있으면 반쪽 commit → 삭제
+        std::map<std::string, std::string> payloads;   // stem → ext
+        std::vector<std::string> hdrs;
+        for (const auto& de : fs::directory_iterator(pending_, ec)) {
+            const std::string fn = de.path().filename().string();
+            const std::string ext = de.path().extension().string();
+            const std::string stem = de.path().stem().string();
+            if (ext == kHdr) hdrs.push_back(stem);
+            else if (validExt(ext)) payloads[stem] = ext;
+            else { fs::remove(de.path(), ec); ++st_.removed_partial; }
+        }
+        pending_idx_.clear();
+        st_.pending_bytes = 0;
+        for (const auto& stem : hdrs) {
+            auto it = payloads.find(stem);
+            Entry e;
+            if (it == payloads.end() || !parseName(stem, e.wall_ms, e.event_id)) {
+                unlinkQuiet(pending_ + "/" + stem + kHdr);   // payload 없는 hdr(비정상) 또는 이름 깨짐
+                if (it != payloads.end()) { unlinkQuiet(pending_ + "/" + stem + it->second); payloads.erase(it); }
+                ++st_.removed_partial;
+                continue;
+            }
+            e.ext = it->second;
+            e.bytes = fs::file_size(pending_ + "/" + stem + e.ext, ec) + fs::file_size(pending_ + "/" + stem + kHdr, ec);
+            payloads.erase(it);
+            st_.pending_bytes += e.bytes;
+            pending_idx_[stem] = e;
+            ++st_.recovered;
+        }
+        for (const auto& [stem, ext] : payloads) {      // .hdr 없는 payload
+            unlinkQuiet(pending_ + "/" + stem + ext);
+            ++st_.removed_partial;
+        }
+        // 이전 실행이 남긴 것은 fresh 가 아니라 backlog (오래된 순으로 나중에)
+        fresh_.erase(std::remove_if(fresh_.begin(), fresh_.end(),
+                                    [&](const std::string& n) { return !pending_idx_.count(n); }), fresh_.end());
+        st_.dead = 0;
+        for (const auto& de : fs::directory_iterator(dead_, ec))
+            if (de.path().extension() == kHdr) ++st_.dead;
+    }
+
+    bool ClipSpool::diskUsable(std::uint64_t now) {
+        if (p_.root.empty()) return false;
+        if (disk_ok_) return true;
+        if (now < disk_retry_at_ms_) return false;
+        if (ensureDirs()) {
+            disk_ok_ = true;
+            recover();   // 디스크가 없던 사이의 상태를 디스크 기준으로 다시 맞춘다
+            spdlog::info("clip spool: disk usable again ({} pending, {} in memory)", pending_idx_.size(), memory_.size());
+            return true;
+        }
+        disk_retry_at_ms_ = now + p_.retry_disk_ms;
+        return false;
+    }
+
+    std::uint64_t ClipSpool::freeBytes() const {
+        if (p_.free_bytes) return p_.free_bytes(p_.root);
+        struct statvfs v {};
+        if (::statvfs(p_.root.c_str(), &v) != 0) return 0;
+        return static_cast<std::uint64_t>(v.f_bavail) * v.f_frsize;
+    }
+
+    void ClipSpool::removePending(const std::string& name, const Entry& e) {
+        // .hdr 먼저 지운다 = 먼저 "미완성" 으로 만든다. 순서는 정합성에 필수는 아니다 — 사이에서 죽어
+        // 어느 쪽이 남든 재시작 복구가 짝 없는 파일을 지운다. hdr 먼저면 남는 게 "반쪽 commit" 과 같은
+        // 형태(payload 만)라 복구 경로가 하나로 모인다.
+        unlinkQuiet(pending_ + "/" + name + kHdr);
+        unlinkQuiet(pending_ + "/" + name + e.ext);
+        st_.pending_bytes -= std::min(st_.pending_bytes, e.bytes);
+    }
+
+    bool ClipSpool::makeRoom(std::uint64_t need) {
+        if (need > p_.max_bytes) return false;
+        for (;;) {
+            const bool over_cap = st_.pending_bytes + need > p_.max_bytes;
+            const std::uint64_t free = freeBytes();
+            const bool low_disk = free < need + p_.min_free_bytes;
+            if (!over_cap && !low_disk) return true;
+            // 가장 오래된 것(전송 중 제외)부터
+            auto victim = pending_idx_.end();
+            for (auto it = pending_idx_.begin(); it != pending_idx_.end(); ++it)
+                if (it->first != inflight_) { victim = it; break; }
+            if (victim == pending_idx_.end()) return false;
+            spdlog::warn("clip spool: {} -> evicting oldest {} ({:.1f} MB pending, {:.1f} GB free)",
+                         over_cap ? "over max_bytes" : "low disk", victim->first,
+                         st_.pending_bytes / 1e6, free / 1073741824.0);
+            removePending(victim->first, victim->second);
+            fresh_.erase(std::remove(fresh_.begin(), fresh_.end(), victim->first), fresh_.end());
+            pending_idx_.erase(victim);
+            ++st_.evicted;
+        }
+    }
+
+    bool ClipSpool::writeCommitted(const std::string& name, const std::string& ext,
+                                   const std::string& meta, const std::string& payload) {
+        const std::string tp = tmp_ + "/" + name + ext, th = tmp_ + "/" + name + kHdr;
+        const std::string pp = pending_ + "/" + name + ext, ph = pending_ + "/" + name + kHdr;
+        if (!writeAll(tp, payload, p_.fsync) || !writeAll(th, meta, p_.fsync)) {
+            const int e = errno; unlinkQuiet(tp); unlinkQuiet(th); errno = e;
+            return false;
+        }
+        // commit 순서: payload → hdr. hdr rename 이 성공해야 "완성".
+        if (::rename(tp.c_str(), pp.c_str()) != 0) {
+            const int e = errno; unlinkQuiet(tp); unlinkQuiet(th); errno = e;
+            return false;
+        }
+        if (::rename(th.c_str(), ph.c_str()) != 0) {
+            const int e = errno; unlinkQuiet(th); unlinkQuiet(pp); errno = e;
+            return false;
+        }
+        if (p_.fsync) fsyncDir(pending_);
+        return true;
+    }
+
+    ClipSpool::PutResult ClipSpool::put(const std::string& event_id, std::int64_t event_wall_ms,
+                                        const std::string& ext, std::string meta, std::string payload) {
+        std::lock_guard<std::mutex> lk(m_);
+        const std::string name = makeName(event_wall_ms, event_id);
+        const std::string e = validExt(ext) ? ext : ".mp4";
+        const std::uint64_t need = meta.size() + payload.size();
+
+        if (diskUsable(nowMs())) {
+            if (makeRoom(need)) {
+                // 같은 이름 재기록(같은 이벤트의 클립을 다시 넣음) = 덮어쓰기
+                if (auto old = pending_idx_.find(name); old != pending_idx_.end()) {
+                    st_.pending_bytes -= std::min(st_.pending_bytes, old->second.bytes);
+                    if (old->second.ext != e) unlinkQuiet(pending_ + "/" + name + old->second.ext);
+                    pending_idx_.erase(old);
+                    fresh_.erase(std::remove(fresh_.begin(), fresh_.end(), name), fresh_.end());
+                }
+                if (writeCommitted(name, e, meta, payload)) {
+                    Entry en;
+                    en.ext = e;
+                    en.bytes = need;
+                    en.wall_ms = event_wall_ms;
+                    en.event_id = event_id;
+                    pending_idx_[name] = en;
+                    fresh_.push_back(name);
+                    st_.pending_bytes += need;
+                    ++st_.put_disk;
+                    return PutResult::Disk;
+                }
+                disk_ok_ = false;
+                disk_retry_at_ms_ = nowMs() + p_.retry_disk_ms;
+                spdlog::warn("clip spool: write failed ({}) -> memory, retry disk in {} ms",
+                             std::strerror(errno), p_.retry_disk_ms);
+            } else {
+                spdlog::warn("clip spool: no room for {} ({:.1f} MB) even after eviction -> memory",
+                             name, need / 1e6);
+            }
+        }
+
+        if (memory_.size() >= p_.memory_cap) {
+            spdlog::warn("clip spool: memory full ({}) -> dropping oldest {}", p_.memory_cap, memory_.front().name);
+            memory_.pop_front();
+            ++st_.dropped;
+        }
+        Item it;
+        it.name = name;
+        it.event_id = event_id;
+        it.wall_ms = event_wall_ms;
+        it.ext = e;
+        it.meta = std::move(meta);
+        it.payload = std::move(payload);
+        it.in_memory = true;
+        memory_.push_back(std::move(it));
+        ++st_.put_memory;
+        return PutResult::Memory;
+    }
+
+    std::optional<ClipSpool::Item> ClipSpool::next() {
+        std::lock_guard<std::mutex> lk(m_);
+        for (;;) {
+            std::string name;
+            if (!fresh_.empty()) {
+                name = fresh_.back();
+            } else if (!memory_.empty()) {
+                inflight_ = memory_.front().name;
+                return memory_.front();   // 복사 — done 전까지 메모리에 남겨 둔다
+            } else if (!pending_idx_.empty()) {
+                name = pending_idx_.begin()->first;
+            } else {
+                return std::nullopt;
+            }
+            auto it = pending_idx_.find(name);
+            if (it == pending_idx_.end()) {   // 퇴출 등으로 사라짐
+                fresh_.erase(std::remove(fresh_.begin(), fresh_.end(), name), fresh_.end());
+                continue;
+            }
+            Item item;
+            item.name = name;
+            item.event_id = it->second.event_id;
+            item.wall_ms = it->second.wall_ms;
+            item.ext = it->second.ext;
+            if (!readAll(pending_ + "/" + name + item.ext, item.payload) ||
+                !readAll(pending_ + "/" + name + kHdr, item.meta)) {
+                spdlog::warn("clip spool: cannot read {} ({}) -> discarding", name, std::strerror(errno));
+                removePending(name, it->second);
+                fresh_.erase(std::remove(fresh_.begin(), fresh_.end(), name), fresh_.end());
+                pending_idx_.erase(it);
+                ++st_.read_failed;
+                continue;
+            }
+            inflight_ = name;
+            return item;
+        }
+    }
+
+    void ClipSpool::done(const Item& item) {
+        std::lock_guard<std::mutex> lk(m_);
+        if (item.in_memory) {
+            auto it = std::find_if(memory_.begin(), memory_.end(), [&](const Item& m) { return m.name == item.name; });
+            if (it != memory_.end()) memory_.erase(it);
+        } else if (auto it = pending_idx_.find(item.name); it != pending_idx_.end()) {
+            removePending(item.name, it->second);
+            pending_idx_.erase(it);
+            fresh_.erase(std::remove(fresh_.begin(), fresh_.end(), item.name), fresh_.end());
+        }
+        ++st_.done;
+        inflight_.clear();
+    }
+
+    void ClipSpool::retry(const Item& item) {
+        std::lock_guard<std::mutex> lk(m_);
+        // 한 번 실패한 디스크 항목은 fresh 에서 빠져 backlog(오래된 순) 로 — 다음 새 클립이 먼저 나간다
+        if (!item.in_memory)
+            fresh_.erase(std::remove(fresh_.begin(), fresh_.end(), item.name), fresh_.end());
+        inflight_.clear();
+    }
+
+    void ClipSpool::trimDead() {
+        std::error_code ec;
+        std::vector<std::string> stems;
+        for (const auto& de : fs::directory_iterator(dead_, ec))
+            if (de.path().extension() == kHdr) stems.push_back(de.path().stem().string());
+        std::sort(stems.begin(), stems.end());
+        while (stems.size() > p_.max_dead) {
+            const std::string& s = stems.front();
+            unlinkQuiet(dead_ + "/" + s + kHdr);
+            unlinkQuiet(dead_ + "/" + s + ".mp4");
+            unlinkQuiet(dead_ + "/" + s + ".h264");
+            stems.erase(stems.begin());
+        }
+        st_.dead = stems.size();
+    }
+
+    void ClipSpool::dead(const Item& item) {
+        std::lock_guard<std::mutex> lk(m_);
+        inflight_.clear();
+        ++st_.dead_lettered;
+        if (item.in_memory) {
+            auto it = std::find_if(memory_.begin(), memory_.end(), [&](const Item& m) { return m.name == item.name; });
+            if (it != memory_.end()) memory_.erase(it);
+            if (!diskUsable(nowMs())) {
+                spdlog::warn("clip spool: dead-letter {} dropped (no disk)", item.name);
+                return;
+            }
+            const std::string tp = tmp_ + "/" + item.name + item.ext, th = tmp_ + "/" + item.name + kHdr;
+            if (writeAll(tp, item.payload, p_.fsync) && writeAll(th, item.meta, p_.fsync) &&
+                ::rename(tp.c_str(), (dead_ + "/" + item.name + item.ext).c_str()) == 0 &&
+                ::rename(th.c_str(), (dead_ + "/" + item.name + kHdr).c_str()) == 0) {
+                trimDead();
+            } else {
+                unlinkQuiet(tp); unlinkQuiet(th);
+            }
+            return;
+        }
+        auto it = pending_idx_.find(item.name);
+        if (it == pending_idx_.end()) return;
+        // pending → dead: payload 먼저, hdr 나중(dead 쪽도 hdr = 완성 표시)
+        const bool ok =
+            ::rename((pending_ + "/" + item.name + it->second.ext).c_str(), (dead_ + "/" + item.name + it->second.ext).c_str()) == 0 &&
+            ::rename((pending_ + "/" + item.name + kHdr).c_str(), (dead_ + "/" + item.name + kHdr).c_str()) == 0;
+        if (!ok) removePending(item.name, it->second);   // 옮기지 못하면 지운다(재시도해도 같은 결과)
+        else st_.pending_bytes -= std::min(st_.pending_bytes, it->second.bytes);
+        fresh_.erase(std::remove(fresh_.begin(), fresh_.end(), item.name), fresh_.end());
+        pending_idx_.erase(it);
+        if (ok) trimDead();
+    }
+
+    std::size_t ClipSpool::persistMemory() {
+        std::lock_guard<std::mutex> lk(m_);
+        if (memory_.empty()) return 0;
+        disk_retry_at_ms_ = 0;   // 종료 시엔 대기 없이 한 번 더 시도
+        if (!diskUsable(nowMs())) {
+            spdlog::warn("clip spool: {} clip(s) in memory lost at shutdown (no disk)", memory_.size());
+            return 0;
+        }
+        std::size_t n = 0;
+        while (!memory_.empty()) {
+            Item& it = memory_.front();
+            const std::uint64_t need = it.meta.size() + it.payload.size();
+            if (!makeRoom(need) || !writeCommitted(it.name, it.ext, it.meta, it.payload)) break;
+            Entry en;
+            en.ext = it.ext;
+            en.bytes = need;
+            en.wall_ms = it.wall_ms;
+            en.event_id = it.event_id;
+            pending_idx_[it.name] = en;
+            st_.pending_bytes += need;
+            memory_.pop_front();
+            ++n;
+        }
+        if (!memory_.empty())
+            spdlog::warn("clip spool: {} clip(s) in memory lost at shutdown", memory_.size());
+        return n;
+    }
+
+    ClipSpool::Stats ClipSpool::stats() const {
+        std::lock_guard<std::mutex> lk(m_);
+        Stats s = st_;
+        s.pending = pending_idx_.size();
+        s.fresh = fresh_.size();
+        s.memory = memory_.size();
+        s.disk_ok = disk_ok_;
+        return s;
+    }
+
+}
