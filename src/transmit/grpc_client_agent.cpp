@@ -1,11 +1,11 @@
 #include "transmit/grpc_client_agent.hpp"
+#include "transmit/grpc_channel.hpp"
 
 #include "edge_event.grpc.pb.h"   // 빌드 디렉터리(generated)
 
 #include <grpcpp/grpcpp.h>
 #include <spdlog/spdlog.h>
 
-#include <algorithm>
 #include <string>
 
 namespace edge::transmit {
@@ -31,16 +31,8 @@ namespace edge::transmit {
         pb::EventDTO dto;
 
         explicit Impl(Params p) : params(std::move(p)) {
-            // InsecureChannelCredentials: 1차는 평문. 사내망/로컬 목 서버 기준이며
-            // 실배포 시 TLS(SslCredentials) 로 교체해야 한다(보안 NFR).
-            grpc::ChannelArguments args;
-            const int max_ms = static_cast<int>(params.reconnect_backoff_max.count());
-            const int min_ms = std::min(200, max_ms);
-            args.SetInt(GRPC_ARG_INITIAL_RECONNECT_BACKOFF_MS, min_ms);
-            args.SetInt(GRPC_ARG_MIN_RECONNECT_BACKOFF_MS, min_ms);
-            args.SetInt(GRPC_ARG_MAX_RECONNECT_BACKOFF_MS, max_ms);
-            channel = grpc::CreateCustomChannel(params.server_address,
-                                                grpc::InsecureChannelCredentials(), args);
+            // 채널 설정(재연결 backoff, 평문 credentials)은 클립 sender 와 공용 helper 에서
+            channel = makeEdgeChannel(params.server_address, params.reconnect_backoff_max);
             stub = pb::EdgeEventService::NewStub(channel);
         }
     };

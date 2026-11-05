@@ -115,6 +115,7 @@ list(APPEND EDGE_SOURCES
     src/clip/clip_recorder.cpp
     src/clip/fmp4_muxer.cpp
     src/clip/clip_spool.cpp
+    src/clip/clip_uploader.cpp
 )
 
 # transmit 모듈. i_transmitter/logging_transmitter 는 header-only 라 소스 없음.
@@ -123,6 +124,8 @@ if(USE_GRPC)
     list(APPEND EDGE_SOURCES
         src/transmit/event_mapper.cpp
         src/transmit/grpc_client_agent.cpp
+        src/transmit/grpc_channel.cpp
+        src/transmit/grpc_clip_sender.cpp
         src/transmit/event_forwarder.cpp
         ${PROTO_SRCS}
         ${GRPC_SRCS}
