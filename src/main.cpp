@@ -14,8 +14,13 @@
 #include "graph/spatio_temporal_graph.hpp"
 #include "identity/gallery_file.hpp"
 #include "identity/in_memory_profile_gallery.hpp"
+#include "clip/clip_packager.hpp"
+#include "clip/clip_recorder.hpp"
+#include "clip/clip_spool.hpp"
+#include "clip/clip_uploader.hpp"
 
 #include <opencv2/opencv.hpp>
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <chrono>
@@ -24,10 +29,14 @@
 
 #include "spatial/pinhole_projector.hpp"
 #include "transmit/logging_transmitter.hpp"
+#include "transmit/event_stamp.hpp"
 #ifdef USE_GRPC
 #include "transmit/event_forwarder.hpp"
 #include "transmit/event_mapper.hpp"
 #include "transmit/grpc_client_agent.hpp"
+#include "transmit/grpc_clip_sender.hpp"
+#else
+#include "clip/logging_clip_sender.hpp"
 #endif
 #ifdef USE_REDIS
 #include "transmit/redis_event_store.hpp"
@@ -87,6 +96,47 @@ namespace {
         if (!src) return false;
         dst = *src;
         return true;
+    }
+
+    std::uint64_t steadyNowNs() {
+        // FrameGrabber 의 timestamp_ns / 클립 패킷 PTS 와 같은 시계·단위
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    std::uint64_t secToNs(float s) { return static_cast<std::uint64_t>(static_cast<double>(s) * 1e9); }
+
+    // CLIP_EVENT_TYPES 이름(config) → 이벤트 종류. config 가 graph 헤더를 모르게 이름으로 받는다.
+    bool clipWanted(const std::set<std::string>& names, graph::EventType t) {
+        switch (t) {
+        case graph::EventType::Fall:            return names.count("fall") > 0;
+        case graph::EventType::Loitering:       return names.count("loitering") > 0;
+        case graph::EventType::Transit:         return names.count("transit") > 0;
+        case graph::EventType::UnknownDetected: return names.count("unknown") > 0;
+        }
+        return false;
+    }
+
+    // 클립 대표 이미지: 클립 해상도 안에 비율 유지 축소(원본보다 키우지 않음). 결과는 새 버퍼라
+    // 원본 프레임(display 가 그 위에 박스를 그림)과 공유하지 않는다.
+    cv::Mat clipKeyframe(const cv::Mat& frame, int max_w, int max_h) {
+        if (frame.empty() || max_w <= 0 || max_h <= 0) return {};
+        const double s = std::min({1.0, static_cast<double>(max_w) / frame.cols,
+                                   static_cast<double>(max_h) / frame.rows});
+        if (s >= 1.0) return frame.clone();
+        cv::Mat out;
+        cv::resize(frame, out, cv::Size(), s, s, cv::INTER_AREA);
+        return out;
+    }
+
+    std::string toJpeg(const cv::Mat& m) {
+        if (m.empty()) return {};
+        std::vector<uchar> buf;
+        if (!cv::imencode(".jpg", m, buf, {cv::IMWRITE_JPEG_QUALITY, 80})) {
+            spdlog::warn("clip: keyframe JPEG encode failed");
+            return {};
+        }
+        return std::string(buf.begin(), buf.end());
     }
 }
 
@@ -197,6 +247,7 @@ int main() {
         overridden += override_if_set(graph_params.loiter_radius_ratio,  g.loiter_radius_ratio);
         overridden += override_if_set(graph_params.loiter_dwell_sec,     g.loiter_dwell_sec);
         overridden += override_if_set(graph_params.settle_sec,           g.settle_sec);
+        overridden += override_if_set(graph_params.loiter_leave_sec,     g.loiter_leave_sec);
         overridden += override_if_set(graph_params.loiter_radius_rel,    g.loiter_radius_rel);
         overridden += override_if_set(graph_params.transit_dist_rel,     g.transit_dist_rel);
         overridden += override_if_set(graph_params.transit_dist_ratio,   g.transit_dist_ratio);
@@ -237,10 +288,11 @@ int main() {
     spdlog::info("tuning: {} param(s) overridden from env", overridden);
     spdlog::info("tracker: iou_thresh={}, max_missed={}",
                  graph_params.tracker.iou_thresh, graph_params.tracker.max_missed);
-    spdlog::info("graph settle: radius_ratio={}, dwell={}s, settle={}s, radius_rel={}, "
+    spdlog::info("graph settle: radius_ratio={}, dwell={}s, settle={}s, leave={}s, radius_rel={}, "
                  "transit_rel={}, transit_ratio={}, smooth={}s/{}, exit_margin={}px",
                  graph_params.loiter_radius_ratio, graph_params.loiter_dwell_sec,
-                 graph_params.settle_sec, graph_params.loiter_radius_rel,
+                 graph_params.settle_sec, graph_params.loiter_leave_sec,
+                 graph_params.loiter_radius_rel,
                  graph_params.transit_dist_rel, graph_params.transit_dist_ratio,
                  graph_params.smooth_window_sec, graph_params.smooth_min_samples,
                  graph_params.exit_margin_px);
@@ -331,8 +383,9 @@ int main() {
     // USE_GRPC: GrpcClientAgent(1회 전송 + 결과 분류) 를 EventForwarder(5.5)가 감싸
     //   보관·재시도·순서를 맡는다. 서버가 죽어도 drop 하지 않고 복구까지 보관.
     // 그 외: LoggingTransmitter(이벤트를 로그로만).
-#ifdef USE_GRPC
+    // event_id 접두사. 메타데이터와 클립이 같은 값을 써야 서버에서 결합된다.
     const std::string camera_id = cfg.camera_id.empty() ? std::string("cam-01") : cfg.camera_id;
+#ifdef USE_GRPC
     const auto& xt = cfg.transmit_tuning;
     transmit::GrpcClientAgent::Params gp;
     if (!cfg.grpc_server_address.empty()) gp.server_address = cfg.grpc_server_address;
@@ -369,6 +422,101 @@ int main() {
                      cfg.grpc_server_address);
     transmitter = std::make_unique<transmit::LoggingTransmitter>();
 #endif
+
+    // ----------------------------------------------
+    // 1.95. 이벤트 클립 (REQ-01: 감지 → 메타데이터 + 클립 업로드)
+    // ----------------------------------------------
+    // 인코딩 패킷 → ClipRecorder(링 + 이벤트별 세션) → ClipPackager(fMP4 + 메타 → 디스크 스풀)
+    //   → ClipUploader(스풀 → StreamVideoClip). 메타데이터 경로와 스레드·채널·보관소가 모두 따로라
+    //   클립(~1 MB) 전송이 느리거나 막혀도 메타데이터 전송은 그대로 간다.
+    // 선언 순서 = 소멸 역순: 뒤의 것이 앞의 것을 참조(recorder→packager→uploader/spool→sender).
+    std::unique_ptr<clip::IClipSender> clip_sender;
+    std::unique_ptr<clip::ClipSpool> clip_spool;
+    std::unique_ptr<clip::ClipUploader> clip_uploader;
+    std::unique_ptr<clip::ClipPackager> clip_packager;
+    std::unique_ptr<clip::ClipRecorder> clip_recorder;
+    // 클립 분기가 실제로 떴는가(grabber.start 후 확정). x264enc 없음 → fallback 파이프라인이면 false
+    // → 새 클립 요청 안 함(스풀에 남은 이전 클립 업로드는 계속).
+    std::atomic<bool> clip_live{false};
+    if (cfg.clip.enabled) {
+        const auto& ct = cfg.clip_tuning;
+#ifdef USE_GRPC
+        transmit::GrpcClipSender::Params csp;
+        if (!cfg.grpc_server_address.empty()) csp.server_address = cfg.grpc_server_address;
+        if (ct.rpc_timeout_ms) csp.stream_timeout = std::chrono::milliseconds(*ct.rpc_timeout_ms);
+        clip_sender = std::make_unique<transmit::GrpcClipSender>(std::move(csp));
+#else
+        clip_sender = std::make_unique<clip::LoggingClipSender>();
+#endif
+        clip::ClipSpool::Params sp;
+        sp.root = cfg.clip_spool_dir;
+        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+        if (ct.spool_max_gb)      sp.max_bytes      = static_cast<std::uint64_t>(*ct.spool_max_gb * kGiB);
+        if (ct.spool_min_free_gb) sp.min_free_bytes = static_cast<std::uint64_t>(*ct.spool_min_free_gb * kGiB);
+        if (ct.dead_max)          sp.max_dead       = static_cast<std::size_t>(*ct.dead_max);
+        const auto spool_max = sp.max_bytes, spool_free = sp.min_free_bytes;
+        clip_spool = std::make_unique<clip::ClipSpool>(std::move(sp));
+
+        clip_uploader = std::make_unique<clip::ClipUploader>(clip::ClipUploader::Params{}, *clip_spool,
+                                                             *clip_sender);
+
+        clip::ClipPackager::Params kp;
+        kp.camera_id = camera_id;
+        kp.width = cfg.clip.width;
+        kp.height = cfg.clip.height;
+        kp.fps = cfg.clip.fps;
+        clip_packager = std::make_unique<clip::ClipPackager>(
+            std::move(kp), *clip_spool, *clip_sender, [u = clip_uploader.get()] { u->notify(); });
+
+        clip::ClipRecorder::Params rp;
+        if (ct.pre_sec)  rp.pre_ns  = secToNs(*ct.pre_sec);
+        if (ct.post_sec) rp.post_ns = secToNs(*ct.post_sec);
+        // 링 window = 클립(PRE + POST) + GOP 1 s + 늦은 이벤트 여유. 트랙 소멸로 닫히는 Loitering ENDED 는
+        // 마지막 관측 시각으로 찍혀 max_missed / (tracker 갱신률) 만큼 늦게 도착한다(MX450 실측 ~5 s).
+        // 갱신률 하한 5 Hz 로 잡아 그만큼을 덮고, 최소 6 s.
+         const double late_sec = std::max(6.0, graph_params.tracker.max_missed / 2.0);
+        rp.ring.window_ns = rp.pre_ns + rp.post_ns + 1'000'000'000ULL + secToNs(static_cast<float>(late_sec));
+        // 바이트 상한 = 설정 비트레이트로 window 를 채우는 양의 2배(키프레임/장면 변화 여유), 최소 16 MiB.
+        const double ring_bytes = cfg.clip.bitrate_kbps * 1000.0 / 8.0 * (rp.ring.window_ns / 1e9) * 2.0;
+        rp.ring.max_bytes = std::max<std::size_t>(16u << 20, static_cast<std::size_t>(ring_bytes));
+        spdlog::info("clip upload: pre={:.1f}s post={:.1f}s ring={:.1f}s/{} MB, spool max={:.1f} GB "
+                     "min_free={:.1f} GB",
+                     rp.pre_ns / 1e9, rp.post_ns / 1e9, rp.ring.window_ns / 1e9, rp.ring.max_bytes >> 20,
+                     spool_max / kGiB, spool_free / kGiB);
+        clip_recorder = std::make_unique<clip::ClipRecorder>(
+            rp, [k = clip_packager.get()](clip::RawClip&& c) { k->submit(std::move(c)); });
+    } else {
+        spdlog::info("clip: disabled (CLIP_ENABLED=0) -> events are sent without clips");
+    }
+
+    // 이벤트가 전송 계층에 수용되어 event_id 가 확정된 순간 → 그 이벤트의 클립 세션을 연다
+    // (메타데이터와 같은 id·같은 wall 시각 → 서버에서 결합). 전송 워커 스레드에서 불린다.
+    // JPEG 인코딩(360p, 수 ms)은 여기서 — orchestrator(depth 페이스)는 축소만 하고 넘긴다.
+    auto on_event_accepted = [&](const graph::Event& ev, const transmit::EventStamp& st) {
+        if (!clip_recorder || !clip_live.load() || !clipWanted(cfg.clip_event_types, ev.type)) return;
+        clip::ClipRequest req;
+        req.event_id = st.event_id;
+        req.event_ts_ns = ev.timestamp_ns;
+        req.event_wall_ms = st.wall_time_unix_ms;
+        req.keyframe_jpeg = toJpeg(ev.keyframe);
+        clip_recorder->request(std::move(req));
+    };
+
+    auto log_clip = [&](const char* tag) {
+        if (!clip_recorder) return;
+        const auto r = clip_recorder->stats();
+        const auto k = clip_packager->stats();
+        const auto s = clip_spool->stats();
+        const auto u = clip_uploader->stats();
+        spdlog::info("{}: clip requested={}, completed={}, truncated={}, no_data={}, busy={}, open={}, "
+                     "ring={:.1f}s/{} KB | packaged={} (raw={}), mux max={:.0f}ms | spool pending={} "
+                     "({:.1f} MB, memory={}, dead={}, evicted={}, disk={}) | uploaded={} ({:.1f} MB), "
+                     "transient={}, unsupported={}, dead={}, last_lag={:.2f}s",
+                     tag, r.requested, r.completed, r.truncated, r.no_data, r.rejected_busy, r.open,
+                     r.ring_span_sec, r.ring_bytes / 1024, k.packaged, k.raw_fallback, k.max_mux_ms,
+                     s.pending, s.pending_bytes / 1e6, s.memory, s.dead, s.evicted, s.disk_ok ? "ok" : "DOWN",
+                     u.sent, u.sent_bytes / 1e6, u.transient, u.unsupported, u.dead, u.last_lag_ms / 1000.0);
+    };
 
     // ----------------------------------------------
     // 2. 큐
@@ -563,7 +711,12 @@ int main() {
             // best->frame: 원본 BGR (박스 좌표계와 같음). display 의 drawDetections 는
             // detection_queue push 이후라, Re-ID crop 은 그리기 전 원본을 본다.
             auto events = stgraph.update(best->detections, best->timestamp_ns, best->frame);
-            for (const auto& ev : events) {
+            // 클립 대상 이벤트에만 대표 프레임(클립 해상도로 축소, 별도 버퍼)을 싣는다. 이벤트는 희소해
+            // 축소 비용(수 ms)이 depth 페이스에 영향 없고, event_queue 에 원본 해상도 프레임을 쌓지 않는다.
+            const bool clip_frames = clip_recorder && clip_live.load();
+            for (auto& ev : events) {
+                if (clip_frames && clipWanted(cfg.clip_event_types, ev.type))
+                    ev.keyframe = clipKeyframe(best->frame, cfg.clip.width, cfg.clip.height);
                 event_queue.push(std::move(ev));
             }
 
@@ -597,14 +750,19 @@ int main() {
         [camera_id](const graph::Event& ev, const transmit::EventStamp& st) {
             return transmit::encode(ev, camera_id, st);
         });
+    transmit_worker.setAcceptHook(on_event_accepted);
 #else
     // Worker<graph::Event>: event_queue.pop() 이 트리거(blocking). 핸들러는
     // transmitter->send(ev) 한 번.
+    // 스탬프는 클립(event_id 로 결합)을 위해 OFF 빌드에서도 찍는다 — header-only, proto 무관.
     int transmitted = 0;
+    transmit::EventStamper stamper(camera_id);
     common::Worker<graph::Event> transmit_worker(
         "transmit", event_queue,
         [&](graph::Event ev) {
+            const transmit::EventStamp st = stamper.stamp(ev.timestamp_ns);
             transmitter->send(ev);
+            on_event_accepted(ev, st);
 
             if (++transmitted % 10 == 0) {
                 spdlog::info("transmit: sent={}, event_q={}, drop_event_q={}",
@@ -642,16 +800,38 @@ int main() {
     // ----------------------------------------------
     // 7. Capture
     // ----------------------------------------------
-    capture::FrameGrabber grabber(cfg.pipeline_str);
+    capture::FrameGrabber grabber(cfg.pipeline_str, cfg.pipeline_str_fallback);
     grabber.set_callback([&](const common::FrameHandle& fh) {
         yolo_frame_queue.push(fh);
         depth_frame_queue.push(fh);
+    });
+
+    // 클립 분기 패킷. GStreamer streaming thread 에서 호출 → 집계 + 링/세션에 넣고 즉시 반환
+    // (recorder 는 포인터 공유만, mux 는 packager 스레드). 로그는 메인 루프에서 주기적으로.
+    struct ClipCounters {
+        std::atomic<std::uint64_t> packets{0}, bytes{0}, keyframes{0};
+        std::atomic<std::uint64_t> last_key_ns{0}, gop_sum_ns{0}, gop_n{0};
+    } clip_ctr;
+    grabber.set_packet_callback([&](capture::EncodedPacket&& pkt) {
+        ++clip_ctr.packets;
+        clip_ctr.bytes += pkt.data.size();
+        if (pkt.keyframe) {
+            ++clip_ctr.keyframes;
+            const auto prev = clip_ctr.last_key_ns.exchange(pkt.pts_steady_ns);
+            if (prev != 0 && pkt.pts_steady_ns > prev) {
+                clip_ctr.gop_sum_ns += pkt.pts_steady_ns - prev;
+                ++clip_ctr.gop_n;
+            }
+        }
+        if (clip_recorder) clip_recorder->onPacket(std::move(pkt));
     });
 
     // ----------------------------------------------
     // 8. 시작
     // ----------------------------------------------
     display_worker.start();
+    if (clip_uploader) clip_uploader->start();
+    if (clip_packager) clip_packager->start();
     transmit_worker.start();
     orchestrator.start();
     yolo_worker.start();
@@ -660,10 +840,47 @@ int main() {
         spdlog::error("grabber start failed");
         return 1;
     }
+    clip_live = grabber.has_clip_branch();
+    if (clip_recorder && !clip_live)
+        spdlog::warn("clip: no clip branch in the running pipeline -> no new clips "
+                     "(clips left in the spool are still uploaded)");
 
     spdlog::info("running.. Ctrl+C to quit");
+    // 클립 분기 계측: 실효 비트레이트·패킷 크기·키프레임 간격(= 클립 자르기 정밀도)과
+    // 추론 프레임 / 클립 패킷의 "나이"(PTS 대비 도착 지연). frame 나이 = 이벤트 시각과
+    // 클립 시각의 정렬 오차. x264 CPU 비용은 이 로그를 켠 채 top/tegrastats 로 본다.
+    constexpr auto kClipLogEvery = std::chrono::seconds(5);
+    auto clip_log_at = std::chrono::steady_clock::now() + kClipLogEvery;
+    std::uint64_t last_bytes = 0, last_packets = 0;
+    constexpr auto kClipStatsEvery = std::chrono::seconds(30);
+    auto clip_stats_at = std::chrono::steady_clock::now() + kClipStatsEvery;
     while (g_running.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (clip_recorder) {
+            // 입력이 끊겨 POST 를 채울 패킷이 안 오는 세션을 있는 만큼으로 마감(stall_timeout).
+            clip_recorder->tick(steadyNowNs());
+            if (std::chrono::steady_clock::now() >= clip_stats_at) {
+                clip_stats_at += kClipStatsEvery;
+                log_clip("clip pipeline");
+            }
+        }
+        if (grabber.has_clip_branch() && std::chrono::steady_clock::now() >= clip_log_at) {
+            clip_log_at += kClipLogEvery;
+            const auto bytes = clip_ctr.bytes.load(), packets = clip_ctr.packets.load();
+            const auto gop_n = clip_ctr.gop_n.exchange(0), gop_sum = clip_ctr.gop_sum_ns.exchange(0);
+            const auto age = grabber.take_age_stats();
+            const double secs = std::chrono::duration<double>(kClipLogEvery).count();
+            spdlog::info("clip: {:.0f} kbps, {:.1f} pkt/s, avg {:.1f} KB/pkt, gop={:.2f}s, "
+                         "keyframes={}, age frame={:.1f}ms packet={:.1f}ms",
+                         (bytes - last_bytes) * 8 / secs / 1000.0,
+                         (packets - last_packets) / secs,
+                         packets > last_packets
+                             ? (bytes - last_bytes) / 1024.0 / (packets - last_packets) : 0.0,
+                         gop_n ? gop_sum / 1e9 / gop_n : 0.0, clip_ctr.keyframes.load(),
+                         age.frame_ms, age.packet_ms);
+            last_bytes = bytes;
+            last_packets = packets;
+        }
     }
 
     // ----------------------------------------------
@@ -675,6 +892,16 @@ int main() {
     depth_worker.stop();
     orchestrator.stop();
     transmit_worker.stop();
+    // 클립: transmit 이 남은 이벤트를 수용(= 클립 요청)한 뒤에 → 열린 세션 마감(truncated) → 파일로 만들어
+    // 스풀에(drain) → 업로드 중단(진행 중 전송 취소, 그 클립은 스풀에 남음) → 메모리 보관분을 디스크로.
+    // 다음 실행이 스풀에서 이어 보낸다.
+    if (clip_recorder) clip_recorder->flush();
+    if (clip_packager) clip_packager->stop();
+    if (clip_uploader) clip_uploader->stop();
+    if (clip_spool) {
+        if (const auto n = clip_spool->persistMemory())
+            spdlog::info("clip spool: {} clip(s) moved from memory to disk at shutdown", n);
+    }
     display_worker.stop();
 #ifdef USE_GRPC
     const auto transmitted = transmit_worker.stats().sent;
@@ -690,6 +917,7 @@ int main() {
                  yolo_q.dropped(), depth_q.dropped(), detection_queue.dropped(),
                  event_queue.dropped());
     log_reid("totals");
+    log_clip("totals");
     spdlog::info("gallery: profiles={} (dim={})", gallery.size(), gallery.dim());
     // orchestrator.stop() 이후라 갤러리를 만지는 스레드가 없다 → 경합 없이 저장.
     if (gallery_save_enabled) {

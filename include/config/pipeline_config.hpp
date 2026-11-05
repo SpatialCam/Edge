@@ -8,6 +8,43 @@ namespace edge::config {
 struct PipelineConfig
 {
     std::string pipeline_str;
+    // 클립 분기 없는 같은 파이프라인. 기본 파이프라인 생성이 실패하면(x264enc 미설치 등)
+    // FrameGrabber 가 이걸로 재시도 → 클립만 꺼지고 추론은 계속. 빈 값 = 재시도 없음.
+    std::string pipeline_str_fallback;
+
+    // ---- 이벤트 클립 인코딩 (tee → x264enc 분기) ----
+    // 기본값의 단일 출처는 여기: 이 값으로 파이프라인 문자열을 만드는 것이 config 자신이다
+    // (graph/transmit 튜닝과 달리 소유자 Params 가 따로 없음).
+    // Orin Nano 는 NVENC 가 없어 x264(CPU) — 해상도/fps 는 CPU 예산(<70%) 조절 손잡이.
+    struct ClipEncode {
+        bool enabled = true;
+        int width = 640;            // 짝수 (I420 4:2:0)
+        int height = 360;
+        int fps = 15;               // GOP = fps → 키프레임 1 s 간격 = 클립 자르기 정밀도
+        int bitrate_kbps = 800;
+        // x264 스레드 상한. 0 = x264 자동(코어 수 기반 → 추론 워커와 코어 경합 가능).
+        int threads = 2;
+    };
+    ClipEncode clip;
+
+    // ---- 이벤트 클립 수집/업로드 (CLIP_ENABLED 일 때만 소비) ----
+    // nullopt = 소유자 Params(ClipRecorder / ClipSpool / GrpcClipSender) 기본값 — 튜닝 키와 같은 원칙.
+    struct ClipTuning {
+        std::optional<float> pre_sec;            // ClipRecorder: 이벤트 전
+        std::optional<float> post_sec;           //               이벤트 후
+        std::optional<float> spool_max_gb;       // ClipSpool: pending 합 상한
+        std::optional<float> spool_min_free_gb;  //            파일시스템 여유 하한
+        std::optional<int>   dead_max;           //            dead-letter 개수 상한
+        std::optional<int>   rpc_timeout_ms;     // GrpcClipSender: 스트림 1회 deadline
+    };
+    ClipTuning clip_tuning;
+    // 스풀 경로는 config 가 기본값을 갖는다: ClipSpool 기본("" = 메모리만)은 테스트용이고,
+    // 운영 의도는 write-ahead(디스크 먼저). 상대 경로는 실행 디렉터리 기준 → 배포는 SSD 절대 경로 권장.
+    std::string clip_spool_dir = "data/clip_spool";
+    // 클립을 만들 이벤트 종류. config 는 graph 헤더를 모르므로 소문자 이름(fall/loitering/transit/unknown).
+    // unknown 기본 제외: 정체성 이벤트라 영상 증거보다 스냅샷(+임베딩)이 목적.
+    std::set<std::string> clip_event_types{"fall", "loitering", "transit"};
+
     int width;
     int height;
     int fps;
@@ -37,6 +74,7 @@ struct PipelineConfig
         std::optional<float> loiter_radius_ratio;
         std::optional<float> loiter_dwell_sec;
         std::optional<float> settle_sec;
+        std::optional<float> loiter_leave_sec;
         std::optional<float> loiter_radius_rel;
         std::optional<float> transit_dist_rel;
         std::optional<float> transit_dist_ratio;

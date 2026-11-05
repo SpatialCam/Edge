@@ -73,6 +73,7 @@ namespace edge::graph {
         Segment s;
         s.anchor = c;
         s.since_ns = ts_ns;
+        s.last_inside_ns = ts_ns;
         return s;
     }
 
@@ -108,6 +109,8 @@ namespace edge::graph {
               params.loiter_radius_ratio),
           loiter_dwell_ns_(toNs(params.loiter_dwell_sec)),
           settle_ns_(toNs(params.settle_sec)),
+          // 음수는 uint64 변환이 정의되지 않으므로 0(=히스테리시스 끔)으로 막는다
+          loiter_leave_ns_(toNs(std::max(0.0f, params.loiter_leave_sec))),
           loiter_radius_rel_(params.loiter_radius_rel),
           transit_dist_rel_(params.transit_dist_rel),
           transit_dist_ratio_(params.transit_dist_ratio),
@@ -137,6 +140,9 @@ namespace edge::graph {
         if (settle_ns_ >= loiter_dwell_ns_)
             spdlog::warn("graph: settle_sec >= loiter_dwell_sec — Transit/Loitering "
                          "same-frame collision every settle");
+        if (loiter_leave_ns_ == 0)
+            spdlog::info("graph: loiter_leave_sec=0 — settled segments end on the first "
+                         "out-of-radius frame (no hysteresis)");
         if (fall_aspect_fallen_ >= fall_aspect_standing_)
             spdlog::warn("graph: fall_aspect_fallen({}) >= fall_aspect_standing({}) "
                          "— standing/fallen bands overlap",
@@ -384,6 +390,7 @@ namespace edge::graph {
             // Arbitration: Fall > Transit > Loitering. 낮은 쪽도 평가는 한다 —
             // 상태 갱신은 매 관측마다 필요하고, 밀린 후보는 내부 fired 로 소비된다.
             std::optional<Event> chosen;
+            std::optional<Event> loiter_end;   // arbitration 밖 (SettleResult 주석)
             if (want_fall) {
                 if (auto e = checkFall(trk, st.fall, ts_ns)) chosen = std::move(e);
             }
@@ -391,8 +398,15 @@ namespace edge::graph {
                 SettleResult r = checkSettle(trk, ss, ts_ns, s3);
                 if (r.transit && !chosen) chosen = std::move(r.transit);
                 if (r.loitering && !chosen) chosen = std::move(r.loitering);
+                loiter_end = std::move(r.loiter_end);
             }
             const bool known = trk.state == TrackState::ResolvedKnown;
+            // Ended 를 먼저: 같은 프레임 이벤트가 있으면 "체류 종료 → 다음 일" 순서가 시간과 맞다.
+            if (loiter_end) {
+                loiter_end->profile_id = trk.profile_id;
+                loiter_end->profile_known = known;
+                out.push_back(std::move(*loiter_end));
+            }
             if (chosen) {
                 chosen->profile_id = trk.profile_id;
                 chosen->profile_known = known;
@@ -413,6 +427,17 @@ namespace edge::graph {
         // timestamp 는 last_seen_ns(마지막 관측)라 데이터상 시각은 정확.
         for (auto it = state_.begin(); it != state_.end();) {
             if (tracks.find(it->first) == tracks.end()) {
+                // 체류 중 소멸(이탈·가림·미검출 무관) → 열린 episode 를 닫는다.
+                // 시각은 ExitedFrame 과 같이 마지막 관측 기준.
+                const SettleState& ss = it->second.settle;
+                if (ss.seg && isSettleClass(ss.class_id)) {
+                    if (auto e = makeLoiterEnd(it->first, ss.class_id, ss.last_box,
+                                               *ss.seg, ss.last_seen_ns)) {
+                        e->profile_id = ss.profile_id;
+                        e->profile_known = ss.profile_known;
+                        out.push_back(std::move(*e));
+                    }
+                }
                 if (auto e = checkExit(it->first, it->second.settle))
                     out.push_back(std::move(*e));
                 it = state_.erase(it);
@@ -469,7 +494,7 @@ namespace edge::graph {
 
     SpatioTemporalGraph::SettleResult SpatioTemporalGraph::checkSettle(
         const Track& trk, SettleState& ss, std::uint64_t ts_ns,
-        const std::optional<spatial::Point3D>& s3) const {
+        const std::optional<spatial::Point3D>& s3) {
         SettleResult r;
         const cv::Point2f c = centroid(trk.box);
 
@@ -492,7 +517,17 @@ namespace edge::graph {
                       s3 ? s3->z : -1.0f, elapsed(ts_ns, seg.since_ns) / 1e9);
 
         if (disp > radius) {
-            // 구간 종료. 정착했던 구간(또는 입장 구간)이면 Transit 출발점 A 로 보존.
+            // 정착 구간은 반경 밖이 loiter_leave 이상 이어져야 "떠남"으로 본다.
+            // 대기 중엔 구간을 유지하되 표본은 넣지 않는다(반경 밖 위치가 구간
+            // 좌표 A/B 와 Ended anchor 를 끌고 가지 않게). 정착 전 구간은 즉시 종료(기존).
+            if (seg.settled && loiter_leave_ns_ > 0) {
+                if (!seg.outside_since_ns) seg.outside_since_ns = ts_ns;
+                if (elapsed(ts_ns, *seg.outside_since_ns) < loiter_leave_ns_) return r;
+            }
+
+            // 구간 종료. 열린 episode 가 있으면 닫는다.
+            r.loiter_end = makeLoiterEnd(trk.track_id, trk.class_id, trk.box, seg, ts_ns);
+            // 정착했던 구간(또는 입장 구간)이면 Transit 출발점 A 로 보존.
             // 정착 없이 지나간 구간(이동 중 매 프레임 리셋)은 A 를 덮어쓰지 않는다.
             if (seg.settled || ss.first_segment) ss.origin = seg.loc();
             ss.first_segment = false;
@@ -501,7 +536,9 @@ namespace edge::graph {
             return r;
         }
 
-        // 반경 내 = 정착 유지.
+        // 반경 내 = 정착 유지 (떠남 대기 중이었다면 취소).
+        seg.outside_since_ns.reset();
+        seg.last_inside_ns = ts_ns;
         seg.add(s3);
         const std::uint64_t dwell_ns = elapsed(ts_ns, seg.since_ns);
 
@@ -519,7 +556,13 @@ namespace edge::graph {
 
         if (!seg.loiter_fired && dwell_ns >= loiter_dwell_ns_) {
             seg.loiter_fired = true; // 구간당 1회(밀려도 소비)
+            // episode 는 arbitration 에 밀려 Started 가 안 나가도 열린다 → Ended 는 나간다.
+            // 서버는 Started 없는 Ended 를 받을 수 있음(드묾: 같은 프레임 Fall/Transit).
+            seg.episode_seq = next_episode_seq_++;
             LoiteringData d;
+            d.phase = LoiterPhase::Started;
+            d.episode_seq = seg.episode_seq;
+            d.episode_start_ns = seg.since_ns;
             d.dwell_sec = static_cast<float>(dwell_ns) / 1e9f;
             if (const auto p = seg.pos3d()) {
                 d.anchor = toCv(*p);
@@ -556,6 +599,30 @@ namespace edge::graph {
         e.profile_id = ss.profile_id;
         e.profile_known = ss.profile_known;
         return e;
+    }
+
+    std::optional<Event> SpatioTemporalGraph::makeLoiterEnd(
+        int track_id, int class_id, const cv::Rect& box,
+        const Segment& seg, std::uint64_t ts_ns) const {
+        if (!seg.loiter_fired) return std::nullopt;
+        LoiteringData d;
+        d.phase = LoiterPhase::Ended;
+        d.episode_seq = seg.episode_seq;
+        d.episode_start_ns = seg.since_ns;
+        // 총 체류 = 마지막 반경 내 관측까지. 떠남 대기(loiter_leave) 시간은 빼야
+        // "머문 시간"이 히스테리시스 설정값만큼 부풀지 않는다.
+        d.dwell_sec = static_cast<float>(elapsed(seg.last_inside_ns, seg.since_ns)) / 1e9f;
+        // anchor 는 Started 와 같은 규칙(구간 평활 3D median, 없으면 2D 기준점).
+        // 구간 전체 표본이라 Started 때보다 정지 위치에 더 수렴한 값이다.
+        if (const auto p = seg.pos3d()) {
+            d.anchor = toCv(*p);
+            d.metric_3d = true;
+        }
+        else {
+            d.anchor = cv::Point3f(seg.anchor.x, seg.anchor.y, 0.0f);
+            d.metric_3d = false;
+        }
+        return Event::loitering(track_id, class_id, box, ts_ns, d);
     }
 
     std::optional<Event> SpatioTemporalGraph::checkFall(
@@ -684,7 +751,11 @@ namespace edge::graph {
         switch (e.type) {
         case EventType::Loitering: {
             const auto& d = std::get<LoiteringData>(e.payload);
-            os << " loitered " << d.dwell_sec << "s at ";
+            // Started 문장은 기존과 동일(서버 임베딩 분포 유지). Ended 는 떠남을 문장으로 구분.
+            if (d.phase == LoiterPhase::Ended)
+                os << " left after loitering " << d.dwell_sec << "s at ";
+            else
+                os << " loitered " << d.dwell_sec << "s at ";
             if (d.metric_3d)
                 os << "(" << d.anchor.x << ", " << d.anchor.y << ", " << d.anchor.z << ")";
             else

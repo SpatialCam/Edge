@@ -51,12 +51,27 @@ enum TransitEnd {
   TRANSIT_END_EXITED_FRAME = 2;  // 프레임 밖 이탈(B = 마지막 관측)
 }
 
+// 한 번의 체류(episode)는 STARTED(dwell 임계 도달) → ENDED(떠남 확정 또는 트랙 소멸) 2건.
+// 구 엣지는 phase 를 안 채움(UNSPECIFIED) → 수신 측은 STARTED 로 취급.
+enum LoiteringPhase {
+  LOITERING_PHASE_UNSPECIFIED = 0;
+  LOITERING_PHASE_STARTED     = 1;
+  LOITERING_PHASE_ENDED       = 2;
+}
+
 // ─────────────── type별 payload (std::variant 대응) ───────────────
 
 message LoiteringData {
   float  dwell_sec = 1;   // 머문 시간
   Point3 anchor    = 2;   // 정착 기준 centroid
   bool metric_3d   = 3;   // anchor가 3D relative(m) 인지(false=2D image px, z 미사용)
+
+  LoiteringPhase phase = 4;
+   // STARTED 와 ENDED 를 묶는 키. "<camera_id>-<process_start_unix_ms>-ep<seq>" — event_id 와
+  // 같은 접두어라 재시작 간 충돌 없음. 서버는 불투명 문자열로만 다룰 것.
+  // 엣지가 체류 중 종료/크래시하면 ENDED 는 오지 않는다 → "미종료" 상태 허용.
+  string episode_id = 5;
+  int64 episode_start_wall_ms = 6;
 }
 
 message FallData {
@@ -138,12 +153,57 @@ message Ack {
   bool accepted = 1;
 }
 
+// ─────────────── 이벤트 클립 ───────────────
+//
+// 이벤트 1건당 클립 1개 (event_id 로 EventDTO 와 1:1 결합). 구간은 이벤트 전 PRE s + 후 POST s,
+// 시작은 키프레임에 맞추므로 요청보다 최대 GOP(≈1 s) 이를 수 있다(짧아지지는 않음).
+//
+// 수신 측 계약:
+//   - 클립이 EventDTO 보다 먼저 올 수 있다(메타가 엣지 backlog 에 있는 동안) → event_id 로 upsert 결합.
+//   - 같은 event_id 재전송 = 같은 내용 → 덮어쓰기(멱등). 엣지는 실패 시 처음부터 다시 보낸다(resume 없음).
+//   - 불완전 스트림(취소/오류, 수신 바이트 ≠ total_bytes)은 저장하지 않는다.
+//   - 상태 코드 규칙은 SendMetadata 와 같다: 일시 장애 = UNAVAILABLE(엣지 재시도),
+//     형식 위반 = INVALID_ARGUMENT(엣지 dead-letter).
+
+message ClipHeader {
+  string event_id      = 1;   // EventDTO.event_id 와 동일
+  string camera_id     = 2;
+  int64  start_wall_ms = 3;   // 첫 패킷(키프레임) 시각, Unix ms
+  int64  end_wall_ms   = 4;   // 마지막 패킷 시각
+  int64  event_wall_ms = 5;   // = EventDTO.wall_time_unix_ms → 재생 시 이벤트 위치(오프셋 = event − start)
+  // 저장 시 그대로 Content-Type 으로 쓸 수 있는 MIME.
+  //   "video/mp4"  : fragmented MP4 (H.264) — 기본, 브라우저 <video> 재생 가능
+  //   "video/h264" : raw H.264 Annex-B — fMP4 mux 불가 환경의 후퇴 경로(서버 remux 필요)
+  // 문자열인 이유: 새 형식 추가 시 enum UNRECOGNIZED 경로를 타지 않게.
+  string content_type  = 6;
+  int32  width         = 7;
+  int32  height        = 8;
+  int32  fps           = 9;
+  // 요청 구간보다 짧음(엣지 기동 직후 링 미충전 / 메모리 상한 / 인코더 결손 / 종료 중 마감).
+  // 클립은 유효하다 — 실제 구간은 start/end 로 판단.
+  bool   truncated     = 10;
+  int64  total_bytes   = 11;  // 뒤따르는 data 바이트 합. 수신 측은 끝에서 검증
+  // 이벤트 시점 대표 프레임 JPEG — 서버 이미지 임베딩(ko-CLIP)·썸네일용.
+  // 서버가 영상 디코더 없이 검색 인덱싱을 할 수 있게 엣지가 함께 보낸다. 비어 있을 수 있음.
+  bytes  keyframe_jpeg = 12;
+}
+
+// client-streaming 메시지. 첫 메시지 = header 1개, 이후 data 조각(엣지 64 KB 단위).
+// header 가 첫 메시지가 아니거나 두 번 오면 INVALID_ARGUMENT.
+message ClipChunk {
+  oneof part {
+    ClipHeader header = 1;
+    bytes      data   = 2;
+  }
+}
+
 // ─────────────── service ───────────────
 
 service EdgeEventService {
   // sendMetadata (unary) — 이벤트 1건 전송 후 ack 수신.
   rpc SendMetadata(EventDTO) returns (Ack);
 
-  // streamVideoClip (client-streaming) 은 후속(클립 ring buffer 선행):
-  // rpc StreamVideoClip(stream ClipChunk) returns (Ack);
+  // streamVideoClip (client-streaming) — 클립 1개 전송 후 ack 수신.
+  // 클립 크기(기본 360p15 ≈ 1 MB)가 gRPC 기본 수신 상한(4 MB)과 무관하도록 청크로 나눈다.
+  rpc StreamVideoClip(stream ClipChunk) returns (Ack);
 }

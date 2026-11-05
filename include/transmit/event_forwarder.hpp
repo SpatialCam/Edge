@@ -84,6 +84,12 @@ namespace edge::transmit {
         EventForwarder(const EventForwarder&) = delete;
         EventForwarder& operator=(const EventForwarder&) = delete;
 
+        // 수용 직후(스탬프 + 직렬화 성공) 이벤트당 1회 호출. event_id 가 확정되는 유일한 지점이라,
+        // 같은 키를 써야 하는 다른 경로(이벤트 클립)가 여기에 붙는다. 워커 스레드에서 불리므로 빨리 반환할 것.
+        // 훅의 예외는 잡아서 로그만 — 메타데이터 전송에 영향 없음. start() 전에만 설정.
+        using AcceptHook = std::function<void(const graph::Event&, const EventStamp&)>;
+        void setAcceptHook(AcceptHook hook) { on_accept_ = std::move(hook); }
+
         void start();
         // 입력 큐를 shutdown 하고 워커 종료를 기다린다. 남은 이벤트는 수용까지만.
         void stop();
@@ -113,6 +119,7 @@ namespace edge::transmit {
         IEventStore* store_;
         Encoder encoder_;
         EventStamper stamper_;
+        AcceptHook on_accept_;
 
         std::deque<std::string> memory_;
         // 저장소에 보낼 게 있을 수 있는가. append 성공 시 true, peek Empty 시 false.

@@ -108,6 +108,15 @@ namespace edge::transmit {
         }
         ++accepted_;
 
+        // 직렬화에 성공한 이벤트만 알린다 — 메타데이터가 나가지 않을 이벤트의 클립을 만들지 않게.
+        if (on_accept_) {
+            try {
+                on_accept_(ev, st);
+            } catch (const std::exception& e) {
+                spdlog::error("transmit: accept hook failed ({}) | id={}", e.what(), st.event_id);
+            }
+        }
+
         // 메모리에 대기분이 있으면 순서 보존을 위해 뒤에 붙인다(저장소 복구 시 함께 옮겨짐).
         if (store_ && memory_.empty()) {
             if (store_->append(rec) == StoreStatus::Ok) {

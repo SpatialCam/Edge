@@ -28,11 +28,19 @@ namespace edge::graph {
         UnknownDetected
     };
 
+    // 한 체류(episode) = Started(dwell 임계 도달, 알림용) + Ended(떠남 확정 또는 트랙 소멸).
+    enum class LoiterPhase { Started, Ended };
+
     struct LoiteringData {
-        float dwell_sec = 0.0f;     // 머문 시간
+        float dwell_sec = 0.0f;     // Started: 확정 시점까지 / Ended: 총 체류(마지막 반경 내 관측까지)
         cv::Point3f anchor{};       // 정착 기준 centroid (원본 좌표)
         bool metric_3d = false;     // anchor 가 3D relative(k-단위, meter 아님) 인지
                                     // (false=2D image px, z 미사용 - 현재 구현)
+        LoiterPhase phase = LoiterPhase::Started;
+        // Started/Ended 짝 식별. graph 안에서 단조 증가(1부터) — 프로세스 간 구분은
+        // transmit 레이어가 접두어(camera, process start)를 붙인다. 0 = 미부여.
+        std::uint64_t episode_seq = 0;
+        std::uint64_t episode_start_ns = 0;  // 체류 시작(steady, Event.timestamp_ns 와 같은 시계)
     };
 
     struct FallData {
@@ -74,6 +82,10 @@ namespace edge::graph {
         // 정체성 (R4). 트랙이 Re-ID 해석되기 전(샘플 S 장 누적 전) 이벤트는 빈 값.
         std::string profile_id;
         bool profile_known = false;    // true = 사용자 등록 프로필
+
+        // 이벤트 시점 프레임 축소본(BGR) — 클립 대표 이미지(keyframe_jpeg)용. graph 는 채우지 않는다:
+        // 클립 대상 이벤트에만 orchestrator 가 넣는다. JPEG 인코딩은 전송 쪽(UnknownData.snapshot 과 같은 원칙).
+        cv::Mat keyframe;
 
         // type/payload 동기화를 위해 팩토리 사용 권장. Event 는 aggregate 유지
         // (static 멤버함수는 aggregate 성질 안 깸) → 큐의 기본생성/이동 요건 충족.
@@ -188,6 +200,12 @@ namespace edge::graph {
             // loiter_dwell 보다 짧아야 정착 순간 Transit → 이후 Loitering 순으로
             // 나온다(같으면 매번 동일 프레임 충돌 → arbitration 이 Loitering 을 삼킴).
             float settle_sec = 1.0f;
+            // 정착 구간의 "떠남" 히스테리시스: 반경 밖에 이 시간 이상 연속으로 있어야
+            // 구간을 끝낸다(→ Loitering Ended). 1프레임 이탈로 끝내면 박스 흔들림(특히
+            // 평활 없는 2D 폴백)마다 "Ended → 3s 뒤 Started" 가 반복되고 클립도 2배가 된다.
+            // 정착 전(이동 중) 구간은 기존대로 즉시 끝낸다 → Transit/이동 판정은 그대로.
+            // 0 = 끔(기존 동작).
+            float loiter_leave_sec = 1.0f;
 
             // ---- 3D 판정 (k-단위). 기본값은 보수적 placeholder — 타겟(Jetson)
             //      에서 debug 로그(평활 Z, disp, transit 거리)로 보정할 것. ----
@@ -289,7 +307,12 @@ namespace edge::graph {
             std::vector<spatial::Point3D> ref;    // 첫 K 개 평활값 → 판정 기준점(고정, creep 방지)
             std::deque<spatial::Point3D> samples; // 구간 내 평활값 → 구간 좌표(A/B)
             bool settled = false;                 // dwell ≥ settle_sec 도달
-            bool loiter_fired = false;            // 구간당 1회
+            bool loiter_fired = false;            // 구간당 1회 (Started 발생 = episode 열림)
+            std::uint64_t episode_seq = 0;        // loiter_fired 시 부여 → Ended 가 같은 값
+            std::uint64_t last_inside_ns = 0;     // 마지막 반경 내 관측 (Ended 의 총 체류 끝)
+            // 정착 구간에서 반경 밖으로 처음 나간 시각. 반경 안으로 돌아오면 해제.
+            // 비어 있음 = 반경 안. loiter_leave_sec 이상 지속되면 구간 종료.
+            std::optional<std::uint64_t> outside_since_ns;
 
             static Segment begin(const cv::Point2f& c, std::uint64_t ts_ns);
             void add(const std::optional<spatial::Point3D>& s3);
@@ -331,9 +354,12 @@ namespace edge::graph {
 
         // checkSettle 결과: 같은 프레임에 두 후보가 날 수 있어 둘 다 반환
         // → 우선순위 선택은 checkAnomalies(arbitration) 한 곳에서.
+        // loiter_end 는 arbitration 대상이 아니다(경쟁 경보가 아니라 열린 episode 를
+        // 닫는 것 — 같은 프레임 Fall 에 밀려 버려지면 서버에서 episode 가 영영 안 닫힌다).
         struct SettleResult {
             std::optional<Event> transit;
             std::optional<Event> loitering;
+            std::optional<Event> loiter_end;
         };
 
         void resolveIdentities(const cv::Mat& frame, std::uint64_t ts_ns, std::vector<Event>& out);
@@ -346,9 +372,13 @@ namespace edge::graph {
                                                        std::uint64_t ts_ns) const;
         std::optional<Event> checkFall(const Track& trk, FallState& fs,
                                        std::uint64_t ts_ns) const;
+        // non-const: Started 에 episode_seq 를 부여(next_episode_seq_ 증가).
         SettleResult checkSettle(const Track& trk, SettleState& ss, std::uint64_t ts_ns,
-                                 const std::optional<spatial::Point3D>& s3) const;
+                                 const std::optional<spatial::Point3D>& s3);
         std::optional<Event> checkExit(int track_id, const SettleState& ss) const;
+        // 열린 episode(loiter_fired) 를 닫는 Ended 이벤트. 열려 있지 않으면 nullopt.
+        std::optional<Event> makeLoiterEnd(int track_id, int class_id, const cv::Rect& box,
+                                           const Segment& seg, std::uint64_t ts_ns) const;
         std::optional<TransitData> makeTransit(const Loc& a, const Loc& b,
                                                TransitEnd end) const;
         bool isSettleClass(int class_id) const;
@@ -360,6 +390,8 @@ namespace edge::graph {
         float loiter_radius_px_;
         std::uint64_t loiter_dwell_ns_;
         std::uint64_t settle_ns_;
+        std::uint64_t loiter_leave_ns_;
+        std::uint64_t next_episode_seq_ = 1;
         float loiter_radius_rel_;
         float transit_dist_rel_;
         float transit_dist_ratio_;

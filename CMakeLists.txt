@@ -109,12 +109,24 @@ list(APPEND EDGE_SOURCES
     src/identity/gallery_file.cpp
 )
 
+# clip 모듈 (이벤트 클립 링/세션 — GStreamer 무관 / fMP4 mux — GStreamer appsrc·mp4mux)
+list(APPEND EDGE_SOURCES
+    src/clip/clip_ring.cpp
+    src/clip/clip_recorder.cpp
+    src/clip/fmp4_muxer.cpp
+    src/clip/clip_spool.cpp
+    src/clip/clip_uploader.cpp
+    src/clip/clip_packager.cpp
+)
+
 # transmit 모듈. i_transmitter/logging_transmitter 는 header-only 라 소스 없음.
 # gRPC 매핑/구현부만 USE_GRPC 로 가드 → OFF 여도 파이프라인 전체가 빌드된다.
 if(USE_GRPC)
     list(APPEND EDGE_SOURCES
         src/transmit/event_mapper.cpp
         src/transmit/grpc_client_agent.cpp
+        src/transmit/grpc_channel.cpp
+        src/transmit/grpc_clip_sender.cpp
         src/transmit/event_forwarder.cpp
         ${PROTO_SRCS}
         ${GRPC_SRCS}
@@ -172,6 +184,19 @@ target_link_libraries(edge_capture PRIVATE
     spdlog::spdlog
     pthread
 )
+
+# 클립 경로 자가 검증: 캡처(tee → x264) → 링 → 세션 → fMP4 파일. 추론/CUDA/gRPC 불필요.
+add_executable(clip_check
+    tools/clip_check/clip_check.cpp
+    src/common/dotenv.cpp
+    src/config/pipeline_config.cpp
+    src/capture/frame_grabber.cpp
+    src/clip/clip_ring.cpp
+    src/clip/clip_recorder.cpp
+    src/clip/fmp4_muxer.cpp
+)
+target_include_directories(clip_check PRIVATE include ${GST_INCLUDE_DIRS} ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(clip_check PRIVATE ${GST_LIBRARIES} ${OpenCV_LIBS} spdlog::spdlog pthread)
 
 if(USE_GRPC)
     # 생성 헤더는 빌드 디렉터리에 있으므로 include path 추가

@@ -7,6 +7,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <spdlog/spdlog.h>
 
+#include <cstdint>
 #include <variant>
 #include <vector>
 #include <stdexcept>
@@ -41,16 +42,36 @@ namespace edge::transmit {
             return pb::TRANSIT_END_UNSPECIFIED;
         }
 
+        pb::LoiteringPhase toPbPhase(graph::LoiterPhase p) {
+            switch (p) {
+            case graph::LoiterPhase::Started: return pb::LOITERING_PHASE_STARTED;
+            case graph::LoiterPhase::Ended:   return pb::LOITERING_PHASE_ENDED;
+            }
+            return pb::LOITERING_PHASE_UNSPECIFIED;
+        }
+
         // payload variant → oneof. std::visit 로 arm 누락을 컴파일 타임에 막는다
         // (variant 에 arm 추가 시 이 overload set 이 안 맞으면 컴파일 에러).
         struct PayloadVisitor {
             pb::EventDTO& dto;
+            const graph::Event& ev;
+            const EventStamp& stamp;
 
             void operator()(const graph::LoiteringData& d) const {
                 auto* p = dto.mutable_loitering();
                 p->set_dwell_sec(d.dwell_sec);
                 fillPoint3(d.anchor, p->mutable_anchor());
                 p->set_metric_3d(d.metric_3d);
+                p->set_phase(toPbPhase(d.phase));
+                // episode 키: 프로세스 접두어 + graph 번호. 두 이벤트가 시계와 무관하게 같은 값.
+                if (d.episode_seq != 0)
+                    p->set_episode_id(stamp.instance_id + "-ep" + std::to_string(d.episode_seq));
+                // 시작 시각(표시용) = 이 이벤트의 wall − (이벤트 − 체류 시작). 같은 스탬프 기준
+                // 환산이라 dwell 과 일관. 시작이 이벤트보다 늦을 수 없지만 방어적으로 0 처리.
+                const std::uint64_t back_ns = ev.timestamp_ns > d.episode_start_ns
+                                                  ? ev.timestamp_ns - d.episode_start_ns : 0;
+                p->set_episode_start_wall_ms(stamp.wall_time_unix_ms -
+                                             static_cast<std::int64_t>(back_ns / 1'000'000ULL));
             }
             void operator()(const graph::FallData& d) const {
                 auto* p = dto.mutable_fall();
@@ -115,7 +136,7 @@ namespace edge::transmit {
         box->set_width(ev.box.width);
         box->set_height(ev.box.height);
 
-        std::visit(PayloadVisitor{out}, ev.payload);
+        std::visit(PayloadVisitor{out, ev, stamp}, ev.payload);
     }
 
     std::string encode(const graph::Event& ev,

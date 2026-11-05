@@ -1,0 +1,77 @@
+#pragma once
+
+#include "clip/clip_spool.hpp"
+#include "clip/i_clip_sender.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <thread>
+
+namespace edge::clip {
+
+    /**
+     * 클립 업로드 워커: 스풀에서 하나씩 꺼내 보내고 결과에 따라 삭제/보관/dead-letter.
+     * 이벤트 전송 워커와 별도 스레드 — 클립(~1 MB) 업로드 동안 메타데이터 FIFO 가 막히지 않게.
+     *
+     * 정책 (EventForwarder 와 같은 형태):
+     *   Ok          → spool.done, backoff 리셋
+     *   Transient   → spool.retry(보관), backoff 200 ms → ×2 → 10 s 상한
+     *   Unsupported → spool.retry(보관), unsupported_retry(60 s) 간격 — 서버가 클립을 구현하면 자동 재개
+     *   Permanent   → spool.dead
+     *   종료 중 실패 → 결과와 무관하게 spool.retry (취소로 생긴 CANCELLED 를 영구 실패로 보지 않음)
+     *
+     * 종료: stop() 은 진행 중인 전송을 sender.cancel() 로 끊는다 → 느린 서버가 종료를 deadline 만큼 늦추지 않음.
+     * 끊긴 클립은 스풀에 남아 다음 실행이 보낸다.
+     */
+    class ClipUploader {
+    public:
+        struct Params {
+            std::chrono::milliseconds backoff_base{200};
+            std::chrono::milliseconds backoff_max{10000};
+            std::chrono::milliseconds unsupported_retry{60000};
+            std::chrono::milliseconds idle_tick{1000};   // 할 일 없을 때도 이 주기로 스풀 확인(디스크 복구/외부 변화)
+        };
+
+        struct Stats {
+            std::uint64_t sent = 0, transient = 0, unsupported = 0, dead = 0, cancelled = 0;
+            std::uint64_t sent_bytes = 0;
+            // 마지막 성공 클립의 이벤트 발생 → ack 지연(wall). 실시간 경로 확인용.
+            std::int64_t last_lag_ms = 0;
+        };
+
+        ClipUploader(Params p, ClipSpool& spool, IClipSender& sender);
+        ~ClipUploader();
+
+        void start();
+        void stop();
+        // 스풀에 새 클립이 들어왔음을 알린다(대기 중이면 즉시 깨움). 어느 스레드에서나.
+        void notify();
+
+        // 1건 처리(테스트용 공개). 보낼 게 없으면 false.
+        bool step();
+
+        Stats stats() const;
+
+    private:
+        void run();
+        void waitFor(std::chrono::milliseconds d);   // stop/notify 로 깨어날 수 있는 대기
+
+        Params p_;
+        ClipSpool& spool_;
+        IClipSender& sender_;
+        std::thread thread_;
+        std::atomic<bool> running_{false};
+        std::atomic<bool> stopping_{false};
+        std::mutex wm_;
+        std::condition_variable wcv_;
+        bool woken_ = false;
+        std::chrono::milliseconds delay_;
+        bool server_down_ = false;   // 상태 전이 로그용
+        std::atomic<std::uint64_t> sent_{0}, transient_{0}, unsupported_{0}, dead_{0}, cancelled_{0}, sent_bytes_{0};
+        std::atomic<std::int64_t> last_lag_ms_{0};
+    };
+
+}
