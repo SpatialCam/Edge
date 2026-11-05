@@ -1,4 +1,5 @@
 #include "config/pipeline_config.hpp"
+#include <cctype>
 #include <cstdlib>
 #include <sstream>
 #include <string>
@@ -69,6 +70,24 @@ float get_env_float(const char* key, float fallback) {
         return std::nullopt;
     }
     return n;
+}
+
+// CLIP_EVENT_TYPES: 쉼표 구분 이름, 대소문자 무시. 모르는 이름은 warn 후 무시.
+std::set<std::string> parse_event_type_csv(const char* key, const std::string& s) {
+    static const std::set<std::string> kKnown{"fall", "loitering", "transit", "unknown"};
+    std::set<std::string> out;
+    std::stringstream ss(s);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        const auto b = tok.find_first_not_of(" \t");
+        if (b == std::string::npos) continue;
+        const auto e = tok.find_last_not_of(" \t");
+        std::string name = tok.substr(b, e - b + 1);
+        for (auto& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (kKnown.count(name)) out.insert(name);
+        else spdlog::warn("{}: unknown event type '{}' ignored (fall, loitering, transit, unknown)", key, name);
+    }
+    return out;
 }
 
 std::set<int> parse_int_csv(const std::string& s) {
@@ -320,6 +339,24 @@ PipelineConfig PipelineConfig::from_env() {
     spdlog::info("clip encode: enabled={}, {}x{}@{}, {} kbps, x264 threads={}", c.enabled,
                  c.width, c.height, c.fps, c.bitrate_kbps,
                  c.threads == 0 ? std::string("auto") : std::to_string(c.threads));
+
+    // ---- 이벤트 클립 수집/업로드 ----
+    auto& ct = cfg.clip_tuning;
+    ct.pre_sec           = get_env_opt_float("CLIP_PRE_SEC",            0.0f, 30.0f);
+    ct.post_sec          = get_env_opt_float("CLIP_POST_SEC",           0.0f, 30.0f);
+    ct.spool_max_gb      = get_env_opt_float("CLIP_SPOOL_MAX_GB",       0.01f, 10000.0f);
+    ct.spool_min_free_gb = get_env_opt_float("CLIP_SPOOL_MIN_FREE_GB",  0.0f, 10000.0f);
+    ct.dead_max          = get_env_opt_int  ("CLIP_DEAD_MAX",           0, 1000000);
+    ct.rpc_timeout_ms    = get_env_opt_int  ("CLIP_RPC_TIMEOUT_MS",     500, 600000);
+    cfg.clip_spool_dir   = get_env("CLIP_SPOOL_DIR", cfg.clip_spool_dir);
+    if (const char* ty = std::getenv("CLIP_EVENT_TYPES"))
+        cfg.clip_event_types = parse_event_type_csv("CLIP_EVENT_TYPES", ty);
+    {
+        std::string types;
+        for (const auto& t : cfg.clip_event_types) types += (types.empty() ? "" : ",") + t;
+        spdlog::info("clip upload: spool={}, event_types={}", cfg.clip_spool_dir,
+                     types.empty() ? std::string("(none)") : types);
+    }
 
     // 1순위: 통째로 덮어쓰기. 클립을 쓰려면 문자열에 appsink name=clipsink 분기를 직접 넣어야 한다
     // (.env.example 의 Jetson 예시). 재시도용 fallback 은 만들 수 없음(사용자 문자열).

@@ -116,6 +116,7 @@ list(APPEND EDGE_SOURCES
     src/clip/fmp4_muxer.cpp
     src/clip/clip_spool.cpp
     src/clip/clip_uploader.cpp
+    src/clip/clip_packager.cpp
 )
 
 # transmit 모듈. i_transmitter/logging_transmitter 는 header-only 라 소스 없음.

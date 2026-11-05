@@ -36,7 +36,9 @@ namespace edge::clip {
         // steady → wall: 이벤트 스탬프 하나를 기준으로 간격만 옮긴다 → 메타데이터의 시각과 일관.
         std::int64_t toWallMs(std::uint64_t steady_ns) const {
             const auto d = static_cast<std::int64_t>(steady_ns) - static_cast<std::int64_t>(req.event_ts_ns);
-            return req.event_wall_ms + d / 1'000'000;
+            // 반올림(부호 대칭). 정수 나눗셈은 0 쪽으로 잘려 이벤트 이전(음수)과 이후(양수)가 반대로 깎인다
+            // → 클립 길이가 이벤트 위치에 따라 1 ms 씩 달라졌다.
+            return req.event_wall_ms + (d >= 0 ? d + 500'000 : d - 500'000) / 1'000'000;
         }
         std::size_t bytes() const {
             std::size_t n = 0;

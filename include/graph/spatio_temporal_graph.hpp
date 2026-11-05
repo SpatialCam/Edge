@@ -83,6 +83,10 @@ namespace edge::graph {
         std::string profile_id;
         bool profile_known = false;    // true = 사용자 등록 프로필
 
+        // 이벤트 시점 프레임 축소본(BGR) — 클립 대표 이미지(keyframe_jpeg)용. graph 는 채우지 않는다:
+        // 클립 대상 이벤트에만 orchestrator 가 넣는다. JPEG 인코딩은 전송 쪽(UnknownData.snapshot 과 같은 원칙).
+        cv::Mat keyframe;
+
         // type/payload 동기화를 위해 팩토리 사용 권장. Event 는 aggregate 유지
         // (static 멤버함수는 aggregate 성질 안 깸) → 큐의 기본생성/이동 요건 충족.
         static Event loitering(int track_id, int class_id, cv::Rect box,

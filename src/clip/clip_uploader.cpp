@@ -74,7 +74,10 @@ namespace edge::clip {
                 spdlog::info("clip upload: server reachable again (spool pending={})", spool_.stats().pending);
                 server_down_ = false;
             }
-            spdlog::debug("clip upload: {} ok ({} KB, lag {:.1f}s)", item->name, item->payload.size() / 1024, lag / 1000.0);
+            // info: 클립은 이벤트당 1개(분당 수 건)라 로그 부담이 없고, lag = 이벤트 발생 → 서버 저장 ack
+            // (실시간 경로의 T_clip 실측값. backlog 재전송분은 단절 시간만큼 크게 나온다).
+            spdlog::info("clip upload: {} ok ({} KB, lag {:.2f}s)", item->event_id, item->payload.size() / 1024,
+                         lag / 1000.0);
             delay_ = p_.backoff_base;
             break;
         }

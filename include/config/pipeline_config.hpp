@@ -27,6 +27,24 @@ struct PipelineConfig
     };
     ClipEncode clip;
 
+    // ---- 이벤트 클립 수집/업로드 (CLIP_ENABLED 일 때만 소비) ----
+    // nullopt = 소유자 Params(ClipRecorder / ClipSpool / GrpcClipSender) 기본값 — 튜닝 키와 같은 원칙.
+    struct ClipTuning {
+        std::optional<float> pre_sec;            // ClipRecorder: 이벤트 전
+        std::optional<float> post_sec;           //               이벤트 후
+        std::optional<float> spool_max_gb;       // ClipSpool: pending 합 상한
+        std::optional<float> spool_min_free_gb;  //            파일시스템 여유 하한
+        std::optional<int>   dead_max;           //            dead-letter 개수 상한
+        std::optional<int>   rpc_timeout_ms;     // GrpcClipSender: 스트림 1회 deadline
+    };
+    ClipTuning clip_tuning;
+    // 스풀 경로는 config 가 기본값을 갖는다: ClipSpool 기본("" = 메모리만)은 테스트용이고,
+    // 운영 의도는 write-ahead(디스크 먼저). 상대 경로는 실행 디렉터리 기준 → 배포는 SSD 절대 경로 권장.
+    std::string clip_spool_dir = "data/clip_spool";
+    // 클립을 만들 이벤트 종류. config 는 graph 헤더를 모르므로 소문자 이름(fall/loitering/transit/unknown).
+    // unknown 기본 제외: 정체성 이벤트라 영상 증거보다 스냅샷(+임베딩)이 목적.
+    std::set<std::string> clip_event_types{"fall", "loitering", "transit"};
+
     int width;
     int height;
     int fps;
