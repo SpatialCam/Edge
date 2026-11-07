@@ -358,6 +358,13 @@ PipelineConfig PipelineConfig::from_env() {
                      types.empty() ? std::string("(none)") : types);
     }
 
+    // ---- 입력 끊김 감지 / 재시작 ----
+    // 하한: stall 0.5 s 미만은 소스 지터(웹캠 노출 변경 등)로 오탐, restart 1 s 미만은 장치 재열기 전 재시도.
+    auto& iw = cfg.input;
+    iw.stall_sec   = get_env_opt_float("INPUT_STALL_SEC",   0.5f, 600.0f).value_or(iw.stall_sec);
+    iw.restart_sec = get_env_opt_float("INPUT_RESTART_SEC", 1.0f, 600.0f).value_or(iw.restart_sec);
+    spdlog::info("input watch: stall={:.1f}s, restart every {:.1f}s", iw.stall_sec, iw.restart_sec);
+
     // 1순위: 통째로 덮어쓰기. 클립을 쓰려면 문자열에 appsink name=clipsink 분기를 직접 넣어야 한다
     // (.env.example 의 Jetson 예시). 재시도용 fallback 은 만들 수 없음(사용자 문자열).
     std::string full = get_env("PIPELINE_STR", "");
@@ -370,6 +377,7 @@ PipelineConfig PipelineConfig::from_env() {
 
     // 2순위: VIDEO_SOURCE로 조립
     std::string kind = get_env("VIDEO_SOURCE", "test");
+    cfg.input_is_file = (kind == "file");
     const std::string src = source_for(kind);
     const std::string no_clip = src + tail_for(kind, cfg.width, cfg.height, cfg.fps, nullptr);
     if (c.enabled) {

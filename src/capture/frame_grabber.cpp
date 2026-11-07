@@ -2,6 +2,7 @@
 #include "common/frame_handle.hpp"
 
 #include <spdlog/spdlog.h>
+#include <algorithm>
 #include <chrono>
 
 namespace edge::capture {
@@ -43,10 +44,15 @@ bool FrameGrabber::launch(const std::string& desc) {
     pipeline_ = p;
     appsink_ = sink;
     clipsink_ = gst_bin_get_by_name(GST_BIN(p), "clipsink");   // 없어도 됨 (클립 끔)
+    bus_ = gst_element_get_bus(p);
     return true;
 }
 
 bool FrameGrabber::start() {
+    // 재시작(입력 끊김 후 메인 루프가 다시 부름)에도 쓰인다 → 이전 파이프라인이 남아 있으면 먼저 정리.
+    // 새 파이프라인은 문자열에서 처음부터 다시 만든다: 오류를 낸 파이프라인을 NULL→PLAYING 으로
+    // 되돌리는 것보다 장치 재열기·caps 재협상이 확실하다.
+    stop();
     bool ok = launch(pipeline_str_);
     if (!ok && !fallback_str_.empty()) {
         // 클립 분기만 문제인 경우(x264enc 미설치 = gst-plugins-ugly 없음 등) 추론은 살린다.
@@ -66,9 +72,27 @@ bool FrameGrabber::start() {
         spdlog::warn("gst: no 'clipsink' in pipeline -> event clips disabled");
     }
 
+    // watchdog 기준 시각: 첫 프레임 전까지는 start 시각부터 센다. PLAYING 전에 찍어야
+    // 곧바로 도착하는 첫 프레임이 이 값보다 뒤가 된다(has_frame_since_start).
+    started_ns_ = steadyNowNs();
+
     GstStateChangeReturn ret = gst_element_set_state(pipeline_, GST_STATE_PLAYING);
     if (ret == GST_STATE_CHANGE_FAILURE) {
-        spdlog::error("gst failed to set PLAYING");
+        // 원인은 bus 의 ERROR 메시지에 있다(예: v4l2src "Cannot identify device") → 꺼내서 남긴다.
+        std::string why = "unknown";
+        if (bus_) {
+            if (GstMessage* m = gst_bus_pop_filtered(bus_, GST_MESSAGE_ERROR)) {
+                GError* e = nullptr;
+                gst_message_parse_error(m, &e, nullptr);
+                why = std::string(GST_OBJECT_NAME(GST_MESSAGE_SRC(m))) + ": " + (e ? e->message : "?");
+                if (e) g_error_free(e);
+                gst_message_unref(m);
+            }
+        }
+        // warn: 호출자(main 입력 감시)가 첫 실패는 error, 재시도 실패는 warn 으로 따로 보고한다.
+        // 여기서 error 를 찍으면 장치가 빠진 동안 5 s 마다 error 가 쌓인다.
+        spdlog::warn("gst failed to set PLAYING ({})", why);
+        stop();   // 재시도할 수 있게 반쯤 연 파이프라인을 남기지 않는다
         return false;
     }
 
@@ -83,6 +107,7 @@ void FrameGrabber::stop() {
         gst_element_set_state(pipeline_, GST_STATE_NULL);
         if (clipsink_) { gst_object_unref(clipsink_); clipsink_ = nullptr; }
         if (appsink_)  { gst_object_unref(appsink_);  appsink_  = nullptr; }
+        if (bus_)      { gst_object_unref(bus_);      bus_      = nullptr; }
         gst_object_unref(pipeline_);
         pipeline_ = nullptr;
     }
@@ -114,6 +139,47 @@ std::optional<std::uint64_t> FrameGrabber::ptsToSteadyNs(GstSample* sample,
     return steady > 0 ? static_cast<std::uint64_t>(steady) : 0;
 }
 
+FrameGrabber::InputCheck FrameGrabber::poll(std::uint64_t stall_ns) {
+    InputCheck r;
+    if (!pipeline_ || !bus_) return r;
+
+    // ERROR/EOS 만 꺼낸다. pop_filtered 는 그 앞의 다른 메시지를 버린다 → bus 가 쌓이지 않는다.
+    // 한 번에 하나만 보고: 오류가 나면 호출자가 곧 stop() 하므로 뒤 메시지는 의미가 없다.
+    if (GstMessage* m = gst_bus_pop_filtered(
+            bus_, static_cast<GstMessageType>(GST_MESSAGE_ERROR | GST_MESSAGE_EOS))) {
+        const char* src = GST_OBJECT_NAME(GST_MESSAGE_SRC(m));
+        if (GST_MESSAGE_TYPE(m) == GST_MESSAGE_EOS) {
+            r.status = InputStatus::Eos;
+            r.detail = std::string("end of stream from ") + (src ? src : "?");
+        } else {
+            GError* e = nullptr;
+            gchar* dbg = nullptr;
+            gst_message_parse_error(m, &e, &dbg);
+            r.status = InputStatus::Error;
+            r.detail = std::string(src ? src : "?") + ": " + (e ? e->message : "?");
+            if (dbg) {
+                // debug 문자열은 소스 경로·함수명이 붙어 길다 → 진단에 충분한 앞부분만
+                std::string d(dbg);
+                if (d.size() > 200) d = d.substr(0, 200) + "...";
+                r.detail += " (" + d + ")";
+            }
+            if (e) g_error_free(e);
+            g_free(dbg);
+        }
+        gst_message_unref(m);
+        return r;
+    }
+
+    const std::uint64_t now = steadyNowNs();
+    const std::uint64_t last = std::max(last_frame_ns_.load(std::memory_order_relaxed), started_ns_);
+    if (now > last && now - last > stall_ns) {
+        r.status = InputStatus::Stalled;
+        r.detail = "no frame for " + std::to_string((now - last) / 1'000'000) + " ms"
+                 + (has_frame_since_start() ? "" : " since start");
+    }
+    return r;
+}
+
 FrameGrabber::AgeStats FrameGrabber::take_age_stats() {
     AgeStats s;
     const std::int64_t fs = frame_age_sum_ns_.exchange(0);
@@ -134,6 +200,7 @@ GstFlowReturn FrameGrabber::on_new_sample(GstAppSink* sink, gpointer user_data) 
 
     // 이벤트 시각의 기준은 기존대로 콜백 도착 시각(now). PTS 환산은 정렬 오차 계측에만 쓴다.
     const std::uint64_t now_ns = steadyNowNs();
+    self->last_frame_ns_.store(now_ns, std::memory_order_relaxed);   // 입력 watchdog
     if (const auto pts = self->ptsToSteadyNs(sample, now_ns)) {
         self->frame_age_sum_ns_ += static_cast<std::int64_t>(now_ns) - static_cast<std::int64_t>(*pts);
         ++self->frame_age_n_;

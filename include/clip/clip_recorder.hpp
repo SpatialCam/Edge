@@ -79,6 +79,11 @@ namespace edge::clip {
         void tick(std::uint64_t now_steady_ns);
         // 종료 시: 열린 세션 전부 지금까지 받은 만큼 truncated 로 마감 (전송은 다음 실행이 — ④).
         void flush();
+        // 입력 재시작 직전(메인 루프): 열린 세션을 truncated 로 마감하고 링을 비운다.
+        // 새 파이프라인 = 새 x264 인스턴스 → 이전 패킷과 한 클립에 섞이면 타임라인 공백 + SPS 불연속.
+        // 끊김 직후가 아니라 재시작 직전에 부르는 이유: 끊김 때 닫힌 Ended 이벤트가 그 사이 링의
+        // "끊기기 직전" 구간을 클립으로 가져가야 한다.
+        void onInputRestart();
 
         struct Stats {
             std::uint64_t requested = 0, completed = 0, truncated = 0;

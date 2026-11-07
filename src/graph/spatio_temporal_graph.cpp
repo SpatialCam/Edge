@@ -183,6 +183,27 @@ namespace edge::graph {
         return events;
     }
 
+    std::vector<Event> SpatioTemporalGraph::endObservation() {
+        std::vector<Event> out;
+        for (const auto& kv : state_) {
+            const SettleState& ss = kv.second.settle;
+            if (!ss.seg || !isSettleClass(ss.class_id)) continue;
+            // makeLoiterEnd 는 Started 를 낸 구간(loiter_fired)만 닫는다 → 짝 없는 Ended 없음
+            if (auto e = makeLoiterEnd(kv.first, ss.class_id, ss.last_box, *ss.seg, ss.last_seen_ns)) {
+                std::get<LoiteringData>(e->payload).observation_cut = true;
+                e->profile_id = ss.profile_id;
+                e->profile_known = ss.profile_known;
+                out.push_back(std::move(*e));
+            }
+        }
+        // 시간순(마지막 관측) — unordered_map 순회 순서를 서버에 흘리지 않는다
+        std::sort(out.begin(), out.end(),
+                  [](const Event& a, const Event& b) { return a.timestamp_ns < b.timestamp_ns; });
+        state_.clear();
+        tracker_.clear();
+        return out;
+    }
+
     bool SpatioTemporalGraph::atBorder(const cv::Rect& b) const {
         return b.x <= exit_margin_px_ || b.y <= exit_margin_px_ ||
                b.x + b.width >= frame_width_ - exit_margin_px_ ||
@@ -752,7 +773,10 @@ namespace edge::graph {
         case EventType::Loitering: {
             const auto& d = std::get<LoiteringData>(e.payload);
             // Started 문장은 기존과 동일(서버 임베딩 분포 유지). Ended 는 떠남을 문장으로 구분.
-            if (d.phase == LoiterPhase::Ended)
+            // 관측 단절로 닫힌 Ended 는 "떠났다"가 아니다 → 검색("언제 나갔어?")에서 떠남으로 잡히지 않게 구분.
+            if (d.phase == LoiterPhase::Ended && d.observation_cut)
+                os << " was loitering " << d.dwell_sec << "s+ when camera input stopped, at ";
+            else if (d.phase == LoiterPhase::Ended)
                 os << " left after loitering " << d.dwell_sec << "s at ";
             else
                 os << " loitered " << d.dwell_sec << "s at ";

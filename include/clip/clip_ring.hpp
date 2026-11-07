@@ -53,6 +53,9 @@ namespace edge::clip {
         std::uint64_t oldest_ns() const { return q_.empty() ? 0 : q_.front()->pts_steady_ns; }
         std::uint64_t evicted() const { return evicted_; }
 
+        // 전부 비움(evicted 로 세지 않음). 세션이 복사해 간 패킷은 shared_ptr 라 그대로 유효.
+        void clear() { q_.clear(); bytes_ = 0; }
+
     private:
         void popFront();
 

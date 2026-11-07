@@ -37,6 +37,9 @@ namespace edge::graph {
         bool metric_3d = false;     // anchor 가 3D relative(k-단위, meter 아님) 인지
                                     // (false=2D image px, z 미사용 - 현재 구현)
         LoiterPhase phase = LoiterPhase::Started;
+        // Ended 전용. true = 떠난 게 아니라 관측이 끊겨 닫음(입력 끊김, 종료). dwell_sec 은 하한.
+        // proto 필드는 없다 — 시맨틱 태그 문장으로만 구분(서버 RAG 입력이 태그).
+        bool observation_cut = false;
         // Started/Ended 짝 식별. graph 안에서 단조 증가(1부터) — 프로세스 간 구분은
         // transmit 레이어가 접두어(camera, process start)를 붙인다. 0 = 미부여.
         std::uint64_t episode_seq = 0;
@@ -265,6 +268,17 @@ namespace edge::graph {
         std::vector<Event> update(std::vector<inference::Detection>& dets,
                                   std::uint64_t ts_ns,
                                   const cv::Mat& frame = cv::Mat());
+
+        /**
+         * 관측 단절: 입력이 끊겼거나(재시작 전) 종료할 때. update() 가 더 오지 않으면 트랙이 소멸하지
+         * 않아 열린 Loitering episode 가 영영 닫히지 않는다 → 여기서 닫는다.
+         *  - 열린 episode → Ended(observation_cut). 시각/박스 = 마지막 관측 (트랙 소멸 경로와 같은 규칙)
+         *  - Transit ExitedFrame 은 내지 않음: 프레임 밖으로 나간 게 아니라 관측이 끊긴 것 → 거짓 이벤트
+         *  - 트랙/이벤트 상태 전부 제거. 재시작 후 첫 프레임은 새 트랙. 정체성은 갤러리(profile)가 잇는다
+         * update() 와 같은 스레드에서만 (graph 는 단일 스레드 전용).
+         * @return Ended 이벤트들 (열린 episode 가 없으면 빈 벡터)
+         */
+        std::vector<Event> endObservation();
 
         const ObjectTracker& tracker() const { return tracker_; }
         const ReIdStats& reidStats() const { return reid_stats_; }
