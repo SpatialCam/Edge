@@ -89,7 +89,9 @@ bool FrameGrabber::start() {
                 gst_message_unref(m);
             }
         }
-        spdlog::error("gst failed to set PLAYING ({})", why);
+        // warn: 호출자(main 입력 감시)가 첫 실패는 error, 재시도 실패는 warn 으로 따로 보고한다.
+        // 여기서 error 를 찍으면 장치가 빠진 동안 5 s 마다 error 가 쌓인다.
+        spdlog::warn("gst failed to set PLAYING ({})", why);
         stop();   // 재시도할 수 있게 반쯤 연 파이프라인을 남기지 않는다
         return false;
     }

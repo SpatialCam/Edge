@@ -70,6 +70,9 @@ namespace {
         int pad_y = 0;
         int frame_id = -1;
         std::uint64_t timestamp_ns = 0;
+        // 입력 끊김 통지용 빈 항목: orchestrator 를 깨우기만 한다(내용 없음). 끊김 시각은 큐가 아니라
+        // atomic 으로 전달 — depth_q 는 DropOldest(2)라 뒤따르는 in-flight 결과에 마커가 밀려날 수 있다.
+        bool wake_only = false;
     };
 
     // ============================================================
@@ -651,9 +654,34 @@ int main() {
     //
     // 1:1 보장: depth 결과 1개당 yolo 1개 소비 → 같은 depth 재사용 없음.
     int joined = 0, join_miss = 0, join_stale = 0;
+    // 입력 끊김 컷 (SRS REQ-01 예외). 메인 루프가 끊김 시각(steady)을 쓰고, orchestrator 가 다음 처리 때
+    // 적용한다(graph 는 orchestrator 스레드 전용이라 메인이 직접 부를 수 없다).
+    //  - 적용: stgraph.endObservation() → 열린 Loitering episode 를 Ended 로 닫고 트랙을 비움
+    //  - 컷 이전 캡처 결과는 버림: 끊김 시점에 추론 중이던 프레임이 뒤늦게 도착해 지운 트랙을
+    //    옛 시각으로 되살리면 안 된다(재시작 후 첫 트랙이 5 s 전 위치에서 시작하는 셈).
+    std::atomic<std::uint64_t> input_cut_ns{0};
+    std::uint64_t applied_cut_ns = 0;   // orchestrator 스레드 전용
+    std::uint64_t dropped_pre_cut = 0;  // orchestrator 스레드 전용 (종료 후 main 이 읽음)
     common::Worker<DepthResult> orchestrator(
         "orchestrator", depth_q,
         [&](DepthResult depth) {
+            if (const auto cut = input_cut_ns.load(); cut > applied_cut_ns) {
+                applied_cut_ns = cut;
+                // yolo_q 의 컷 이전 결과도 비운다 (아래 join 이 옛 yolo 를 집지 않게)
+                while (auto f = yolo_q.peek()) {
+                    if (f->timestamp_ns > cut) break;
+                    yolo_q.try_pop();
+                    ++dropped_pre_cut;
+                }
+                auto ended = stgraph.endObservation();
+                spdlog::info("graph: input lost -> closed {} loitering episode(s), tracks cleared",
+                             ended.size());
+                // 프레임이 없으니 keyframe 없음(비어도 됨). 클립은 수용 훅에서 요청 → 링의 끊기기 직전 구간.
+                for (auto& ev : ended) event_queue.push(std::move(ev));
+            }
+            if (depth.wake_only) return;
+            if (depth.timestamp_ns <= applied_cut_ns) { ++dropped_pre_cut; return; }
+
             std::optional<inference::InferenceOutput> best;
             std::uint64_t best_diff = UINT64_MAX;
 
@@ -681,6 +709,11 @@ int main() {
                 ++join_miss;
                 return;
             } // yolo_q 비어있었음
+            if (best->timestamp_ns <= applied_cut_ns) {
+                // 컷 뒤에 도착한 끊김 이전 yolo(추론 중이던 것)뿐 → 짝 없음과 같다
+                ++dropped_pre_cut;
+                return;
+            }
 
             if (best_diff <= kMaxStalenessNs) {
                 best->depth_map = std::move(depth.depth_map); // join
@@ -870,6 +903,8 @@ int main() {
     const auto attemptStart = [&] {
         ++attempts;
         next_attempt_at = SteadyClock::now() + restart_every;
+        // 새 파이프라인 = 새 인코더 → 이전 패킷과 섞지 않는다 (끊김 때 닫힌 Ended 의 클립은 그 사이 요청됨)
+        if (clip_recorder && !first_start) clip_recorder->onInputRestart();
         if (grabber.start()) {
             input_state = InputState::Starting;
         } else {
@@ -911,6 +946,12 @@ int main() {
                     next_attempt_at = input_lost_at + restart_every;
                     spdlog::error("input lost ({}): {} -> restarting pipeline every {:.0f}s",
                                   statusName(chk.status), chk.detail, cfg.input.restart_sec);
+                    // 열린 episode 닫기 — grabber.stop() 뒤라 이 시각 이후 캡처는 없다.
+                    // 빈 항목은 깨우기용: 밀려 버려져도 그 자리를 차지한 항목이 orchestrator 를 깨운다.
+                    input_cut_ns.store(steadyNowNs());
+                    DepthResult wake;
+                    wake.wake_only = true;
+                    depth_q.push(std::move(wake));
                 } else {   // Starting: 이번 시도가 실패
                     logAttemptFailed(std::string(" (") + statusName(chk.status) + "): " + chk.detail);
                 }
@@ -971,6 +1012,15 @@ int main() {
     yolo_worker.stop();
     depth_worker.stop();
     orchestrator.stop();
+    // 관측 종료: 아직 열린 Loitering episode 를 닫는다(파일 끝, Ctrl+C 공통). orchestrator 가 멈춘 뒤라
+    // graph 를 만지는 스레드가 없다. transmit 은 종료 시 큐에 남은 이벤트를 전부 수용(Redis + 클립 요청)
+    // 하고 멈추므로 아래 stop 전에 넣는다. 끊김 중 종료면 이미 닫혀 빈 결과.
+    {
+        auto ended = stgraph.endObservation();
+        if (!ended.empty())
+            spdlog::info("graph: shutdown -> closed {} loitering episode(s)", ended.size());
+        for (auto& ev : ended) event_queue.push(std::move(ev));
+    }
     transmit_worker.stop();
     // 클립: transmit 이 남은 이벤트를 수용(= 클립 요청)한 뒤에 → 열린 세션 마감(truncated) → 파일로 만들어
     // 스풀에(drain) → 업로드 중단(진행 중 전송 취소, 그 클립은 스풀에 남음) → 메모리 보관분을 디스크로.
@@ -998,7 +1048,8 @@ int main() {
                  event_queue.dropped());
     log_reid("totals");
     log_clip("totals");
-    spdlog::info("input: losses={}, restored={}{}", input_losses, input_restarts,
+    spdlog::info("input: losses={}, restored={}, dropped_pre_cut={}{}", input_losses, input_restarts,
+                 dropped_pre_cut,
                  input_state == InputState::Up ? "" : " (input was down at shutdown)");
     spdlog::info("gallery: profiles={} (dim={})", gallery.size(), gallery.dim());
     // orchestrator.stop() 이후라 갤러리를 만지는 스레드가 없다 → 경합 없이 저장.

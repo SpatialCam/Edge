@@ -121,6 +121,22 @@ namespace edge::clip {
         emit(done);
     }
 
+    void ClipRecorder::onInputRestart() {
+        std::vector<RawClip> done;
+        std::size_t dropped_packets = 0;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            for (auto& s : open_) complete(s, true, done);
+            open_.clear();
+            dropped_packets = ring_.size();
+            ring_.clear();
+        }
+        if (!done.empty() || dropped_packets)
+            spdlog::info("clip: input restart -> closed {} open clip(s), cleared ring ({} packets)",
+                         done.size(), dropped_packets);
+        emit(done);
+    }
+
     ClipRecorder::Stats ClipRecorder::stats() const {
         std::lock_guard<std::mutex> lk(m_);
         Stats s = st_;

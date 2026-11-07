@@ -42,6 +42,9 @@ namespace edge::graph {
         // @return 트랙이 없으면 false
         bool markResolved(int track_id, TrackState state, const std::string& profile_id);
 
+        // 모든 트랙 제거 (입력 끊김 등 관측 단절). IoU 매칭은 시간 연속성을 전제하므로 단절 뒤
+        // 첫 프레임을 옛 트랙에 붙이지 않는다. next_id_ 는 유지 → 한 프로세스 안에서 track_id 재사용 없음.
+        void clear() { tracks_.clear(); }
     private:
         Params params_{};
         std::unordered_map<int, Track> tracks_;
