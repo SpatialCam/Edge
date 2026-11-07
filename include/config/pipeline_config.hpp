@@ -12,6 +12,19 @@ struct PipelineConfig
     // FrameGrabber 가 이걸로 재시도 → 클립만 꺼지고 추론은 계속. 빈 값 = 재시도 없음.
     std::string pipeline_str_fallback;
 
+    // ---- 입력 끊김 감지 / 재시작 (SRS REQ-01 예외 시나리오) ----
+    // 소비자는 main 루프뿐이라 기본값의 단일 출처는 여기(ClipEncode 와 같은 원칙).
+    struct InputWatch {
+        // 추론 분기 프레임이 이만큼 안 오면 끊김(Stalled). 프레임은 소스 fps(추론 페이스 아님)로
+        // 오므로 30 fps 기준 90 프레임 공백. 클립 recorder 의 stall_timeout(3 s)과 맞춘다.
+        float stall_sec = 3.0f;
+        float restart_sec = 5.0f;   // 재시작 시도 간격 — SRS "5초 단위"
+    };
+    InputWatch input;
+    // VIDEO_SOURCE=file 인가. 파일의 EOS 는 "입력이 끝남" → 재시작(같은 영상 재생 = 이벤트 중복)
+    // 대신 정상 종료. PIPELINE_STR 은 소스를 알 수 없어 false(라이브 취급 = EOS 도 재시작).
+    bool input_is_file = false;
+
     // ---- 이벤트 클립 인코딩 (tee → x264enc 분기) ----
     // 기본값의 단일 출처는 여기: 이 값으로 파이프라인 문자열을 만드는 것이 config 자신이다
     // (graph/transmit 튜닝과 달리 소유자 Params 가 따로 없음).

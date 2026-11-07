@@ -39,6 +39,28 @@ public:
     bool has_clip_branch() const { return clipsink_ != nullptr; }
 
     /**
+     * 입력 상태 점검 (REQ-01 예외: 영상 입력 끊김 감지). 메인 루프가 주기적으로 호출한다.
+     *   Error   : bus ERROR (장치 분리, 협상 실패, 디코드 오류 등). detail = 원인 element + 메시지
+     *   Eos     : bus EOS (파일 끝, 소스가 스트림을 닫음)
+     *   Stalled : stall_ns 동안 추론 분기 프레임이 없음. bus 메시지 없이 조용히 멈추는 소스
+     *             (USB 케이블 분리 일부, 네트워크 소스 hang) 대비. start() 직후엔 start 시각부터 센다.
+     * bus 는 별도 스레드(GMainLoop) 없이 여기서 비운다: 빈 bus pop + 시각 비교 = 수십 ns [실측-컨테이너].
+     * ERROR/EOS 외 메시지(state-changed 등)는 버린다 — 읽는 쪽이 없으면 bus 에 남아 있던 것들.
+     * 파이프라인이 없으면(stop 후) Ok. 상태를 바꾸지 않는다 — 재시작은 호출자가 stop()/start() 로.
+     */
+    enum class InputStatus { Ok, Error, Eos, Stalled };
+    struct InputCheck {
+        InputStatus status = InputStatus::Ok;
+        std::string detail;
+    };
+    InputCheck poll(std::uint64_t stall_ns);
+
+    // start() 이후 추론 분기 프레임이 한 장이라도 왔는가 (재시작 성공 판정용).
+    bool has_frame_since_start() const {
+        return last_frame_ns_.load(std::memory_order_relaxed) > started_ns_;
+    }
+
+    /**
      * 프레임/패킷 "나이" = 콜백 도착 시각 − PTS 환산 캡처 시각 (평균, 호출 시 리셋, 음수 = PTS 보다 먼저 도착).
      *   frame_ms  : 추론 분기 — FrameHandle.timestamp_ns(=콜백 now) 가 실제 캡처보다 늦은 정도.
      *               이벤트 시각(프레임 기준)과 클립 패킷 시각(PTS 기준)의 정렬 오차가 이 값이다.
@@ -62,6 +84,7 @@ private:
     std::string pipeline_str_;
     std::string fallback_str_;
     GstElement* pipeline_ = nullptr;
+    GstBus* bus_ = nullptr;           // pipeline_ 의 bus (ref 보유, stop 에서 해제)
     GstElement* appsink_  = nullptr;
     GstElement* clipsink_ = nullptr;
     FrameCallback on_frame_;
@@ -69,6 +92,11 @@ private:
     std::atomic<bool> running_{false};
 
     std::atomic<int> frame_counter_{0};//frame_id 부여용
+
+    // 입력 watchdog. streaming thread 가 프레임마다 store(relaxed 1회), 메인 루프가 poll 에서 load.
+    // started_ns_ 는 start() 에서만 쓰고 poll 은 같은 메인 스레드라 atomic 불필요.
+    std::atomic<std::uint64_t> last_frame_ns_{0};
+    std::uint64_t started_ns_ = 0;
 
     // 나이 합은 부호 있음: 다른 분기가 재생 속도를 맞추면 PTS 보다 먼저 도착(음수)할 수 있다
     std::atomic<std::int64_t> frame_age_sum_ns_{0};

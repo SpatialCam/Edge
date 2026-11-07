@@ -472,9 +472,9 @@ int main() {
         if (ct.pre_sec)  rp.pre_ns  = secToNs(*ct.pre_sec);
         if (ct.post_sec) rp.post_ns = secToNs(*ct.post_sec);
         // 링 window = 클립(PRE + POST) + GOP 1 s + 늦은 이벤트 여유. 트랙 소멸로 닫히는 Loitering ENDED 는
-        // 마지막 관측 시각으로 찍혀 max_missed / (tracker 갱신률) 만큼 늦게 도착한다(MX450 실측 ~5 s).
-        // 갱신률 하한 5 Hz 로 잡아 그만큼을 덮고, 최소 6 s.
-         const double late_sec = std::max(6.0, graph_params.tracker.max_missed / 2.0);
+        // 마지막 관측 시각으로 찍혀 max_missed / (tracker 갱신률) 만큼 늦게 도착한다
+        // (MX450 Debug 갱신률 ~3 Hz 에서 10.7 s 실측). 갱신률 하한 2 Hz 로 잡아 그만큼을 덮고, 최소 6 s.
+        const double late_sec = std::max(6.0, graph_params.tracker.max_missed / 2.0);
         rp.ring.window_ns = rp.pre_ns + rp.post_ns + 1'000'000'000ULL + secToNs(static_cast<float>(late_sec));
         // 바이트 상한 = 설정 비트레이트로 window 를 채우는 양의 2배(키프레임/장면 변화 여유), 최소 16 MiB.
         const double ring_bytes = cfg.clip.bitrate_kbps * 1000.0 / 8.0 * (rp.ring.window_ns / 1e9) * 2.0;
@@ -836,14 +836,48 @@ int main() {
     orchestrator.start();
     yolo_worker.start();
     depth_worker.start();
-    if (!grabber.start()) {
-        spdlog::error("grabber start failed");
-        return 1;
-    }
-    clip_live = grabber.has_clip_branch();
-    if (clip_recorder && !clip_live)
-        spdlog::warn("clip: no clip branch in the running pipeline -> no new clips "
-                     "(clips left in the spool are still uploaded)");
+    // 입력 감시 (SRS REQ-01 예외: 영상 입력이 끊기면 에러 로그 + 5 s 단위 재시작).
+    //   Up       : 프레임이 오는 중. poll 이 Error/Eos/Stalled 면 → 끊김(error 로그 1회) → Down
+    //   Down     : 다음 시도 시각까지 대기
+    //   Starting : start() 성공, 첫 프레임 대기. 프레임이 오면 Up(복구 로그), poll 이 실패를 보면
+    //              그 시도 실패(warn) → Down. PLAYING 은 비동기라 장치 오류가 start() 반환 뒤 bus 로 온다.
+    // 시도 간격은 "시도 시각 + restart_sec" — 실패 원인 판정(stall)에 걸린 시간과 무관하게 5 s 단위.
+    // 기동 시 첫 start 실패도 같은 경로: 부팅 직후 카메라 열거가 늦는 경우를 살린다. 설정 오류
+    // (PIPELINE_STR 오타)는 같은 원인의 warn 이 5 s 마다 반복되어 드러난다.
+    enum class InputState { Up, Down, Starting };
+    using SteadyClock = std::chrono::steady_clock;
+    const auto stall_ns = secToNs(cfg.input.stall_sec);
+    const auto restart_every = std::chrono::duration_cast<SteadyClock::duration>(
+        std::chrono::duration<double>(cfg.input.restart_sec));
+    InputState input_state = InputState::Starting;
+    SteadyClock::time_point input_lost_at = SteadyClock::now();
+    SteadyClock::time_point next_attempt_at = SteadyClock::now() + restart_every;
+    int attempts = 0;                       // 이번 끊김 이후 시도 횟수 (첫 기동 포함)
+    std::uint64_t input_losses = 0, input_restarts = 0;
+    bool first_start = true;
+    const auto statusName = [](capture::FrameGrabber::InputStatus s) {
+        using S = capture::FrameGrabber::InputStatus;
+        return s == S::Error ? "error" : s == S::Eos ? "eos" : s == S::Stalled ? "stalled" : "ok";
+    };
+    // 시도 실패 로그. 기동 직후 첫 실패는 error(입력 없음의 첫 보고), 이후 재시도 실패는 warn.
+    const auto logAttemptFailed = [&](const std::string& why) {
+        const double wait = std::max(0.0, std::chrono::duration<double>(
+                                              next_attempt_at - SteadyClock::now()).count());
+        spdlog::log(first_start && attempts == 1 ? spdlog::level::err : spdlog::level::warn,
+                    "input: start attempt {} failed{} -> retry in {:.1f}s", attempts, why, wait);
+    };
+    // 시도 1회. start() 즉시 실패면 Down 으로 두고 다음 시각을 잡는다.
+    const auto attemptStart = [&] {
+        ++attempts;
+        next_attempt_at = SteadyClock::now() + restart_every;
+        if (grabber.start()) {
+            input_state = InputState::Starting;
+        } else {
+            input_state = InputState::Down;
+            logAttemptFailed("");   // 원인은 grabber 가 error 로 남김(parse / PLAYING 실패)
+        }
+    };
+    attemptStart();
 
     spdlog::info("running.. Ctrl+C to quit");
     // 클립 분기 계측: 실효 비트레이트·패킷 크기·키프레임 간격(= 클립 자르기 정밀도)과
@@ -856,6 +890,52 @@ int main() {
     auto clip_stats_at = std::chrono::steady_clock::now() + kClipStatsEvery;
     while (g_running.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+        // ---- 입력 감시 ----
+        if (input_state == InputState::Down) {
+            if (SteadyClock::now() >= next_attempt_at) attemptStart();
+        } else {
+            const auto chk = grabber.poll(stall_ns);
+            using S = capture::FrameGrabber::InputStatus;
+            if (chk.status == S::Eos && cfg.input_is_file && input_state == InputState::Up) {
+                // 파일 끝 = 입력 완료. 재생을 반복하면 같은 장면이 새 event_id 로 중복된다.
+                spdlog::info("input: end of file -> shutting down");
+                break;
+            }
+            if (chk.status != S::Ok) {
+                grabber.stop();
+                if (input_state == InputState::Up) {
+                    ++input_losses;
+                    input_lost_at = SteadyClock::now();
+                    attempts = 0;
+                    next_attempt_at = input_lost_at + restart_every;
+                    spdlog::error("input lost ({}): {} -> restarting pipeline every {:.0f}s",
+                                  statusName(chk.status), chk.detail, cfg.input.restart_sec);
+                } else {   // Starting: 이번 시도가 실패
+                    logAttemptFailed(std::string(" (") + statusName(chk.status) + "): " + chk.detail);
+                }
+                input_state = InputState::Down;
+            } else if (input_state == InputState::Starting && grabber.has_frame_since_start()) {
+                input_state = InputState::Up;
+                // 실행 중 파이프라인 기준으로 갱신(기본 실패 → fallback 이면 클립 분기 없음)
+                clip_live = grabber.has_clip_branch();
+                if (first_start) {
+                    first_start = false;
+                    if (attempts > 1)
+                        spdlog::info("input: up after {} attempt(s)", attempts);
+                    if (clip_recorder && !clip_live)
+                        spdlog::warn("clip: no clip branch in the running pipeline -> no new clips "
+                                     "(clips left in the spool are still uploaded)");
+                } else {
+                    ++input_restarts;
+                    spdlog::info("input: restored after {} attempt(s), down {:.1f}s",
+                                 attempts, std::chrono::duration<double>(
+                                     SteadyClock::now() - input_lost_at).count());
+                }
+                attempts = 0;
+            }
+        }
+
         if (clip_recorder) {
             // 입력이 끊겨 POST 를 채울 패킷이 안 오는 세션을 있는 만큼으로 마감(stall_timeout).
             clip_recorder->tick(steadyNowNs());
@@ -918,6 +998,8 @@ int main() {
                  event_queue.dropped());
     log_reid("totals");
     log_clip("totals");
+    spdlog::info("input: losses={}, restored={}{}", input_losses, input_restarts,
+                 input_state == InputState::Up ? "" : " (input was down at shutdown)");
     spdlog::info("gallery: profiles={} (dim={})", gallery.size(), gallery.dim());
     // orchestrator.stop() 이후라 갤러리를 만지는 스레드가 없다 → 경합 없이 저장.
     if (gallery_save_enabled) {
