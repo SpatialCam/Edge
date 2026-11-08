@@ -104,10 +104,20 @@ std::set<int> parse_int_csv(const std::string& s) {
     return out;
 }
 
+// 소스 출력이 NVMM 인가: tee 를 NVMM 에 두고 두 분기가 각자 nvvidconv(VIC)로 변환한다.
+bool on_nvmm(const std::string& kind) {
+    return kind == "csi" || kind == "usb_mjpeg";
+}
+
+// v4l2 소스 장치. UVC 카메라는 노드를 2개 만들기도 한다(캡처 + 메타데이터) → 캡처 노드를 지정.
+std::string v4l2_device() {
+    return get_env("VIDEO_DEVICE", "/dev/video0");
+}
+
 // source 엘리먼트만 골라주는 함수
-std::string source_for(const std::string& kind) {
+std::string source_for(const std::string& kind, int w, int h, int fps) {
     if (kind == "webcam_linux") {
-        return "v4l2src device=/dev/video0";
+        return "v4l2src device=" + v4l2_device();
     }
     if (kind == "webcam_mac") {
         return "avfvideosrc device-index=0";
@@ -120,7 +130,18 @@ std::string source_for(const std::string& kind) {
         return "nvarguscamerasrc sensor-id=0";
     }
     if (kind == "usb_jetson") {
-        return "v4l2src device=/dev/video0";
+        return "v4l2src device=" + v4l2_device();
+    }
+    if (kind == "usb_mjpeg") {
+        // Jetson + MJPEG 전용 UVC 카메라. 카메라 모드는 압축 caps 로 고른다(해상도·fps 를 카메라가
+        // 지원해야 함 — 아니면 not-negotiated → 입력 재시작 warn 반복). 디코드는 HW(nvv4l2decoder),
+        // 출력은 NVMM. 실측(Orin Nano, 720p30): CPU 디코드(jpegdec) 대비 CPU 절반, nvjpegdec 는 디코드 실패.
+        // jpegparse: 디코더가 프레임 경계·caps 를 확실히 받도록.
+        std::ostringstream oss;
+        oss << "v4l2src device=" << v4l2_device()
+            << " ! image/jpeg,width=" << w << ",height=" << h << ",framerate=" << fps << "/1"
+            << " ! jpegparse ! nvv4l2decoder mjpeg=1";
+        return oss.str();
     }
     if (kind == "test") {
         // 환경변수로 패턴 선택 (기본값: ball)
@@ -143,6 +164,8 @@ std::string source_for(const std::string& kind) {
 
 // csi 만: tee 앞에 두는 NVMM caps. 두 분기가 같은 NVMM 버퍼를 받아 각자 nvvidconv(VIC)로
 // 변환한다 → 클립 축소도 CPU 가 아니라 VIC 에서. 그 외 소스는 빈 문자열.
+// usb_mjpeg 는 NVMM 이지만 head 없음: 크기·fps 는 이미 image/jpeg caps 가 정했고, 디코더 출력은
+// 카메라의 JPEG 서브샘플링을 따른다(실측 Y42B = 4:2:2) → 여기서 NV12 로 고정하면 협상 실패.
 std::string head_for(const std::string& kind, int w, int h, int fps) {
     if (kind != "csi") return "";
     std::ostringstream oss;
@@ -156,7 +179,7 @@ std::string head_for(const std::string& kind, int w, int h, int fps) {
 std::string infer_branch_for(const std::string& kind, int w, int h) {
     std::ostringstream oss;
 
-    if (kind == "csi") {
+    if (on_nvmm(kind)) {
         // Jetson 전용: NVMM 유지하면서 nvvidconv로 변환
         oss << " ! nvvidconv"
             << " ! video/x-raw,format=BGRx"
@@ -186,7 +209,7 @@ std::string clip_branch_for(const std::string& kind, const PipelineConfig::ClipE
     // 인코더 앞 raw 단계에서 버린다(leaky). 인코딩 뒤 패킷을 버리면 다음 키프레임까지
     // 디코딩이 깨지지만, 인코더 입력 프레임이 빠지면 GOP 는 온전하다(프레임 간격만 벌어짐).
     oss << " t. ! queue max-size-buffers=4 max-size-bytes=0 max-size-time=0 leaky=downstream";
-    if (kind == "csi") {
+    if (on_nvmm(kind)) {
         // VIC 로 축소·변환 후 system memory 로 (x264 는 NVMM 을 못 읽음 — pitch-linear CPU 메모리 필요)
         oss << " ! nvvidconv"
             << " ! video/x-raw,format=I420,width=" << c.width << ",height=" << c.height
@@ -218,8 +241,9 @@ std::string tail_for(const std::string& kind, int w, int h, int fps,
     if (!clip) return head + infer_branch_for(kind, w, h);
     // tee 앞 framerate 고정: 소스 fps 가 유동적이면(videotestsrc, v4l2 웹캠) 클립 분기 videorate 가
     // caps 협상에 참여해 소스 자체를 클립 fps(15)로 고정시킨다 → 추론까지 15 fps 로 떨어짐(실측).
-    // csi 는 head 에 이미 고정, file 은 파일이 정함(강제하면 25 fps 파일 등에서 협상 실패).
-    const std::string pin = (kind == "csi" || kind == "file")
+    // csi 는 head 에 이미 고정, usb_mjpeg 는 image/jpeg caps 에 고정(게다가 NVMM 이라 system-memory
+    // caps 를 끼우면 협상 실패), file 은 파일이 정함(강제하면 25 fps 파일 등에서 협상 실패).
+    const std::string pin = (on_nvmm(kind) || kind == "file")
         ? std::string() : " ! video/x-raw,framerate=" + std::to_string(fps) + "/1";
     // 추론 분기 queue 는 non-leaky: 파일 소스(sync=true)는 appsink 가 블로킹해 재생 속도를
     // 맞추는데, leaky 면 디코딩이 실시간보다 빨라져 클립 분기에 과속 프레임이 들어간다.
@@ -378,7 +402,7 @@ PipelineConfig PipelineConfig::from_env() {
     // 2순위: VIDEO_SOURCE로 조립
     std::string kind = get_env("VIDEO_SOURCE", "test");
     cfg.input_is_file = (kind == "file");
-    const std::string src = source_for(kind);
+    const std::string src = source_for(kind, cfg.width, cfg.height, cfg.fps);
     const std::string no_clip = src + tail_for(kind, cfg.width, cfg.height, cfg.fps, nullptr);
     if (c.enabled) {
         cfg.pipeline_str = src + tail_for(kind, cfg.width, cfg.height, cfg.fps, &c);
