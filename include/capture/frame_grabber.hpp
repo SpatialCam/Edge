@@ -74,7 +74,27 @@ public:
     };
     AgeStats take_age_stats();
 
+    /**
+     * MJPEG 프레임 가드 (usb_mjpeg). 파이프라인에 `identity name=mjpeg_guard` 가 있으면 start() 가
+     * 그 sink 패드에 buffer probe 를 건다 → 디코더 앞에서 JPEG SOF 를 읽어
+     *   SOF 없음(깨진 프레임) 또는 크기 ≠ 패드 caps(image/jpeg width/height) 이면 DROP.
+     * 카메라가 시작 프레임에서 caps 를 어기면(이전 모드 1080p, 깨진 JPEG) nvv4l2decoder 가 잘못된
+     * 크기로 출력 표면을 잡아 NVMM 이 샌다 [실측-Jetson A7C II] — 장치 설정과 무관한 방어선.
+     * 이름으로 찾으므로 PIPELINE_STR 사용자도 같은 identity 를 넣으면 가드가 걸린다.
+     * 카운터는 start() 마다 0 으로. 값은 streaming thread 가 쓰고 아무 스레드에서나 읽는다.
+     */
+    struct GuardStats {
+        bool installed = false;
+        std::uint64_t passed = 0;
+        std::uint64_t dropped_no_sof = 0;     // SOI 없음 / SOF 없음 / 잘린 헤더
+        std::uint64_t dropped_size = 0;       // SOF 크기 ≠ caps
+    };
+    GuardStats guard_stats() const;
+
 private:
+    static GstPadProbeReturn on_guard_probe(GstPad* pad, GstPadProbeInfo* info, gpointer user_data);
+    void install_guard();
+    void log_guard_summary(const char* when) const;
     static GstFlowReturn on_new_sample(GstAppSink* sink, gpointer user_data);
     static GstFlowReturn on_new_packet(GstAppSink* sink, gpointer user_data);
     bool launch(const std::string& desc);
@@ -103,6 +123,15 @@ private:
     std::atomic<std::uint64_t> frame_age_n_{0};
     std::atomic<std::int64_t> packet_age_sum_ns_{0};
     std::atomic<std::uint64_t> packet_age_n_{0};
+
+    // MJPEG 가드. installed 는 start()(메인 스레드)에서만 바뀐다 — probe 가 걸리기 전.
+    bool guard_installed_ = false;
+    std::atomic<std::uint64_t> guard_passed_{0};
+    std::atomic<std::uint64_t> guard_no_sof_{0};
+    std::atomic<std::uint64_t> guard_size_{0};
+    // 마지막으로 버린 크기 불일치 프레임의 SOF 크기 / 그때의 기대 크기 (로그용, 정확한 동기화 불필요)
+    std::atomic<int> guard_bad_w_{0}, guard_bad_h_{0}, guard_exp_w_{0}, guard_exp_h_{0};
+    std::atomic<bool> guard_mid_warned_{false};   // 첫 통과 이후 drop 은 run 당 warn 1회
 };
 
 } // namespace edge::capture

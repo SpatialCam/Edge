@@ -198,6 +198,16 @@ add_executable(clip_check
 target_include_directories(clip_check PRIVATE include ${GST_INCLUDE_DIRS} ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(clip_check PRIVATE ${GST_LIBRARIES} ${OpenCV_LIBS} spdlog::spdlog pthread)
 
+# MJPEG 프레임 가드 자가 검증: JPEG 파일 주입(깨진/1080p/720p) → FrameGrabber → drop 개수. 카메라·Jetson 불필요
+# (HW 디코더 대신 jpegdec). gst-plugins-good(multifilesrc, jpegdec) + -bad(jpegparse) 필요.
+add_executable(mjpeg_guard_check
+    tools/mjpeg_guard_check/mjpeg_guard_check.cpp
+    src/config/pipeline_config.cpp
+    src/capture/frame_grabber.cpp
+)
+target_include_directories(mjpeg_guard_check PRIVATE include ${GST_INCLUDE_DIRS} ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(mjpeg_guard_check PRIVATE ${GST_LIBRARIES} ${OpenCV_LIBS} spdlog::spdlog pthread)
+
 if(USE_GRPC)
     # 생성 헤더는 빌드 디렉터리에 있으므로 include path 추가
     target_include_directories(edge_capture PRIVATE ${PROTO_GEN_DIR})
@@ -273,6 +283,6 @@ endif()
 if(USE_CUDA)
     message(STATUS "  CUDA arch:       ${CMAKE_CUDA_ARCHITECTURES}")
     message(STATUS "  TensorRT lib:    ${TRT_NVINFER}")
-    message(STATUS "  TensorRT inc:    ${TRT_INCLUDE_DIR}")
+    message(STATUS "  TefensorRT inc:    ${TRT_INCLUDE_DIR}")
 endif()
 message(STATUS "================================")

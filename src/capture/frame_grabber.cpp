@@ -1,4 +1,5 @@
 #include "capture/frame_grabber.hpp"
+#include "capture/jpeg_sof.hpp"
 #include "common/frame_handle.hpp"
 
 #include <spdlog/spdlog.h>
@@ -62,6 +63,9 @@ bool FrameGrabber::start() {
     }
     if (!ok) return false;
 
+    // PLAYING 전에 건다: 첫 프레임(가장 caps 를 어기기 쉬운 프레임)부터 검사해야 한다
+    install_guard();
+
     g_signal_connect(appsink_, "new-sample",
                      G_CALLBACK(&FrameGrabber::on_new_sample), this);
     if (clipsink_) {
@@ -105,12 +109,112 @@ void FrameGrabber::stop() {
     if (pipeline_) {
         // NULL 상태 전이가 끝나면 streaming thread 가 멈춰 콜백이 더 오지 않는다
         gst_element_set_state(pipeline_, GST_STATE_NULL);
+        // streaming thread 가 멈춘 뒤라 카운터가 확정값. probe 는 pipeline 과 함께 사라진다.
+        if (guard_installed_) log_guard_summary("at stop");
         if (clipsink_) { gst_object_unref(clipsink_); clipsink_ = nullptr; }
         if (appsink_)  { gst_object_unref(appsink_);  appsink_  = nullptr; }
         if (bus_)      { gst_object_unref(bus_);      bus_      = nullptr; }
         gst_object_unref(pipeline_);
         pipeline_ = nullptr;
+        guard_installed_ = false;
     }
+}
+
+void FrameGrabber::install_guard() {
+    // 카운터는 run 단위: 재시작마다 "이번 시작에서 몇 장 버렸나"를 따로 본다
+    guard_passed_ = 0;
+    guard_no_sof_ = 0;
+    guard_size_ = 0;
+    guard_mid_warned_ = false;
+    guard_installed_ = false;
+
+    GstElement* g = gst_bin_get_by_name(GST_BIN(pipeline_), "mjpeg_guard");
+    if (!g) return;   // MJPEG 소스가 아님 — 가드 없음이 정상
+    GstPad* pad = gst_element_get_static_pad(g, "sink");
+    if (pad) {
+        // BUFFER 만: caps/segment 이벤트는 그대로 통과. v4l2src 는 버퍼를 한 장씩 push 한다(리스트 아님).
+        gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, &FrameGrabber::on_guard_probe, this, nullptr);
+        gst_object_unref(pad);
+        guard_installed_ = true;
+        spdlog::info("gst: mjpeg guard on (drop frames with no SOF or SOF size != caps)");
+    } else {
+        spdlog::warn("gst: 'mjpeg_guard' has no sink pad -> guard off");
+    }
+    gst_object_unref(g);
+}
+
+GstPadProbeReturn FrameGrabber::on_guard_probe(GstPad* pad, GstPadProbeInfo* info, gpointer user_data) {
+    auto* self = static_cast<FrameGrabber*>(user_data);
+    GstBuffer* buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    if (!buf) return GST_PAD_PROBE_OK;
+
+    // 기대 크기 = 이 패드에 협상된 image/jpeg caps. sticky caps 의 ref 만 얻는 것이라 프레임당 비용 미미.
+    // caps 에 크기가 없으면(사용자 PIPELINE_STR 이 크기를 안 박은 경우) SOF 유무만 본다.
+    int exp_w = 0, exp_h = 0;
+    if (GstCaps* caps = gst_pad_get_current_caps(pad)) {
+        if (const GstStructure* s = gst_caps_get_structure(caps, 0)) {
+            gst_structure_get_int(s, "width", &exp_w);
+            gst_structure_get_int(s, "height", &exp_h);
+        }
+        gst_caps_unref(caps);
+    }
+
+    // 헤더만 보면 되지만 v4l2src MJPEG 버퍼는 system memory(mmap) → map 은 복사 없음
+    JpegSof sof;
+    GstMapInfo map;
+    if (gst_buffer_map(buf, &map, GST_MAP_READ)) {
+        sof = probe_jpeg_sof(map.data, map.size);
+        gst_buffer_unmap(buf, &map);
+    }
+
+    const bool no_sof = sof.status != JpegSof::Status::Ok;
+    const bool bad_size = !no_sof && exp_w > 0 && exp_h > 0 &&
+                          (sof.width != exp_w || sof.height != exp_h);
+    if (!no_sof && !bad_size) {
+        // 첫 통과 프레임: 이번 시작에서 버린 게 있으면 한 줄로 보고
+        if (self->guard_passed_.fetch_add(1, std::memory_order_relaxed) == 0)
+            self->log_guard_summary("at stream start");
+        return GST_PAD_PROBE_OK;
+    }
+
+    if (no_sof) {
+        ++self->guard_no_sof_;
+    } else {
+        ++self->guard_size_;
+        self->guard_bad_w_ = sof.width;  self->guard_bad_h_ = sof.height;
+        self->guard_exp_w_ = exp_w;      self->guard_exp_h_ = exp_h;
+    }
+    // 통과 이후 drop = 시작 결함이 아닌 스트림 중간 손상(케이블/전원 등). 반복되면 로그 폭주 → run 당 1회
+    if (self->guard_passed_.load(std::memory_order_relaxed) > 0 &&
+        !self->guard_mid_warned_.exchange(true)) {
+        if (no_sof)
+            spdlog::warn("mjpeg guard: mid-stream frame without SOF dropped (further drops counted, logged at stop)");
+        else
+            spdlog::warn("mjpeg guard: mid-stream frame {}x{} != caps {}x{} dropped "
+                         "(further drops counted, logged at stop)", sof.width, sof.height, exp_w, exp_h);
+    }
+    // DROP: 버퍼를 unref → v4l2src 풀로 돌아간다. 디코더는 이 프레임을 보지 않는다.
+    return GST_PAD_PROBE_DROP;
+}
+
+void FrameGrabber::log_guard_summary(const char* when) const {
+    const std::uint64_t ns = guard_no_sof_.load(), sz = guard_size_.load();
+    if (ns + sz == 0) return;
+    std::string detail = "no SOF " + std::to_string(ns) + ", size mismatch " + std::to_string(sz);
+    if (sz > 0)
+        detail += " (last " + std::to_string(guard_bad_w_.load()) + "x" + std::to_string(guard_bad_h_.load())
+                + ", expected " + std::to_string(guard_exp_w_.load()) + "x" + std::to_string(guard_exp_h_.load()) + ")";
+    spdlog::info("mjpeg guard: dropped {} frame(s) {}: {}; passed {}", ns + sz, when, detail,
+                 guard_passed_.load());
+}
+
+FrameGrabber::GuardStats FrameGrabber::guard_stats() const {
+    GuardStats s;
+    s.installed = guard_installed_;
+    s.passed = guard_passed_.load();
+    s.dropped_no_sof = guard_no_sof_.load();
+    s.dropped_size = guard_size_.load();
+    return s;
 }
 
 std::optional<std::uint64_t> FrameGrabber::ptsToSteadyNs(GstSample* sample,

@@ -137,9 +137,15 @@ std::string source_for(const std::string& kind, int w, int h, int fps) {
         // 지원해야 함 — 아니면 not-negotiated → 입력 재시작 warn 반복). 디코드는 HW(nvv4l2decoder),
         // 출력은 NVMM. 실측(Orin Nano, 720p30): CPU 디코드(jpegdec) 대비 CPU 절반, nvjpegdec 는 디코드 실패.
         // jpegparse: 디코더가 프레임 경계·caps 를 확실히 받도록.
+        // identity name=mjpeg_guard: FrameGrabber 가 여기 sink 패드에 probe 를 걸어 SOF 없음/크기≠caps
+        // 프레임을 버린다. 카메라가 시작 1~2장을 이전 모드(1080p)나 깨진 JPEG 로 보내면 디코더가 잘못된
+        // 표면 크기로 고정돼 NVMM 이 샌다 [실측-Jetson A7C II]. jpegparse 앞이어야 한다 — 뒤면
+        // jpegparse 가 1080p SOF 를 보고 caps 를 바꿔 내보낸다(재협상). caps 고정(안 B)은 1080p 1장에
+        // not-negotiated → 재시작 루프라 기각, jpegdec(안 C)는 CPU 2배라 기각.
         std::ostringstream oss;
         oss << "v4l2src device=" << v4l2_device()
             << " ! image/jpeg,width=" << w << ",height=" << h << ",framerate=" << fps << "/1"
+            << " ! identity name=mjpeg_guard silent=true"
             << " ! jpegparse ! nvv4l2decoder mjpeg=1";
         return oss.str();
     }
