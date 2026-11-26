@@ -393,6 +393,13 @@ namespace edge::graph {
         return event_classes_.empty() || event_classes_.count(class_id) > 0;
     }
 
+    SpatioTemporalGraph::ExportedIdentity SpatioTemporalGraph::exportedIdentity(const Track& t) const {
+        // Re-ID 비대상 클래스로 관측된 프레임이면 빈 값 (proto: "비대상 클래스면 빈 값").
+        // YOLO 클래스 흔들림(사람 → 개)에 사람 프로필이 개 박스로 나가던 것 [실측-MX450 dog1 e2e].
+        if (reid_policy_.classes.count(t.class_id) == 0) return {};
+        return {t.profile_id, t.state == TrackState::ResolvedKnown};
+    }
+
     SpatioTemporalGraph::ScenePtr SpatioTemporalGraph::snapshotScene() const {
         auto scene = std::make_shared<std::vector<SceneObject>>();
         if (scene_max_objects_ == 0) return scene;  // present 끔 — 빈 장면
@@ -402,12 +409,8 @@ namespace edge::graph {
             if (t.missed_frames > 0) continue;
             if (!isSettleClass(t.class_id)) continue;   // 가구 등 정적 객체 제외
             if (t.hits < scene_min_hits_) continue;     // 1~2 프레임 오검출 깜빡임
-            // 정체성은 Re-ID 대상 클래스일 때만 (proto 계약: 비대상 클래스면 빈 값). Track.class_id 는 최근
-            // 관측값이라 YOLO 클래스가 흔들리면(사람 → 개) 사람 프로필이 개 박스에 붙어 나간다 [실측-MX450 e2e].
-            const bool id_class = reid_policy_.classes.count(t.class_id) > 0;
-            const bool known = id_class && t.state == TrackState::ResolvedKnown;
-            scene->push_back(SceneObject{t.track_id, t.class_id, t.box,
-                                         id_class ? t.profile_id : std::string(), known});
+            ExportedIdentity id = exportedIdentity(t);   // 주체와 같은 규칙
+            scene->push_back(SceneObject{t.track_id, t.class_id, t.box, std::move(id.profile_id), id.known});
         }
         // 결정적 순서(unordered_map 순회 순서를 서버에 흘리지 않음) + 상한에 걸릴 때 검색에 쓸모 있는
         // 대상부터 남기기: 등록 프로필 → unknown-N → 미해석, 같은 묶음 안에서 track_id 오름차순.
@@ -471,24 +474,25 @@ namespace edge::graph {
                 if (r.loitering && !chosen) chosen = std::move(r.loitering);
                 loiter_end = std::move(r.loiter_end);
             }
-            const bool known = trk.state == TrackState::ResolvedKnown;
+            // 내보내는 정체성: 동반(SceneObject)과 같은 규칙 — 이번 프레임 클래스가 Re-ID 대상일 때만
+            const ExportedIdentity ident = exportedIdentity(trk);
             // Ended 를 먼저: 같은 프레임 이벤트가 있으면 "체류 종료 → 다음 일" 순서가 시간과 맞다.
             if (loiter_end) {
-                loiter_end->profile_id = trk.profile_id;
-                loiter_end->profile_known = known;
+                loiter_end->profile_id = ident.profile_id;
+                loiter_end->profile_known = ident.known;
                 loiter_end->present = companions(scene, id);
                 out.push_back(std::move(*loiter_end));
             }
             if (chosen) {
-                chosen->profile_id = trk.profile_id;
-                chosen->profile_known = known;
+                chosen->profile_id = ident.profile_id;
+                chosen->profile_known = ident.known;
                 chosen->present = companions(scene, id);
                 out.push_back(std::move(*chosen));
             }
 
-            // 마지막 관측 (트랙 소멸 시 ExitedFrame 의 B)
-            ss.profile_id = trk.profile_id;
-            ss.profile_known = known;
+            // 마지막 관측 (트랙 소멸 시 ExitedFrame 의 B). 정체성도 같은 시점·같은 규칙(내보낼 값)
+            ss.profile_id = ident.profile_id;
+            ss.profile_known = ident.known;
             ss.last_scene = scene;
             ss.last_box = trk.box;
             ss.last_seen_ns = ts_ns;

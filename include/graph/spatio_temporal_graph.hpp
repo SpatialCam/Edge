@@ -94,6 +94,7 @@ namespace edge::graph {
         std::variant<LoiteringData, FallData, TransitData, UnknownData> payload;
 
         // 정체성 (R4). 트랙이 Re-ID 해석되기 전(샘플 S 장 누적 전) 이벤트는 빈 값.
+        // 이벤트 프레임에서 Re-ID 비대상 클래스로 관측된 트랙(YOLO 클래스 흔들림)도 빈 값 — SceneObject 와 같은 규칙.
         std::string profile_id;
         bool profile_known = false;    // true = 사용자 등록 프로필
 
@@ -434,6 +435,16 @@ namespace edge::graph {
         std::optional<TransitData> makeTransit(const Loc& a, const Loc& b,
                                                TransitEnd end) const;
         bool isSettleClass(int class_id) const;
+
+        // 내보내는 정체성 — 주체(Event.profile_*)와 동반(SceneObject.profile_*)이 같은 규칙을 쓴다
+        // (proto: 두 필드는 같은 의미). 그 프레임에 Re-ID 대상 클래스로 관측됐을 때만 실린다.
+        // Track.class_id 는 최근 관측값이라 YOLO 가 사람을 개로 흔들면 사람 프로필이 개 박스에 붙는다.
+        // Track 의 정체성 자체는 지우지 않는다 → 사람으로 돌아오면 다시 실린다. 내부 판단(상호 배제)은 Track 값.
+        struct ExportedIdentity {
+            std::string profile_id;
+            bool known = false;
+        };
+        ExportedIdentity exportedIdentity(const Track& t) const;
 
         // 이번 프레임 장면: 관측된(missed=0) event_classes 트랙 중 hits ≥ scene_min_hits, 정렬.
         // 상한·주체 제외는 이벤트별로 companions() 에서 (주체가 장면 안에 있으면 상한 1칸을 먹지 않게).

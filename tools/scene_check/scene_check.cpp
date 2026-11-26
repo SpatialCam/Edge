@@ -7,10 +7,14 @@
 //   1) 동반 대상 포함 + 정렬(등록 → unknown-N → 미해석, 같은 묶음은 track_id 오름차순) + 주체 제외
 //   2) ghost(이번 프레임 미매칭) 제외, 3) 클래스 필터(가구 제외, 반려동물 포함), 4) 최소 hits
 //   5) 상한(scene_max_objects), 0 = 끔
-//   6) 트랙 소멸 후 판정(Loitering Ended / Transit ExitedFrame / 관측 단절 Ended)은 마지막 관측 시점 장면
+//   6) 장면 시점: 움직이는 동반자 B 의 box 로 "정확히 어느 프레임인지" 확인
+//      a/b/c) 트랙 소멸 후 판정(Loitering Ended / Transit ExitedFrame / 관측 단절 Ended) = 정확히 마지막 관측 L
+//             (L-1 까지만 보인 대상은 빠짐), d) 주체가 몇 프레임 놓쳤다 재관측된 뒤 소멸 = 재관측 프레임,
+//      e) 관측 중 판정(leave hysteresis Ended, Transit Settled) = 판정 프레임
 //   7) UnknownDetected 는 present 비움, describe()(semantic_tag) 는 present 와 무관
 //   8) (USE_GRPC) toDto/encode → EventDTO 파싱 round-trip
-//   9) YOLO 클래스 흔들림(person → dog): Re-ID 비대상 클래스면 profile 빈 값 (proto 계약)
+//   9) YOLO 클래스 흔들림(person → dog → person): 주체와 동반이 같은 정체성 규칙
+//      (Re-ID 비대상 클래스로 관측된 프레임이면 빈 값, 사람으로 돌아오면 다시 실림)
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -263,119 +267,189 @@ namespace {
         }
     }
 
-    // ================= 6a: Loitering Ended (트랙 소멸) — 마지막 관측 시점 장면 =================
-    //
-    // A, B 정지 → 둘 다 Loitering Started. 프레임 L 이 A·B 의 마지막 관측. 그 뒤 C 등장.
-    // A 는 max_missed(3) 초과 후 소멸 → Ended. 그 시점 화면엔 C(hits≥3)만 있지만 present 는 {B} 여야 한다.
-    void testLoiterEnded() {
-        std::printf("[6a] Loitering Ended after track loss uses last-observation scene\n");
-        auto p = baseParams();
-        p.loiter_dwell_sec = 0.5f;
-        graph::SpatioTemporalGraph g(kW, kH, p);   // Re-ID 없음 → 전부 미해석
+    // ================= 6~9 공통: 움직이는 동반자 B =================
+    // B 는 프레임 i 에서 x = 600 + 2i (2px 씩 이동, IoU 유지). 이벤트 present 에 실린 B 의 box 로
+    // "정확히 어느 프레임의 장면인지"를 알 수 있다 → L-1 이나 소멸 판정 프레임의 장면을 쓰면 box 가 달라 잡힌다.
+    constexpr int kBx0 = 600, kBy = 100;
+    int frameIndex(std::uint64_t ts) { return static_cast<int>(ts / kStep) - 1; }   // ts = (i+1)·kStep
+    cv::Rect boxB(int i) { return cv::Rect(kBx0 + 2 * i, kBy, 100, 250); }
+    inference::Detection detB(int i) {
+        const cv::Rect r = boxB(i);
+        return det(r.x, r.y, r.width, r.height);
+    }
 
-        std::vector<Event> all;
-        std::uint64_t ts = kStep, last_ts = 0;
-        int a = -1, b = -1, c = -1;
-        for (int i = 0; i < 10; ++i) {
-            std::vector<inference::Detection> d{det(100, 100, 100, 250), det(600, 100, 100, 250)};
-            for (auto& e : g.update(d, ts)) all.push_back(std::move(e));
-            a = d[0].track_id; b = d[1].track_id; last_ts = ts;
-            ts += kStep;
-        }
-        for (int i = 0; i < 6; ++i) {   // A·B 사라짐, C 등장
-            std::vector<inference::Detection> d{det(900, 100, 100, 250)};
-            for (auto& e : g.update(d, ts)) all.push_back(std::move(e));
-            c = d[0].track_id;
-            ts += kStep;
-        }
-
-        const Event* started = nullptr;
-        const Event* ended = nullptr;
-        for (const auto& e : all) {
-            if (e.type != EventType::Loitering || e.track_id != a) continue;
-            const auto& ld = std::get<graph::LoiteringData>(e.payload);
-            (ld.phase == graph::LoiterPhase::Started ? started : ended) = &e;
-        }
-        CHECK(started && ids(started->present) == std::vector<int>{b}, "A Started present=%s want=[%d]",
-              started ? str(ids(started->present)).c_str() : "-", b);
-        CHECK(ended != nullptr, "no Loitering Ended for A");
-        if (ended) {
-            CHECK(ended->timestamp_ns == last_ts, "Ended ts=%llu want last obs %llu",
-                  (unsigned long long)ended->timestamp_ns, (unsigned long long)last_ts);
-            CHECK(ids(ended->present) == std::vector<int>{b}, "A Ended present=%s want=[%d] (C=%d must not appear)",
-                  str(ids(ended->present)).c_str(), b, c);
-            if (!ended->present.empty())
-                CHECK(ended->present[0].box == cv::Rect(600, 100, 100, 250), "B box at last observation");
+    // present 가 정확히 {B} 이고 B 의 box 가 frame_idx 프레임의 box 인지
+    void checkBAt(const Event* e, int b, int frame_idx, const char* what) {
+        CHECK(e != nullptr, "%s: event missing", what);
+        if (!e) return;
+        CHECK(ids(e->present) == std::vector<int>{b}, "%s: present=%s want=[%d]", what,
+              str(ids(e->present)).c_str(), b);
+        if (e->present.size() == 1) {
+            const cv::Rect got = e->present[0].box;
+            CHECK(got == boxB(frame_idx), "%s: B box is frame %d, want frame %d", what,
+                  (got.x - kBx0) / 2, frame_idx);
         }
     }
 
-    // ================= 6b: Transit ExitedFrame — 마지막 관측 시점 장면 =================
-    // A: x=640 에 정착(입장 구간) → 왼쪽으로 걸어 경계(x≈0)에서 사라짐. B 는 A 의 마지막 관측까지 정지,
-    // 이후 B 사라지고 C 등장. ExitedFrame present = {B}.
+    const Event* findLoiter(const std::vector<Event>& evs, int track_id, graph::LoiterPhase ph) {
+        for (const auto& e : evs)
+            if (e.type == EventType::Loitering && e.track_id == track_id &&
+                std::get<graph::LoiteringData>(e.payload).phase == ph) return &e;
+        return nullptr;
+    }
+
+    // ================= 6a: Loitering Ended (트랙 소멸) — 정확히 마지막 관측 프레임 L =================
+    // A 정지 → Started. L = A 의 마지막 관측. D 는 L-1 까지만 보임 → L 장면엔 없다(missed).
+    // 소멸 판정 시점(L + max_missed + 1)의 화면엔 B(다른 box)와 C 가 있지만 present 는 L 의 B 하나.
+    void testLoiterEnded() {
+        std::printf("[6a] Loitering Ended after track loss = scene at exactly the last observation\n");
+        auto p = baseParams();
+        p.loiter_dwell_sec = 0.5f;
+        graph::SpatioTemporalGraph g(kW, kH, p);
+        std::vector<Event> all;
+        const int L = 9;
+        int a = -1, b = -1, dd = -1;
+        for (int i = 0; i < 16; ++i) {
+            std::vector<inference::Detection> d;
+            if (i <= L) d.push_back(det(100, 100, 100, 250));     // A
+            d.push_back(detB(i));                                  // B (계속 보임)
+            if (i < L) d.push_back(det(900, 400, 100, 250));      // D: L-1 까지
+            if (i > L) d.push_back(det(1100, 400, 100, 250));     // C: L 이후 등장
+            for (auto& e : g.update(d, (i + 1) * kStep)) all.push_back(std::move(e));
+            if (i <= L) a = d[0].track_id;
+            b = d[i <= L ? 1 : 0].track_id;
+            if (i < L) dd = d[2].track_id;
+        }
+        const Event* st = findLoiter(all, a, graph::LoiterPhase::Started);
+        CHECK(st != nullptr, "A Started missing");
+        if (st) {   // Started 는 관측 중 판정 → 그 프레임 장면 (D 도 아직 보임)
+            std::vector<int> want{b, dd};
+            std::sort(want.begin(), want.end());
+            CHECK(ids(st->present) == want, "A Started present=%s want=%s",
+                  str(ids(st->present)).c_str(), str(want).c_str());
+        }
+        const Event* en = findLoiter(all, a, graph::LoiterPhase::Ended);
+        checkBAt(en, b, L, "6a Ended");
+        if (en) CHECK(frameIndex(en->timestamp_ns) == L, "6a Ended ts frame=%d want %d",
+                      frameIndex(en->timestamp_ns), L);
+    }
+
+    // ================= 6b: Transit ExitedFrame — 정확히 마지막 관측 프레임 L =================
+    // A: x=640 에 정착(입장 구간) → 40px 씩 왼쪽 경계(x=0)까지 → L 다음부터 사라짐.
     void testExitedFrame() {
-        std::printf("[6b] Transit ExitedFrame uses last-observation scene\n");
+        std::printf("[6b] Transit ExitedFrame = scene at exactly the last observation\n");
         auto p = baseParams();
         graph::SpatioTemporalGraph g(kW, kH, p);
-
         std::vector<Event> all;
-        std::uint64_t ts = kStep, last_ts = 0;
-        int a = -1, b = -1;
-        int ax = 640;
-        auto frameAB = [&]() {
-            std::vector<inference::Detection> d{det(ax, 300, 100, 250), det(1000, 100, 100, 250)};
-            for (auto& e : g.update(d, ts)) all.push_back(std::move(e));
-            a = d[0].track_id; b = d[1].track_id; last_ts = ts;
-            ts += kStep;
-        };
-        for (int i = 0; i < 6; ++i) frameAB();          // 정착
-        while (ax > 0) { ax = std::max(0, ax - 40); frameAB(); }   // 경계까지 이동
-        for (int i = 0; i < 6; ++i) {
-            std::vector<inference::Detection> d{det(500, 100, 100, 250)};   // C
-            for (auto& e : g.update(d, ts)) all.push_back(std::move(e));
-            ts += kStep;
+        int a = -1, b = -1, L = -1, ax = 640;
+        for (int i = 0; L < 0 || i <= L + 6; ++i) {
+            const bool a_vis = L < 0;
+            if (a_vis && i >= 6) ax = std::max(0, ax - 40);
+            std::vector<inference::Detection> d;
+            if (a_vis) d.push_back(det(ax, 400, 100, 250));        // A (B 와 y 가 겹치지 않음)
+            d.push_back(detB(i));
+            for (auto& e : g.update(d, (i + 1) * kStep)) all.push_back(std::move(e));
+            if (a_vis) {
+                a = d[0].track_id;
+                b = d[1].track_id;
+                if (ax == 0) L = i;
+            }
         }
-
         const Event* ex = nullptr;
         for (const auto& e : all)
             if (e.type == EventType::Transit && e.track_id == a &&
                 std::get<graph::TransitData>(e.payload).end == graph::TransitEnd::ExitedFrame) ex = &e;
-        CHECK(ex != nullptr, "no Transit ExitedFrame for A");
-        if (ex) {
-            CHECK(ex->timestamp_ns == last_ts, "ExitedFrame ts != last observation");
-            CHECK(ids(ex->present) == std::vector<int>{b}, "ExitedFrame present=%s want=[%d]",
-                  str(ids(ex->present)).c_str(), b);
-        }
+        checkBAt(ex, b, L, "6b ExitedFrame");
+        if (ex) CHECK(frameIndex(ex->timestamp_ns) == L, "6b ts frame=%d want %d",
+                      frameIndex(ex->timestamp_ns), L);
     }
 
-    // ================= 6c: endObservation (관측 단절 Ended) =================
+    // ================= 6c: endObservation (관측 단절 Ended) — 정확히 마지막 update 프레임 L =================
     void testEndObservation() {
-        std::printf("[6c] endObservation Ended uses last-observation scene\n");
+        std::printf("[6c] endObservation Ended = scene at exactly the last observation\n");
         auto p = baseParams();
         p.loiter_dwell_sec = 0.5f;
         graph::SpatioTemporalGraph g(kW, kH, p);
-        std::uint64_t ts = kStep;
+        const int L = 9;
         int a = -1, b = -1;
-        for (int i = 0; i < 10; ++i) {
-            std::vector<inference::Detection> d{det(100, 100, 100, 250), det(600, 100, 100, 250)};
-            g.update(d, ts);
-            a = d[0].track_id; b = d[1].track_id;
-            ts += kStep;
+        for (int i = 0; i <= L; ++i) {
+            std::vector<inference::Detection> d{det(100, 100, 100, 250), detB(i)};
+            if (i < L) d.push_back(det(900, 400, 100, 250));      // L-1 까지만
+            g.update(d, (i + 1) * kStep);
+            a = d[0].track_id;
+            b = d[1].track_id;
         }
         const auto ended = g.endObservation();
         const Event* ea = find(ended, EventType::Loitering, a);
-        CHECK(ea != nullptr, "no observation-cut Ended for A");
-        if (ea) {
-            CHECK(std::get<graph::LoiteringData>(ea->payload).observation_cut, "observation_cut flag");
-            CHECK(ids(ea->present) == std::vector<int>{b}, "cut Ended present=%s want=[%d]",
-                  str(ids(ea->present)).c_str(), b);
-        }
+        checkBAt(ea, b, L, "6c cut Ended");
+        if (ea) CHECK(std::get<graph::LoiteringData>(ea->payload).observation_cut, "observation_cut flag");
     }
 
-    // ================= 9: 클래스 흔들림 — Re-ID 비대상 클래스면 profile 빈 값 =================
-    // X: person 으로 등장해 unknown-N 으로 해석된 뒤 YOLO 클래스가 dog 로 바뀜(같은 박스).
-    // Y: person 정지 → Loitering Started. Y 의 present 에 X 는 class 16, profile 빈 값이어야 한다.
+    // ================= 6d: 주체 미검출 후 재관측 → 소멸: 재관측 프레임으로 last_scene 갱신 =================
+    // A 정지 → Started → 프레임 8·9 미검출(missed ≤ max_missed, 트랙 유지) → 10 재관측(= L) → 소멸.
+    // F 는 7 까지만 보임. 재관측에서 갱신되지 않으면 F 와 7 프레임의 B 가 실린다.
+    void testReobserved() {
+        std::printf("[6d] subject missed 2 frames, re-observed, then lost -> scene at re-observation\n");
+        auto p = baseParams();
+        p.loiter_dwell_sec = 0.5f;
+        graph::SpatioTemporalGraph g(kW, kH, p);
+        std::vector<Event> all;
+        const int L = 10;
+        int a = -1, b = -1;
+        for (int i = 0; i < 18; ++i) {
+            const bool a_vis = i <= 7 || i == L;
+            std::vector<inference::Detection> d;
+            if (a_vis) d.push_back(det(100, 100, 100, 250));      // A
+            d.push_back(detB(i));
+            if (i <= 7) d.push_back(det(900, 400, 100, 250));     // F
+            for (auto& e : g.update(d, (i + 1) * kStep)) all.push_back(std::move(e));
+            if (a_vis) a = d[0].track_id;
+            b = d[a_vis ? 1 : 0].track_id;
+        }
+        const Event* en = findLoiter(all, a, graph::LoiterPhase::Ended);
+        checkBAt(en, b, L, "6d Ended");
+        if (en) CHECK(frameIndex(en->timestamp_ns) == L, "6d Ended ts frame=%d want %d",
+                      frameIndex(en->timestamp_ns), L);
+    }
+
+    // ================= 6e: 관측 중 판정 — leave hysteresis Ended, Transit Settled =================
+    // A: x=100 정지(0..9, Started) → 20px/프레임으로 x=400 까지(10..24) → 정지(25..44).
+    // 반경 밖 loiter_leave_sec 지속 → Loitering Ended(떠남), 새 위치 정착 → Transit Settled.
+    // 둘 다 관측 중 판정 → 그 판정 프레임의 장면.
+    void testLeaveAndSettle() {
+        std::printf("[6e] leave-hysteresis Ended and Transit Settled = decision-frame scene\n");
+        auto p = baseParams();
+        p.loiter_dwell_sec = 0.5f;
+        graph::SpatioTemporalGraph g(kW, kH, p);
+        std::vector<Event> all;
+        int a = -1, b = -1;
+        for (int i = 0; i < 45; ++i) {
+            const int ax = i < 10 ? 100 : std::min(400, 100 + 20 * (i - 9));
+            std::vector<inference::Detection> d{det(ax, 100, 100, 250), detB(i)};
+            for (auto& e : g.update(d, (i + 1) * kStep)) all.push_back(std::move(e));
+            a = d[0].track_id;
+            b = d[1].track_id;
+        }
+        const Event* leave = findLoiter(all, a, graph::LoiterPhase::Ended);
+        CHECK(leave != nullptr, "6e: no leave Ended");
+        if (leave) {
+            CHECK(!std::get<graph::LoiteringData>(leave->payload).observation_cut, "6e: not a leave Ended");
+            checkBAt(leave, b, frameIndex(leave->timestamp_ns), "6e leave Ended");
+        }
+        const Event* settled = nullptr;
+        for (const auto& e : all)
+            if (e.type == EventType::Transit && e.track_id == a &&
+                std::get<graph::TransitData>(e.payload).end == graph::TransitEnd::Settled) { settled = &e; break; }
+        CHECK(settled != nullptr, "6e: no Transit Settled");
+        if (settled) checkBAt(settled, b, frameIndex(settled->timestamp_ns), "6e Transit Settled");
+    }
+
+    // ================= 9: 클래스 흔들림 — 주체와 동반이 같은 정체성 규칙 =================
+    // A: person(0..1) → unknown-N 해석 → dog(2..7) → person(8..12). Y: person 정지.
+    // 프레임 5: A·Y 둘 다 Started. A 주체 = class 16, profile 빈 값. Y.present 안의 A 도 같은 값.
+    // endObservation: A Ended = class 0, profile 다시 실림(Track 정체성은 지우지 않음). Y Ended.present 의 A 도 같음.
     void testClassFlip() {
-        std::printf("[9] class flip: non Re-ID class carries no profile\n");
+        std::printf("[9] class flip: subject and companion follow one identity rule\n");
         auto p = baseParams();
         p.loiter_dwell_sec = 0.5f;
         FakeExtractor ex;
@@ -383,22 +457,43 @@ namespace {
         graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
         const cv::Mat frame(kH, kW, CV_8UC3, cv::Scalar(0, 0, 0));
         std::vector<Event> all;
-        std::uint64_t ts = kStep;
-        int x = -1, y = -1;
-        for (int i = 0; i < 10; ++i) {
-            std::vector<inference::Detection> d{det(100, 100, 100, 250, i < 2 ? kPerson : kDog),
-                                                det(600, 100, 100, 250)};
-            for (auto& e : g.update(d, ts, frame)) all.push_back(std::move(e));
-            x = d[0].track_id; y = d[1].track_id;
-            ts += kStep;
+        int a = -1, y = -1;
+        for (int i = 0; i <= 12; ++i) {
+            const int cls = (i >= 2 && i <= 7) ? kDog : kPerson;
+            std::vector<inference::Detection> d{det(100, 100, 100, 250, cls), det(600, 100, 100, 250)};
+            for (auto& e : g.update(d, (i + 1) * kStep, frame)) all.push_back(std::move(e));
+            a = d[0].track_id;
+            y = d[1].track_id;
         }
-        const Event* ys = find(all, EventType::Loitering, y);
-        CHECK(ys && ys->present.size() == 1, "Y present size=%zu", ys ? ys->present.size() : 99);
+        const Event* ua = find(all, EventType::UnknownDetected, a);
+        CHECK(ua != nullptr, "A was never resolved");
+        const std::string a_pid = ua ? ua->profile_id : std::string("?");
+
+        // 개로 흔들린 동안
+        const Event* as = findLoiter(all, a, graph::LoiterPhase::Started);
+        const Event* ys = findLoiter(all, y, graph::LoiterPhase::Started);
+        CHECK(as && as->class_id == kDog && as->profile_id.empty() && !as->profile_known,
+              "A Started (dog) class=%d profile=%s", as ? as->class_id : -1, as ? as->profile_id.c_str() : "-");
+        CHECK(ys && ys->present.size() == 1, "Y Started present size=%zu", ys ? ys->present.size() : 99);
         if (ys && ys->present.size() == 1) {
             const auto& o = ys->present[0];
-            CHECK(o.track_id == x && o.class_id == kDog && o.profile_id.empty() && !o.profile_known,
-                  "X trk=%d class=%d profile=%s", o.track_id, o.class_id, o.profile_id.c_str());
+            CHECK(o.track_id == a && o.class_id == kDog && o.profile_id.empty() && !o.profile_known,
+                  "Y sees A trk=%d class=%d profile=%s", o.track_id, o.class_id, o.profile_id.c_str());
+            if (as) CHECK(o.profile_id == as->profile_id && o.class_id == as->class_id,
+                          "subject vs companion identity differ for the same frame");
         }
+
+        // 사람으로 돌아온 뒤
+        const auto ended = g.endObservation();
+        const Event* ae = find(ended, EventType::Loitering, a);
+        const Event* ye = find(ended, EventType::Loitering, y);
+        CHECK(ae && ae->class_id == kPerson && ae->profile_id == a_pid,
+              "A Ended (person again) class=%d profile=%s want %s", ae ? ae->class_id : -1,
+              ae ? ae->profile_id.c_str() : "-", a_pid.c_str());
+        CHECK(ye && ye->present.size() == 1 && ye->present[0].track_id == a &&
+              ye->present[0].class_id == kPerson && ye->present[0].profile_id == a_pid,
+              "Y Ended sees A profile=%s want %s",
+              (ye && !ye->present.empty()) ? ye->present[0].profile_id.c_str() : "-", a_pid.c_str());
     }
 
 #ifdef USE_GRPC
@@ -453,6 +548,8 @@ int main() {
     testLoiterEnded();
     testExitedFrame();
     testEndObservation();
+    testReobserved();
+    testLeaveAndSettle();
     testClassFlip();
 #ifdef USE_GRPC
     testMapper();
