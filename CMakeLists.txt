@@ -208,6 +208,21 @@ add_executable(mjpeg_guard_check
 target_include_directories(mjpeg_guard_check PRIVATE include ${GST_INCLUDE_DIRS} ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(mjpeg_guard_check PRIVATE ${GST_LIBRARIES} ${OpenCV_LIBS} spdlog::spdlog pthread)
 
+# 장면 동반 대상(Event.present) 자가 검증: 합성 Detection → SpatioTemporalGraph(가짜 Re-ID/갤러리) → present.
+# USE_GRPC 면 toDto/encode → EventDTO 파싱 round-trip 까지. 카메라·모델·CUDA·서버 불필요.
+add_executable(scene_check
+    tools/scene_check/scene_check.cpp
+    src/graph/object_tracker.cpp
+    src/graph/spatio_temporal_graph.cpp
+)
+target_include_directories(scene_check PRIVATE include ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(scene_check PRIVATE ${OpenCV_LIBS} spdlog::spdlog)
+if(USE_GRPC)
+    target_sources(scene_check PRIVATE src/transmit/event_mapper.cpp ${PROTO_SRCS})
+    target_include_directories(scene_check PRIVATE ${PROTO_GEN_DIR})
+    target_link_libraries(scene_check PRIVATE protobuf::libprotobuf)
+endif()
+
 if(USE_GRPC)
     # 생성 헤더는 빌드 디렉터리에 있으므로 include path 추가
     target_include_directories(edge_capture PRIVATE ${PROTO_GEN_DIR})

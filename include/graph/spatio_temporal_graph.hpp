@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -74,6 +75,16 @@ namespace edge::graph {
         std::string best_profile_id;     // 그 후보 (임계 보정용 진단)
     };
 
+    // 이벤트 장면에 함께 있던 대상 1개 (주체 제외) → EventDTO.present 원소.
+    // 주체와 같은 의미의 필드만: 서버가 주체/동반을 같은 규칙(로컬 id → 등록 프로필)으로 해석한다.
+    struct SceneObject {
+        int track_id = -1;
+        int class_id = -1;
+        cv::Rect box;                  // 원본 프레임 px (Event.box 와 같은 좌표계·같은 프레임)
+        std::string profile_id;        // Re-ID 해석 전이거나 Re-ID 비대상 클래스(반려동물)면 빈 값
+        bool profile_known = false;    // true = 사용자 등록 프로필
+    };
+
     struct Event {
         EventType type = EventType::Loitering;
         int track_id = -1;
@@ -96,6 +107,14 @@ namespace edge::graph {
         // 0 = 모름: 프레임 없이 닫힌 이벤트(endObservation 의 관측 단절 Ended).
         int frame_width = 0;
         int frame_height = 0;
+
+        // 장면 동반 대상 (주체 제외, REQ-03 "누구와 함께 있을 때"). graph 가 채운다:
+        //  - 관측 중 판정(Fall / Transit Settled / Loitering Started·떠남 Ended) = 판정 프레임 스냅샷
+        //  - 트랙 소멸 후 판정(Loitering Ended / Transit ExitedFrame / 관측 단절 Ended)
+        //    = 주체의 마지막 관측 프레임 스냅샷 (box·profile 과 같은 시점)
+        //  - UnknownDetected = 비움 (정체성 이벤트 — "누구와 함께" 검색 대상 아님)
+        // 순서: 등록 프로필 → unknown-N → 미해석, 같은 묶음 안에서 track_id 오름차순. 상한 Params::scene_max_objects.
+        std::vector<SceneObject> present;
 
         // type/payload 동기화를 위해 팩토리 사용 권장. Event 는 aggregate 유지
         // (static 멤버함수는 aggregate 성질 안 깸) → 큐의 기본생성/이동 요건 충족.
@@ -253,6 +272,15 @@ namespace edge::graph {
             // MX450 실측 Z 지터(정지 ±20%, 이동 시 더 큼)를 감안해 0.5 로 완화.
             float fall_z_consistency = 0.5f;
 
+            // ---- 장면 동반 대상 (Event.present) ----
+            // 대상 클래스 = event_classes 재사용(가구 제외, 빈 집합 = 전체). 관측된(missed=0) 트랙만.
+            // 이벤트당 상한. 0 = present 끔. 서버 저장/전송 크기 보호(1개 ≈ 20~60B).
+            int scene_max_objects = 16;
+            // 이 hits 미만 트랙 제외 = 1~2 프레임짜리 오검출 깜빡임 거르기. 주체 이벤트 판정과 달리
+            // 동반 대상은 상태 기계를 거치지 않아 오검출이 그대로 실린다. Re-ID min_hits(5) 보다 낮게:
+            // 막 들어온 사람도 장면에는 넣는다(5fps 에서 ≈0.6s, 30fps 에서 ≈0.1s).
+            int scene_min_hits = 3;
+
             ReIdPolicy reid{};
         };
 
@@ -357,6 +385,9 @@ namespace edge::graph {
             // 마지막 관측 시 정체성 (ExitedFrame 이벤트는 트랙 소멸 후라 여기서 꺼낸다)
             std::string profile_id;
             bool profile_known = false;
+            // 마지막 관측 프레임의 장면(자기 포함, 정렬됨). 소멸 후 판정 이벤트의 present 원천.
+            // 프레임당 1개를 트랙들이 공유 → 복사 없이 O(트랙 수) 포인터 대입.
+            std::shared_ptr<const std::vector<SceneObject>> last_scene;
 
             Loc lastLoc() const;
         };
@@ -404,6 +435,13 @@ namespace edge::graph {
                                                TransitEnd end) const;
         bool isSettleClass(int class_id) const;
 
+        // 이번 프레임 장면: 관측된(missed=0) event_classes 트랙 중 hits ≥ scene_min_hits, 정렬.
+        // 상한·주체 제외는 이벤트별로 companions() 에서 (주체가 장면 안에 있으면 상한 1칸을 먹지 않게).
+        using ScenePtr = std::shared_ptr<const std::vector<SceneObject>>;
+        ScenePtr snapshotScene() const;
+        // scene 에서 exclude_track_id 를 빼고 scene_max_objects 까지. scene 이 null 이면 빈 벡터.
+        std::vector<SceneObject> companions(const ScenePtr& scene, int exclude_track_id) const;
+
         ObjectTracker tracker_;
         int frame_width_;
         int frame_height_;
@@ -427,6 +465,9 @@ namespace edge::graph {
         std::uint64_t fall_window_ns_;
         float fall_descent_min_;
         float fall_z_consistency_;
+        // scene (present)
+        int scene_max_objects_;
+        int scene_min_hits_;
 
         std::unordered_map<int, EventState> state_;
 

@@ -313,6 +313,8 @@ PipelineConfig PipelineConfig::from_env() {
     g.fall_window_sec      = get_env_opt_float("GRAPH_FALL_WINDOW_SEC",      0.1f, 10.0f);
     g.fall_descent_min     = get_env_opt_float("GRAPH_FALL_DESCENT_MIN",     0.0f, 1.0f);
     g.fall_z_consistency   = get_env_opt_float("GRAPH_FALL_Z_CONSISTENCY",   0.0f, 10.0f);
+    g.scene_max_objects    = get_env_opt_int  ("GRAPH_SCENE_MAX_OBJECTS",    0, 256);
+    g.scene_min_hits       = get_env_opt_int  ("GRAPH_SCENE_MIN_HITS",       1, 1000);
 
     auto& s = cfg.sampler_tuning;
     s.inner_ratio = get_env_opt_float("DEPTH_SAMPLER_INNER_RATIO", 0.0f, 1.0f);

@@ -262,6 +262,8 @@ int main() {
         overridden += override_if_set(graph_params.fall_window_sec,      g.fall_window_sec);
         overridden += override_if_set(graph_params.fall_descent_min,     g.fall_descent_min);
         overridden += override_if_set(graph_params.fall_z_consistency,   g.fall_z_consistency);
+        overridden += override_if_set(graph_params.scene_max_objects,    g.scene_max_objects);
+        overridden += override_if_set(graph_params.scene_min_hits,       g.scene_min_hits);
 
         const auto& s = cfg.sampler_tuning;
         overridden += override_if_set(depth_params.inner_ratio, s.inner_ratio);

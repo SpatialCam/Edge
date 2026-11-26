@@ -139,6 +139,20 @@ namespace edge::transmit {
         box->set_width(ev.box.width);
         box->set_height(ev.box.height);
 
+        // 장면 동반 대상 (주체 제외, graph 가 정렬·상한 적용). 비어 있으면 필드 없음 = 구 엣지와 같은 wire.
+        for (const auto& o : ev.present) {
+            auto* p = out.add_present();
+            p->set_track_id(o.track_id);
+            p->set_class_id(o.class_id);
+            auto* b = p->mutable_box();
+            b->set_x(o.box.x);
+            b->set_y(o.box.y);
+            b->set_width(o.box.width);
+            b->set_height(o.box.height);
+            p->set_profile_id(o.profile_id);
+            p->set_profile_known(o.profile_known);
+        }
+
         std::visit(PayloadVisitor{out, ev, stamp}, ev.payload);
     }
 

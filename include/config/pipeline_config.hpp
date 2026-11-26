@@ -99,6 +99,8 @@ struct PipelineConfig
         std::optional<float> fall_window_sec;
         std::optional<float> fall_descent_min;
         std::optional<float> fall_z_consistency;
+        std::optional<int>   scene_max_objects;   // 0 = present 끔
+        std::optional<int>   scene_min_hits;
     };
     struct DepthSamplerTuning {
         std::optional<float> inner_ratio;

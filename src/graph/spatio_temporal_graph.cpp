@@ -124,6 +124,9 @@ namespace edge::graph {
           fall_window_ns_(toNs(params.fall_window_sec)),
           fall_descent_min_(params.fall_descent_min),
           fall_z_consistency_(params.fall_z_consistency),
+          // 음수 = 0(끔), hits 는 1 이상 (갓 생성 트랙 hits=1)
+          scene_max_objects_(std::max(0, params.scene_max_objects)),
+          scene_min_hits_(std::max(1, params.scene_min_hits)),
           reid_(reid),
           gallery_(gallery),
           reid_policy_(std::move(params.reid)),
@@ -147,6 +150,11 @@ namespace edge::graph {
             spdlog::warn("graph: fall_aspect_fallen({}) >= fall_aspect_standing({}) "
                          "— standing/fallen bands overlap",
                          fall_aspect_fallen_, fall_aspect_standing_);
+        if (scene_max_objects_ == 0)
+            spdlog::info("graph: scene_max_objects=0 — events carry no companions (present)");
+        else
+            spdlog::info("graph: scene present ON (max={}, min_hits={})",
+                         scene_max_objects_, scene_min_hits_);
 
         if (reid_) {
             auto& rp = reid_policy_;
@@ -193,6 +201,7 @@ namespace edge::graph {
                 std::get<LoiteringData>(e->payload).observation_cut = true;
                 e->profile_id = ss.profile_id;
                 e->profile_known = ss.profile_known;
+                e->present = companions(ss.last_scene, kv.first);  // 마지막 관측 시점 (프레임 없음)
                 out.push_back(std::move(*e));
             }
         }
@@ -384,9 +393,50 @@ namespace edge::graph {
         return event_classes_.empty() || event_classes_.count(class_id) > 0;
     }
 
+    SpatioTemporalGraph::ScenePtr SpatioTemporalGraph::snapshotScene() const {
+        auto scene = std::make_shared<std::vector<SceneObject>>();
+        if (scene_max_objects_ == 0) return scene;  // present 끔 — 빈 장면
+        for (const auto& kv : tracker_.tracks()) {
+            const Track& t = kv.second;
+            // 관측 게이트: 미매칭 트랙은 box 가 마지막 값으로 고정된 유령 (ghost loitering 과 같은 이유)
+            if (t.missed_frames > 0) continue;
+            if (!isSettleClass(t.class_id)) continue;   // 가구 등 정적 객체 제외
+            if (t.hits < scene_min_hits_) continue;     // 1~2 프레임 오검출 깜빡임
+            // 정체성은 Re-ID 대상 클래스일 때만 (proto 계약: 비대상 클래스면 빈 값). Track.class_id 는 최근
+            // 관측값이라 YOLO 클래스가 흔들리면(사람 → 개) 사람 프로필이 개 박스에 붙어 나간다 [실측-MX450 e2e].
+            const bool id_class = reid_policy_.classes.count(t.class_id) > 0;
+            const bool known = id_class && t.state == TrackState::ResolvedKnown;
+            scene->push_back(SceneObject{t.track_id, t.class_id, t.box,
+                                         id_class ? t.profile_id : std::string(), known});
+        }
+        // 결정적 순서(unordered_map 순회 순서를 서버에 흘리지 않음) + 상한에 걸릴 때 검색에 쓸모 있는
+        // 대상부터 남기기: 등록 프로필 → unknown-N → 미해석, 같은 묶음 안에서 track_id 오름차순.
+        auto rank = [](const SceneObject& o) {
+            return o.profile_known ? 0 : (!o.profile_id.empty() ? 1 : 2);
+        };
+        std::sort(scene->begin(), scene->end(), [&](const SceneObject& a, const SceneObject& b) {
+            const int ra = rank(a), rb = rank(b);
+            return ra != rb ? ra < rb : a.track_id < b.track_id;
+        });
+        return scene;
+    }
+
+    std::vector<SceneObject> SpatioTemporalGraph::companions(const ScenePtr& scene,
+                                                             int exclude_track_id) const {
+        std::vector<SceneObject> out;
+        if (!scene) return out;
+        for (const auto& o : *scene) {
+            if (static_cast<int>(out.size()) >= scene_max_objects_) break;
+            if (o.track_id != exclude_track_id) out.push_back(o);
+        }
+        return out;
+    }
+
     void SpatioTemporalGraph::checkAnomalies(std::uint64_t ts_ns,
                                              std::vector<Event>& out) {
         const auto& tracks = tracker_.tracks();
+        // 이번 프레임 장면 (Re-ID 갱신 후라 이번 프레임에 해석된 정체성도 실린다). 프레임당 1회.
+        const ScenePtr scene = snapshotScene();
 
         // ---- 1) 트랙별 판정 + arbitration ----
         for (const auto& kv : tracks) {
@@ -426,17 +476,20 @@ namespace edge::graph {
             if (loiter_end) {
                 loiter_end->profile_id = trk.profile_id;
                 loiter_end->profile_known = known;
+                loiter_end->present = companions(scene, id);
                 out.push_back(std::move(*loiter_end));
             }
             if (chosen) {
                 chosen->profile_id = trk.profile_id;
                 chosen->profile_known = known;
+                chosen->present = companions(scene, id);
                 out.push_back(std::move(*chosen));
             }
 
             // 마지막 관측 (트랙 소멸 시 ExitedFrame 의 B)
             ss.profile_id = trk.profile_id;
             ss.profile_known = known;
+            ss.last_scene = scene;
             ss.last_box = trk.box;
             ss.last_seen_ns = ts_ns;
             ss.last3d = trk.has_position ? std::optional<spatial::Point3D>(trk.position)
@@ -456,11 +509,15 @@ namespace edge::graph {
                                                *ss.seg, ss.last_seen_ns)) {
                         e->profile_id = ss.profile_id;
                         e->profile_known = ss.profile_known;
+                        // 지금(소멸 판정 프레임, 마지막 관측 + max_missed)이 아니라 마지막 관측 시점의 장면
+                        e->present = companions(ss.last_scene, it->first);
                         out.push_back(std::move(*e));
                     }
                 }
-                if (auto e = checkExit(it->first, it->second.settle))
+                if (auto e = checkExit(it->first, it->second.settle)) {
+                    e->present = companions(it->second.settle.last_scene, it->first);
                     out.push_back(std::move(*e));
+                }
                 it = state_.erase(it);
             }
             else {
