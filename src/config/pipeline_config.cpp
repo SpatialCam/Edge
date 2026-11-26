@@ -296,6 +296,8 @@ PipelineConfig PipelineConfig::from_env() {
     auto& t = cfg.tracker_tuning;
     t.iou_thresh = get_env_opt_float("TRACKER_IOU_THRESH", 0.01f, 1.0f);
     t.max_missed = get_env_opt_int  ("TRACKER_MAX_MISSED", 0, 1000);
+    if (const auto lc = get_env_opt_int("TRACKER_LOG_CLASS_SWITCH", 0, 1)) t.log_class_switch = (*lc == 1);
+    t.log_class_switch_max = get_env_opt_int("TRACKER_LOG_CLASS_SWITCH_MAX", 0, 1000000);
 
     auto& g = cfg.graph_tuning;
     g.loiter_radius_ratio  = get_env_opt_float("GRAPH_LOITER_RADIUS_RATIO",  0.001f, 1.0f);

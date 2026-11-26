@@ -1,5 +1,7 @@
 #include "graph/object_tracker.hpp"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -65,6 +67,10 @@ namespace edge::graph {
         std::sort(candidates.begin(), candidates.end(),
                   [](const Pair& l, const Pair& r) { return l.iou > r.iou; });
 
+        // 측정 전용 (log_class_switch): 판정에는 쓰지 않는다
+        const bool measure = params_.log_class_switch;
+        std::vector<SwitchRec> switches;
+
         for (const Pair& c : candidates) {
             if (track_used[c.ti] || det_used[c.di]) continue;  // 이미 점유
             track_used[c.ti] = true;
@@ -72,6 +78,10 @@ namespace edge::graph {
 
             Track& trk = tracks_.at(track_ids[c.ti]);
             inference::Detection& det = dets[c.di];
+
+            if (measure && trk.class_id != det.class_id)
+                switches.push_back({c.di, trk.track_id, trk.class_id, det.class_id, c.iou,
+                                    trk.box, det.box, trk.hits, trk.profile_id});
 
             trk.box           = det.box;
             trk.class_id      = det.class_id;
@@ -86,6 +96,7 @@ namespace edge::graph {
         }
 
         // ---- 3) 미매칭 detection → 새 트랙 ----
+        const int first_new_id = next_id_;   // 이 값 이상 = 이번 프레임에 생긴 트랙 (측정 로그용)
         for (int di = 0; di < n_dets; ++di) {
             if (det_used[di]) continue;
             inference::Detection& det = dets[di];
@@ -117,6 +128,83 @@ namespace edge::graph {
             if (trk.missed_frames > params_.max_missed) {
                 tracks_.erase(track_ids[ti]);
             }
+        }
+
+        if (measure) {
+            ++switch_stats_.frames;
+            countCrossClassOverlaps(dets);
+            if (!switches.empty()) logClassSwitches(switches, dets, first_new_id, ts_ns);
+        }
+    }
+
+    void ObjectTracker::countCrossClassOverlaps(const std::vector<inference::Detection>& dets) {
+        // 클래스별 NMS 라 같은 물체에 person·dog 박스가 동시에 남을 수 있다 → 그 빈도.
+        long long pairs = 0;
+        for (std::size_t i = 0; i < dets.size(); ++i) {
+            for (std::size_t j = i + 1; j < dets.size(); ++j) {
+                if (dets[i].class_id == dets[j].class_id) continue;
+                if (iou(dets[i].box, dets[j].box) < kDupIou) continue;
+                ++pairs;
+                const auto key = std::minmax(dets[i].class_id, dets[j].class_id);
+                ++switch_stats_.dup_by_class[{key.first, key.second}];
+            }
+        }
+        if (pairs > 0) {
+            ++switch_stats_.dup_frames;
+            switch_stats_.dup_pairs += pairs;
+        }
+    }
+
+    void ObjectTracker::logClassSwitches(const std::vector<SwitchRec>& recs,
+                                         const std::vector<inference::Detection>& dets,
+                                         int first_new_id, std::uint64_t ts_ns) {
+        auto rect = [](const cv::Rect& r) {
+            return fmt::format("[{},{},{},{}]", r.x, r.y, r.width, r.height);
+        };
+        for (const SwitchRec& s : recs) {
+            const long long n = ++switch_stats_.switches;
+            ++switch_stats_.switch_by_class[{s.prev_class, s.new_class}];
+
+            const int max_lines = std::max(0, params_.log_class_switch_max);
+            if (n > max_lines) {
+                if (n == max_lines + 1)
+                    spdlog::warn("tracker: class switch line log capped at {} (totals every 1000)", max_lines);
+                else if (n % 1000 == 0)
+                    spdlog::info("tracker: class switches so far {} (frames {}, tracks {})",
+                                 n, switch_stats_.frames, next_id_);
+                continue;
+            }
+
+            // 이전 클래스의 다른 검출이 같은 프레임에 남아 있나 — 이전 box(원래 물체 자리)·새 box(지금 물체) 와의 IoU.
+            //  nms-dup   : 새 box 와 거의 같은 이전 클래스 검출 → 같은 물체에 두 라벨, 트랙이 다른 라벨을 집음
+            //  id-switch?: 이전 box 근처에 이전 클래스 검출이 남음 → 원래 물체는 그대로, 트랙이 옆 물체로 넘어감
+            //  relabel?  : 이전 클래스 검출이 근처에 없음 → 같은 물체의 오분류(또는 원래 물체가 가려짐)
+            int best = -1;
+            float best_prev = 0.0f, best_new = 0.0f;
+            for (int di = 0; di < static_cast<int>(dets.size()); ++di) {
+                if (di == s.det_index || dets[di].class_id != s.prev_class) continue;
+                const float ip = iou(s.prev_box, dets[di].box);
+                const float in = iou(s.new_box, dets[di].box);
+                if (best < 0 || std::max(ip, in) > std::max(best_prev, best_new)) {
+                    best = di;
+                    best_prev = ip;
+                    best_new = in;
+                }
+            }
+            std::string other = "none";
+            const char* verdict = "relabel?";
+            if (best >= 0) {
+                const int tid = dets[best].track_id;
+                other = fmt::format("iou_prev={:.2f} iou_new={:.2f} -> trk {}{}", best_prev, best_new,
+                                    tid, tid >= first_new_id ? "(new)" : "");
+                if (best_new >= kDupIou) verdict = "nms-dup";
+                else if (best_prev >= params_.iou_thresh) verdict = "id-switch?";
+            }
+            spdlog::info("tracker: class switch #{} trk={} {}->{} iou={:.2f} hits={} profile={} "
+                         "prev={} new={} ts_ms={} | prev-class det: {} | {}",
+                         n, s.track_id, s.prev_class, s.new_class, s.iou, s.hits,
+                         s.profile_id.empty() ? "-" : s.profile_id, rect(s.prev_box), rect(s.new_box),
+                         ts_ns / 1'000'000ULL, other, verdict);
         }
     }
 

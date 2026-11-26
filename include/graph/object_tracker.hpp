@@ -4,7 +4,10 @@
 #include "inference/detection.hpp"
 
 #include <cstdint>
+#include <map>
+#include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace edge::graph {
@@ -14,7 +17,26 @@ namespace edge::graph {
         struct Params {
             float iou_thresh = 0.3f;  // 이 값 미만 IoU 는 매칭 불가
             int max_missed = 30;      // 연속 미매칭 이 횟수 초과 시 트랙 제거
+
+            // ---- 측정 전용: 클래스 전환 로그 (매칭 판정은 바꾸지 않음) ----
+            // 매칭된 트랙의 class_id 가 바뀔 때 한 줄 + 같은 프레임의 교차 클래스 겹침(클래스별 NMS 이중 검출) 집계.
+            // 클래스 인지 매칭(그룹 벌점 / 중복 제거)을 할지 정하기 위한 측정. 기본 꺼짐.
+            bool log_class_switch = false;
+            // 줄 단위 로그 상한. 넘으면 줄 로그를 멈추고 1000 건마다 누계 한 줄만 (장시간 실행 보호).
+            int log_class_switch_max = 1000;
         };
+
+        // 클래스 전환 / 교차 클래스 겹침 누계 (log_class_switch 가 켜졌을 때만 쌓임).
+        struct ClassSwitchStats {
+            long long switches = 0;           // 트랙 class_id 전환 횟수
+            long long frames = 0;             // update 호출 수
+            long long dup_frames = 0;         // 교차 클래스 겹침(IoU ≥ kDupIou) 이 1쌍 이상인 프레임
+            long long dup_pairs = 0;          // 그런 쌍의 수
+            std::map<std::pair<int, int>, long long> switch_by_class;  // (이전, 새) → 횟수
+            std::map<std::pair<int, int>, long long> dup_by_class;     // (작은 id, 큰 id) → 쌍 수
+        };
+        // 교차 클래스 "같은 물체" 판정 IoU. 클래스별 NMS 이중 검출은 박스가 거의 같다 (NMS 임계 0.3 보다 높게).
+        static constexpr float kDupIou = 0.5f;
 
         ObjectTracker() = default;
         explicit ObjectTracker(Params params);
@@ -45,8 +67,31 @@ namespace edge::graph {
         // 모든 트랙 제거 (입력 끊김 등 관측 단절). IoU 매칭은 시간 연속성을 전제하므로 단절 뒤
         // 첫 프레임을 옛 트랙에 붙이지 않는다. next_id_ 는 유지 → 한 프로세스 안에서 track_id 재사용 없음.
         void clear() { tracks_.clear(); }
+
+        // 측정용 조회 (log_class_switch). created = 지금까지 만든 트랙 수 (clear 후에도 누계).
+        int createdTracks() const { return next_id_; }
+        const ClassSwitchStats& classSwitchStats() const { return switch_stats_; }
+        bool classSwitchLogEnabled() const { return params_.log_class_switch; }
     private:
+        // 매칭 결과를 바꾸지 않고 기록만 한다 (update 끝에서 호출 — 상대 검출이 어느 트랙이 됐는지까지 안다).
+        struct SwitchRec {
+            int det_index;        // 매칭된 검출
+            int track_id;
+            int prev_class;
+            int new_class;
+            float iou;            // 매칭 IoU (이전 box ↔ 새 검출)
+            cv::Rect prev_box;
+            cv::Rect new_box;
+            int hits;             // 전환 직전 hits
+            std::string profile_id;
+        };
+        void logClassSwitches(const std::vector<SwitchRec>& recs,
+                              const std::vector<inference::Detection>& dets,
+                              int first_new_id, std::uint64_t ts_ns);
+        void countCrossClassOverlaps(const std::vector<inference::Detection>& dets);
+
         Params params_{};
+        ClassSwitchStats switch_stats_;
         std::unordered_map<int, Track> tracks_;
         int next_id_ = 0;
     };

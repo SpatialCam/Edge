@@ -245,6 +245,8 @@ int main() {
         const auto& t = cfg.tracker_tuning;
         overridden += override_if_set(graph_params.tracker.iou_thresh, t.iou_thresh);
         overridden += override_if_set(graph_params.tracker.max_missed, t.max_missed);
+        overridden += override_if_set(graph_params.tracker.log_class_switch, t.log_class_switch);
+        overridden += override_if_set(graph_params.tracker.log_class_switch_max, t.log_class_switch_max);
 
         const auto& g = cfg.graph_tuning;
         overridden += override_if_set(graph_params.loiter_radius_ratio,  g.loiter_radius_ratio);
@@ -1019,6 +1021,21 @@ int main() {
     yolo_worker.stop();
     depth_worker.stop();
     orchestrator.stop();
+    // 측정 요약 (TRACKER_LOG_CLASS_SWITCH=1). orchestrator 가 멈춘 뒤라 graph/tracker 를 만지는 스레드가 없다.
+    if (stgraph.tracker().classSwitchLogEnabled()) {
+        const auto& tr = stgraph.tracker();
+        const auto& cs = tr.classSwitchStats();
+        auto pairs = [](const auto& m) {
+            std::string s;
+            for (const auto& kv : m)
+                s += fmt::format("{}{}->{}:{}", s.empty() ? "" : " ", kv.first.first, kv.first.second, kv.second);
+            return s.empty() ? std::string("-") : s;
+        };
+        spdlog::info("tracker summary: frames={} tracks={} class_switches={} [{}]",
+                     cs.frames, tr.createdTracks(), cs.switches, pairs(cs.switch_by_class));
+        spdlog::info("tracker summary: cross-class overlap(IoU>={}) frames={} pairs={} [{}]",
+                     graph::ObjectTracker::kDupIou, cs.dup_frames, cs.dup_pairs, pairs(cs.dup_by_class));
+    }
     // 관측 종료: 아직 열린 Loitering episode 를 닫는다(파일 끝, Ctrl+C 공통). orchestrator 가 멈춘 뒤라
     // graph 를 만지는 스레드가 없다. transmit 은 종료 시 큐에 남은 이벤트를 전부 수용(Redis + 클립 요청)
     // 하고 멈추므로 아래 stop 전에 넣는다. 끊김 중 종료면 이미 닫혀 빈 결과.

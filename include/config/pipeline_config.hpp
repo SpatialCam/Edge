@@ -82,6 +82,8 @@ struct PipelineConfig
     struct TrackerTuning {
         std::optional<float> iou_thresh;
         std::optional<int>   max_missed;
+        std::optional<bool>  log_class_switch;       // .env 는 0/1. 측정 전용, 기본 꺼짐
+        std::optional<int>   log_class_switch_max;   // 줄 로그 상한
     };
     struct GraphTuning {
         std::optional<float> loiter_radius_ratio;

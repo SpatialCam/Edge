@@ -15,6 +15,7 @@
 //   8) (USE_GRPC) toDto/encode → EventDTO 파싱 round-trip
 //   9) YOLO 클래스 흔들림(person → dog → person): 주체와 동반이 같은 정체성 규칙
 //      (Re-ID 비대상 클래스로 관측된 프레임이면 빈 값, 사람으로 돌아오면 다시 실림)
+//  10) 측정 로그(TRACKER_LOG_CLASS_SWITCH): 켜도 이벤트 동일, 전환·교차 클래스 겹침 집계, 기본 꺼짐
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -149,9 +150,10 @@ namespace {
         std::map<char, int> tid;         // 이름 → track_id
     };
 
-    FallScenario runFall(int scene_max) {
+    FallScenario runFall(int scene_max, bool log_class_switch = false) {
         auto p = baseParams();
         p.scene_max_objects = scene_max;
+        p.tracker.log_class_switch = log_class_switch;
         FakeExtractor ex;
         FakeGallery gal;
         gal.by_bucket[4] = graph::ProfileMatch{"profile-dad", 0.99f, true};   // K 의 x=400..499
@@ -496,6 +498,57 @@ namespace {
               (ye && !ye->present.empty()) ? ye->present[0].profile_id.c_str() : "-", a_pid.c_str());
     }
 
+    // ================= 10: 측정 로그(TRACKER_LOG_CLASS_SWITCH)는 판정을 바꾸지 않는다 + 집계 =================
+    std::string digest(const std::vector<Event>& evs) {
+        std::string s;
+        for (const auto& e : evs) {
+            s += fmt::format("{}|{}|{}|{},{},{},{}|{}|{}|{}|{}|", static_cast<int>(e.type), e.track_id,
+                             e.class_id, e.box.x, e.box.y, e.box.width, e.box.height, e.timestamp_ns,
+                             e.profile_id, e.profile_known, graph::describe(e));
+            for (const auto& o : e.present)
+                s += fmt::format("{}:{}:{},{},{},{}:{}:{};", o.track_id, o.class_id, o.box.x, o.box.y,
+                                 o.box.width, o.box.height, o.profile_id, o.profile_known);
+            s += "\n";
+        }
+        return s;
+    }
+
+    void testSwitchLog() {
+        std::printf("[10] class-switch measurement log: no effect on decisions, counts\n");
+        // a) 같은 시나리오(Re-ID·ghost·클래스 필터 포함)를 로그 on/off 로 → 이벤트 전부 동일
+        const FallScenario off = runFall(16, false);
+        const FallScenario on = runFall(16, true);
+        CHECK(!off.all.empty() && digest(off.all) == digest(on.all), "events differ with log on (%zu vs %zu)",
+              off.all.size(), on.all.size());
+
+        // b) 집계: person 트랙 A 에 개가 겹쳐 들어와 IoU 가 더 큰 개 검출을 A 가 가져감(전환 0->16),
+        //    사람은 새 트랙. 다음 프레임엔 같은 물체에 person·dog 이중 검출(교차 클래스 겹침).
+        graph::ObjectTracker::Params tp;
+        tp.log_class_switch = true;
+        graph::ObjectTracker t(tp);
+        std::uint64_t ts = kStep;
+        auto step = [&](std::vector<inference::Detection> d) { t.update(d, ts); ts += kStep; return d; };
+        for (int i = 0; i < 3; ++i) step({det(100, 100, 100, 250)});
+        const auto f3 = step({det(105, 110, 100, 240, kDog), det(160, 100, 100, 250)});
+        step({det(105, 110, 100, 240, kDog), det(110, 112, 100, 240)});
+        const auto& cs = t.classSwitchStats();
+        CHECK(f3[0].track_id == 0 && f3[1].track_id == 1, "f3 tracks dog->%d person->%d",
+              f3[0].track_id, f3[1].track_id);
+        CHECK(cs.frames == 5 && cs.switches == 1, "frames=%lld switches=%lld", cs.frames, cs.switches);
+        const auto sw = cs.switch_by_class.find({kPerson, kDog});
+        CHECK(sw != cs.switch_by_class.end() && sw->second == 1, "switch 0->16 count");
+        const auto dp = cs.dup_by_class.find({kPerson, kDog});
+        CHECK(cs.dup_frames == 1 && dp != cs.dup_by_class.end() && dp->second == 1,
+              "dup frames=%lld pairs=%lld", cs.dup_frames, cs.dup_pairs);
+        CHECK(t.createdTracks() == 2, "created tracks=%d", t.createdTracks());
+
+        // c) 기본 꺼짐: 집계 안 쌓임
+        graph::ObjectTracker t0;
+        std::vector<inference::Detection> d0{det(100, 100, 100, 250)};
+        t0.update(d0, kStep);
+        CHECK(!t0.classSwitchLogEnabled() && t0.classSwitchStats().frames == 0, "default must be off");
+    }
+
 #ifdef USE_GRPC
     // ================= 8: toDto / encode round-trip =================
     void testMapper() {
@@ -551,6 +604,7 @@ int main() {
     testReobserved();
     testLeaveAndSettle();
     testClassFlip();
+    testSwitchLog();
 #ifdef USE_GRPC
     testMapper();
 #else
