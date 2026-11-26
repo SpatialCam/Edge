@@ -90,6 +90,13 @@ namespace edge::graph {
         // 클립 대상 이벤트에만 orchestrator 가 넣는다. JPEG 인코딩은 전송 쪽(UnknownData.snapshot 과 같은 원칙).
         cv::Mat keyframe;
 
+        // 이벤트를 판정한 프레임의 원본 크기(px, box 와 같은 좌표계) → EventDTO.frame_width/height.
+        // 서버가 keyframe(축소본)에서 box 를 crop 할 때 축소 비율을 구한다. keyframe 과 같은 원칙으로 graph 는
+        // 채우지 않고 orchestrator 가 update() 에 넘긴 프레임의 cols/rows 로 넣는다.
+        // 0 = 모름: 프레임 없이 닫힌 이벤트(endObservation 의 관측 단절 Ended).
+        int frame_width = 0;
+        int frame_height = 0;
+
         // type/payload 동기화를 위해 팩토리 사용 권장. Event 는 aggregate 유지
         // (static 멤버함수는 aggregate 성질 안 깸) → 큐의 기본생성/이동 요건 충족.
         static Event loitering(int track_id, int class_id, cv::Rect box,

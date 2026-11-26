@@ -124,6 +124,9 @@ namespace edge::transmit {
         out.set_camera_id(camera_id);
         out.set_event_id(stamp.event_id);
         out.set_wall_time_unix_ms(stamp.wall_time_unix_ms);
+        // 판정 프레임 원본 px (0 = 모름 — 프레임 없이 닫힌 관측 단절 Ended). 서버 crop 비율용.
+        out.set_frame_width(ev.frame_width);
+        out.set_frame_height(ev.frame_height);
         out.set_profile_id(ev.profile_id);
         out.set_profile_known(ev.profile_known);
 

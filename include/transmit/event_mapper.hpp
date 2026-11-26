@@ -30,6 +30,7 @@ namespace edge::transmit {
      *
      * semantic_tag 는 graph::describe(ev) 결과로 채운다(서버 벡터 임베딩용).
      * ev.timestamp_ns(steady)는 wire 로 나가지 않는다 — stamp.wall_time_unix_ms 가 대체.
+     * frame_width/height 는 ev 의 값 그대로(0 = 모름) — 매퍼는 프레임을 보지 않는다.
      */
     void toDto(const graph::Event& ev,
                const std::string& camera_id,

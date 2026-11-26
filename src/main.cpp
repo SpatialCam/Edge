@@ -676,7 +676,8 @@ int main() {
                 auto ended = stgraph.endObservation();
                 spdlog::info("graph: input lost -> closed {} loitering episode(s), tracks cleared",
                              ended.size());
-                // 프레임이 없으니 keyframe 없음(비어도 됨). 클립은 수용 훅에서 요청 → 링의 끊기기 직전 구간.
+                // 프레임이 없으니 keyframe 없음(비어도 됨), frame_width/height 도 0(모름). 클립은 수용 훅에서
+                // 요청 → 링의 끊기기 직전 구간.
                 for (auto& ev : ended) event_queue.push(std::move(ev));
             }
             if (depth.wake_only) return;
@@ -748,6 +749,10 @@ int main() {
             // 축소 비용(수 ms)이 depth 페이스에 영향 없고, event_queue 에 원본 해상도 프레임을 쌓지 않는다.
             const bool clip_frames = clip_recorder && clip_live.load();
             for (auto& ev : events) {
+                // 판정 프레임의 원본 크기. YOLO 박스는 이 Mat 의 cols/rows 로 역변환·clamp 됐고(yolo worker
+                // 의 orig_width/height), 대표 프레임도 이 Mat 을 축소한 것 → 서버 crop 비율의 분모.
+                ev.frame_width = best->frame.cols;
+                ev.frame_height = best->frame.rows;
                 if (clip_frames && clipWanted(cfg.clip_event_types, ev.type))
                     ev.keyframe = clipKeyframe(best->frame, cfg.clip.width, cfg.clip.height);
                 event_queue.push(std::move(ev));
