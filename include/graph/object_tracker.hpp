@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -17,6 +18,17 @@ namespace edge::graph {
         struct Params {
             float iou_thresh = 0.3f;  // 이 값 미만 IoU 는 매칭 불가
             int max_missed = 30;      // 연속 미매칭 이 횟수 초과 시 트랙 제거
+
+            // ---- 클래스 게이트: 서로 다른 그룹의 트랙·검출은 매칭하지 않는다 ----
+            // 측정 [실측-MX450 dog1]: 소파에 앉은 사람과 소파 박스가 크게 겹쳐(IoU ≥ 0.5 가 201 프레임 중 105 쌍)
+            // 사람 트랙과 소파 트랙이 라벨을 주고받았고(전환 8건), 그 사이 소파 트랙이 사람으로 Re-ID 돼
+            // 한 사람이 두 정체성으로 갈라졌다. 가구는 아무도 소비하지 않는데 사람 트랙을 빼앗는다.
+            // 그룹 규칙: class_groups[i] 안의 클래스 = 그룹 i. 그 밖의 gate_classes(= graph 의 event_classes)는
+            // 각자 단독 그룹. 나머지(가구 등 비대상)는 모두 '기타' 한 그룹 — 서로는 지금처럼 매칭.
+            // 기본: 사람 / 동물(cat·dog) 분리. cat↔dog 오분류는 잦아(dog1 11건) 같은 그룹에 둔다.
+            // 비면 끔 = 클래스 무관 매칭 (기존).
+            std::vector<std::set<int>> class_groups{{0}, {15, 16}};
+            std::set<int> gate_classes;
 
             // ---- 측정 전용: 클래스 전환 로그 (매칭 판정은 바꾸지 않음) ----
             // 매칭된 트랙의 class_id 가 바뀔 때 한 줄 + 같은 프레임의 교차 클래스 겹침(클래스별 NMS 이중 검출) 집계.
@@ -72,6 +84,10 @@ namespace edge::graph {
         int createdTracks() const { return next_id_; }
         const ClassSwitchStats& classSwitchStats() const { return switch_stats_; }
         bool classSwitchLogEnabled() const { return params_.log_class_switch; }
+
+        // 클래스 게이트 그룹 (class_groups 가 비면 모두 같은 그룹). 매칭 허용 = 그룹이 같음.
+        int classGroup(int class_id) const;
+        bool classGateEnabled() const { return !params_.class_groups.empty(); }
     private:
         // 매칭 결과를 바꾸지 않고 기록만 한다 (update 끝에서 호출 — 상대 검출이 어느 트랙이 됐는지까지 안다).
         struct SwitchRec {

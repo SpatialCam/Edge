@@ -247,6 +247,7 @@ int main() {
         overridden += override_if_set(graph_params.tracker.max_missed, t.max_missed);
         overridden += override_if_set(graph_params.tracker.log_class_switch, t.log_class_switch);
         overridden += override_if_set(graph_params.tracker.log_class_switch_max, t.log_class_switch_max);
+        overridden += override_if_set(graph_params.tracker.class_groups, t.class_groups);
 
         const auto& g = cfg.graph_tuning;
         overridden += override_if_set(graph_params.loiter_radius_ratio,  g.loiter_radius_ratio);
@@ -266,6 +267,8 @@ int main() {
         overridden += override_if_set(graph_params.fall_z_consistency,   g.fall_z_consistency);
         overridden += override_if_set(graph_params.scene_max_objects,    g.scene_max_objects);
         overridden += override_if_set(graph_params.scene_min_hits,       g.scene_min_hits);
+        overridden += override_if_set(graph_params.group_nms_classes,    g.group_nms_classes);
+        overridden += override_if_set(graph_params.group_nms_iou,        g.group_nms_iou);
 
         const auto& s = cfg.sampler_tuning;
         overridden += override_if_set(depth_params.inner_ratio, s.inner_ratio);
@@ -1035,6 +1038,8 @@ int main() {
                      cs.frames, tr.createdTracks(), cs.switches, pairs(cs.switch_by_class));
         spdlog::info("tracker summary: cross-class overlap(IoU>={}) frames={} pairs={} [{}]",
                      graph::ObjectTracker::kDupIou, cs.dup_frames, cs.dup_pairs, pairs(cs.dup_by_class));
+        spdlog::info("tracker summary: class gate={} group NMS dropped={}",
+                     tr.classGateEnabled() ? "on" : "off", stgraph.groupNmsDropped());
     }
     // 관측 종료: 아직 열린 Loitering episode 를 닫는다(파일 끝, Ctrl+C 공통). orchestrator 가 멈춘 뒤라
     // graph 를 만지는 스레드가 없다. transmit 은 종료 시 큐에 남은 이벤트를 전부 수용(Redis + 클립 요청)

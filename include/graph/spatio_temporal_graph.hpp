@@ -282,6 +282,16 @@ namespace edge::graph {
             // 막 들어온 사람도 장면에는 넣는다(5fps 에서 ≈0.6s, 30fps 에서 ≈0.1s).
             int scene_min_hits = 3;
 
+            // ---- 그룹 NMS (tracker 입력 직전) ----
+            // YOLO NMS 는 클래스별이라 한 동물에 cat·dog 박스가 함께 남고, 트랙이 2개 생긴다
+            // [실측-MX450: dog1 트랙 1·9, dog2 트랙 0·8 이 같은 동물. 이중 박스 IoU 0.96~0.99].
+            // 이 클래스들 안에서는 클래스를 무시하고 IoU ≥ group_nms_iou 인 박스를 하나로 — confidence 최고
+            // 박스를 box·class 째로 남긴다. 비면 끔. teddy bear(77)는 넣지 않는다: 비대상 클래스라 게이트로
+            // 이미 동물 트랙과 분리되고, 넣으면 실제 장난감이 개와 합쳐지거나 개 박스가 77 로 남을 수 있다.
+            std::set<int> group_nms_classes{15, 16};
+            // 0.7: 같은 동물의 이중 박스(≥0.96)는 지우고, 붙어 누운 두 동물(부분 겹침)은 남기는 쪽으로 높게.
+            float group_nms_iou = 0.7f;
+
             ReIdPolicy reid{};
         };
 
@@ -295,8 +305,10 @@ namespace edge::graph {
                             IProfileGallery* gallery = nullptr);
 
         /**
-         * 한 프레임 처리: trackId 부여(in-place) → Re-ID(정책 통과 트랙) → 이벤트 판별.
+         * 한 프레임 처리: 그룹 NMS → trackId 부여(in-place) → Re-ID(정책 통과 트랙) → 이벤트 판별.
          * @param dets   join 끝난 원본 좌표 detection (position 은 채워졌을 수도).
+         *               그룹 NMS(Params::group_nms_classes)로 지운 중복 검출은 이 벡터에서 빠진다
+         *               (호출자의 표시에도 남은 박스만 그려진다).
          * @param ts_ns  프레임 캡처 시각.
          * @param frame  원본 BGR 프레임 (Re-ID crop 용). 비면 이 프레임은 Re-ID 생략.
          * @return 이번 프레임에 발생한 이벤트(없으면 빈 벡터).
@@ -318,6 +330,8 @@ namespace edge::graph {
 
         const ObjectTracker& tracker() const { return tracker_; }
         const ReIdStats& reidStats() const { return reid_stats_; }
+        // 그룹 NMS 로 지운 검출 누계 (측정 요약용)
+        long long groupNmsDropped() const { return group_nms_dropped_; }
         bool reidEnabled() const { return reid_ != nullptr; }
 
     private:
@@ -479,6 +493,12 @@ namespace edge::graph {
         // scene (present)
         int scene_max_objects_;
         int scene_min_hits_;
+        // group NMS
+        std::set<int> group_nms_classes_;
+        float group_nms_iou_;
+        long long group_nms_dropped_ = 0;
+        // group_nms_classes_ 안의 IoU 중복을 confidence 순으로 지운다 (dets in-place 축소)
+        void mergeGroupDuplicates(std::vector<inference::Detection>& dets);
 
         std::unordered_map<int, EventState> state_;
 

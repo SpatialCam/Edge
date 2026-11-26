@@ -2,6 +2,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace edge::config {
 
@@ -84,6 +85,8 @@ struct PipelineConfig
         std::optional<int>   max_missed;
         std::optional<bool>  log_class_switch;       // .env 는 0/1. 측정 전용, 기본 꺼짐
         std::optional<int>   log_class_switch_max;   // 줄 로그 상한
+        // 클래스 게이트 그룹. .env "0|15,16" (그룹은 '|', 그룹 안은 ','). 빈 값 = 게이트 끔
+        std::optional<std::vector<std::set<int>>> class_groups;
     };
     struct GraphTuning {
         std::optional<float> loiter_radius_ratio;
@@ -103,6 +106,8 @@ struct PipelineConfig
         std::optional<float> fall_z_consistency;
         std::optional<int>   scene_max_objects;   // 0 = present 끔
         std::optional<int>   scene_min_hits;
+        std::optional<std::set<int>> group_nms_classes;   // 빈 값 = 그룹 NMS 끔
+        std::optional<float> group_nms_iou;
     };
     struct DepthSamplerTuning {
         std::optional<float> inner_ratio;

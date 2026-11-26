@@ -13,6 +13,18 @@
 
 namespace edge::graph {
     namespace {
+        float rectIou(const cv::Rect& a, const cv::Rect& b) {
+            const float inter = static_cast<float>((a & b).area());
+            const float uni = static_cast<float>(a.area() + b.area()) - inter;
+            return uni > 0.0f ? inter / uni : 0.0f;
+        }
+
+        // 클래스 게이트의 '그룹에 없는 대상 클래스' = event_classes. 명시하지 않았으면 graph 의 값을 쓴다.
+        ObjectTracker::Params withGateClasses(ObjectTracker::Params p, const std::set<int>& event_classes) {
+            if (p.gate_classes.empty()) p.gate_classes = event_classes;
+            return p;
+        }
+
         float dist2(const cv::Point2f& a, const cv::Point2f& b) {
             const float dx = a.x - b.x;
             const float dy = a.y - b.y;
@@ -102,7 +114,7 @@ namespace edge::graph {
     SpatioTemporalGraph::SpatioTemporalGraph(int frame_width, int frame_height,
                                              Params params, IReIdExtractor* reid,
                                              IProfileGallery* gallery)
-        : tracker_(params.tracker),
+        : tracker_(withGateClasses(params.tracker, params.event_classes)),
           frame_width_(frame_width),
           frame_height_(frame_height),
           loiter_radius_px_(static_cast<float>(frame_width) *
@@ -127,6 +139,8 @@ namespace edge::graph {
           // 음수 = 0(끔), hits 는 1 이상 (갓 생성 트랙 hits=1)
           scene_max_objects_(std::max(0, params.scene_max_objects)),
           scene_min_hits_(std::max(1, params.scene_min_hits)),
+          group_nms_classes_(std::move(params.group_nms_classes)),
+          group_nms_iou_(params.group_nms_iou),
           reid_(reid),
           gallery_(gallery),
           reid_policy_(std::move(params.reid)),
@@ -155,6 +169,9 @@ namespace edge::graph {
         else
             spdlog::info("graph: scene present ON (max={}, min_hits={})",
                          scene_max_objects_, scene_min_hits_);
+        spdlog::info("graph: tracker class gate {} ({} group(s)), group NMS {} ({} classes, iou={})",
+                     tracker_.classGateEnabled() ? "ON" : "OFF", params.tracker.class_groups.size(),
+                     group_nms_classes_.empty() ? "OFF" : "ON", group_nms_classes_.size(), group_nms_iou_);
 
         if (reid_) {
             auto& rp = reid_policy_;
@@ -181,6 +198,7 @@ namespace edge::graph {
     std::vector<Event> SpatioTemporalGraph::update(
         std::vector<inference::Detection>& dets, std::uint64_t ts_ns,
         const cv::Mat& frame) {
+        if (!group_nms_classes_.empty()) mergeGroupDuplicates(dets);   // 한 동물 = 박스 하나
         tracker_.update(dets, ts_ns); // trackId 부여(in-place)
 
         // 이벤트 판별 전에 정체성 갱신 → 같은 프레임의 이상 이벤트에 profile 이 실린다.
@@ -189,6 +207,31 @@ namespace edge::graph {
         if (reid_ && !frame.empty()) resolveIdentities(frame, ts_ns, events);
         checkAnomalies(ts_ns, events);
         return events;
+    }
+
+    void SpatioTemporalGraph::mergeGroupDuplicates(std::vector<inference::Detection>& dets) {
+        // 그룹 안의 검출만 confidence 내림차순(같으면 원래 순서 — 결정적)으로 greedy NMS. 클래스는 보지 않는다.
+        std::vector<std::size_t> idx;
+        for (std::size_t i = 0; i < dets.size(); ++i)
+            if (group_nms_classes_.count(dets[i].class_id)) idx.push_back(i);
+        if (idx.size() < 2) return;
+        std::stable_sort(idx.begin(), idx.end(), [&](std::size_t a, std::size_t b) {
+            return dets[a].confidence > dets[b].confidence;
+        });
+        std::vector<bool> drop(dets.size(), false);
+        for (std::size_t i = 0; i < idx.size(); ++i) {
+            if (drop[idx[i]]) continue;
+            for (std::size_t j = i + 1; j < idx.size(); ++j)
+                if (!drop[idx[j]] && rectIou(dets[idx[i]].box, dets[idx[j]].box) >= group_nms_iou_)
+                    drop[idx[j]] = true;   // 남는 쪽 = 더 높은 confidence 의 box·class·depth
+        }
+        std::size_t w = 0;
+        for (std::size_t r = 0; r < dets.size(); ++r) {
+            if (drop[r]) { ++group_nms_dropped_; continue; }
+            if (w != r) dets[w] = std::move(dets[r]);
+            ++w;
+        }
+        dets.resize(w);
     }
 
     std::vector<Event> SpatioTemporalGraph::endObservation() {

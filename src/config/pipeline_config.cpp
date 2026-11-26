@@ -298,6 +298,18 @@ PipelineConfig PipelineConfig::from_env() {
     t.max_missed = get_env_opt_int  ("TRACKER_MAX_MISSED", 0, 1000);
     if (const auto lc = get_env_opt_int("TRACKER_LOG_CLASS_SWITCH", 0, 1)) t.log_class_switch = (*lc == 1);
     t.log_class_switch_max = get_env_opt_int("TRACKER_LOG_CLASS_SWITCH_MAX", 0, 1000000);
+    if (const char* cg = std::getenv("TRACKER_CLASS_GROUPS")) {
+        std::vector<std::set<int>> groups;
+        std::stringstream gs(cg);
+        std::string part;
+        while (std::getline(gs, part, '|')) {
+            auto ids = parse_int_csv(part);
+            if (!ids.empty()) groups.push_back(std::move(ids));
+        }
+        spdlog::info("tracker class gate: {} group(s) from TRACKER_CLASS_GROUPS{}", groups.size(),
+                     groups.empty() ? " -> gate OFF (class-blind matching)" : "");
+        t.class_groups = std::move(groups);
+    }
 
     auto& g = cfg.graph_tuning;
     g.loiter_radius_ratio  = get_env_opt_float("GRAPH_LOITER_RADIUS_RATIO",  0.001f, 1.0f);
@@ -317,6 +329,8 @@ PipelineConfig PipelineConfig::from_env() {
     g.fall_z_consistency   = get_env_opt_float("GRAPH_FALL_Z_CONSISTENCY",   0.0f, 10.0f);
     g.scene_max_objects    = get_env_opt_int  ("GRAPH_SCENE_MAX_OBJECTS",    0, 256);
     g.scene_min_hits       = get_env_opt_int  ("GRAPH_SCENE_MIN_HITS",       1, 1000);
+    if (const char* gn = std::getenv("GRAPH_GROUP_NMS_CLASSES")) g.group_nms_classes = parse_int_csv(gn);
+    g.group_nms_iou        = get_env_opt_float("GRAPH_GROUP_NMS_IOU",        0.05f, 1.0f);
 
     auto& s = cfg.sampler_tuning;
     s.inner_ratio = get_env_opt_float("DEPTH_SAMPLER_INNER_RATIO", 0.0f, 1.0f);

@@ -31,7 +31,16 @@ namespace edge::graph {
         }
     }
 
-    ObjectTracker::ObjectTracker(Params params) : params_(params) {}
+    ObjectTracker::ObjectTracker(Params params) : params_(std::move(params)) {}
+
+    int ObjectTracker::classGroup(int class_id) const {
+        if (params_.class_groups.empty()) return 0;              // 게이트 끔 — 전부 같은 그룹
+        for (std::size_t i = 0; i < params_.class_groups.size(); ++i)
+            if (params_.class_groups[i].count(class_id)) return static_cast<int>(i);
+        if (params_.gate_classes.count(class_id))                // 그룹에 없는 대상 클래스 = 단독
+            return 1000 + class_id;
+        return -1;                                               // 비대상(가구 등) = '기타' 한 그룹
+    }
 
     void ObjectTracker::update(std::vector<inference::Detection>& dets,
                                std::uint64_t ts_ns) {
@@ -53,9 +62,15 @@ namespace edge::graph {
         std::vector<Pair> candidates;
         candidates.reserve(static_cast<std::size_t>(n_tracks) * n_dets);
 
+        // 검출 그룹은 한 번만 계산 (게이트 꺼짐 = 전부 0)
+        std::vector<int> det_group(n_dets);
+        for (int di = 0; di < n_dets; ++di) det_group[di] = classGroup(dets[di].class_id);
+
         for (int ti = 0; ti < n_tracks; ++ti) {
             const Track& trk = tracks_.at(track_ids[ti]);
+            const int trk_group = classGroup(trk.class_id);
             for (int di = 0; di < n_dets; ++di) {
+                if (det_group[di] != trk_group) continue;   // 클래스 게이트 (Params::class_groups)
                 const float v = iou(trk.box, dets[di].box);
                 if (v >= params_.iou_thresh) {
                     candidates.push_back({v, ti, di});

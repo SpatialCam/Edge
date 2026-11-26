@@ -16,6 +16,8 @@
 //   9) YOLO 클래스 흔들림(person → dog → person): 주체와 동반이 같은 정체성 규칙
 //      (Re-ID 비대상 클래스로 관측된 프레임이면 빈 값, 사람으로 돌아오면 다시 실림)
 //  10) 측정 로그(TRACKER_LOG_CLASS_SWITCH): 켜도 이벤트 동일, 전환·교차 클래스 겹침 집계, 기본 꺼짐
+//  11) 클래스 게이트: 소파에 앉은 사람 트랙·정체성 유지(게이트 OFF 대조군은 맞바뀜), 사람↔개 차단,
+//      cat↔dog 깜빡임 유지 / 그룹 NMS: 같은 동물 cat+dog 박스 → 1개(confidence 최고), OFF 면 트랙 2개
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -450,10 +452,13 @@ namespace {
     // A: person(0..1) → unknown-N 해석 → dog(2..7) → person(8..12). Y: person 정지.
     // 프레임 5: A·Y 둘 다 Started. A 주체 = class 16, profile 빈 값. Y.present 안의 A 도 같은 값.
     // endObservation: A Ended = class 0, profile 다시 실림(Track 정체성은 지우지 않음). Y Ended.present 의 A 도 같음.
+    // 기본 클래스 게이트(사람 / 동물 분리)에서는 사람 트랙이 dog 검출을 받지 않아 이 흔들림이 한 트랙 안에서 일어나지
+    // 않는다 → 사람·동물을 한 그룹으로 묶은 설정(TRACKER_CLASS_GROUPS=0,15,16)에서 내보내기 규칙을 검증한다.
     void testClassFlip() {
         std::printf("[9] class flip: subject and companion follow one identity rule\n");
         auto p = baseParams();
         p.loiter_dwell_sec = 0.5f;
+        p.tracker.class_groups = {{kPerson, 15, kDog}};
         FakeExtractor ex;
         FakeGallery gal;
         graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
@@ -525,6 +530,7 @@ namespace {
         //    사람은 새 트랙. 다음 프레임엔 같은 물체에 person·dog 이중 검출(교차 클래스 겹침).
         graph::ObjectTracker::Params tp;
         tp.log_class_switch = true;
+        tp.class_groups = {};   // 클래스 무관 매칭(게이트 끔)에서 전환이 집계되는지 — 게이트는 [11] 에서
         graph::ObjectTracker t(tp);
         std::uint64_t ts = kStep;
         auto step = [&](std::vector<inference::Detection> d) { t.update(d, ts); ts += kStep; return d; };
@@ -547,6 +553,128 @@ namespace {
         std::vector<inference::Detection> d0{det(100, 100, 100, 250)};
         t0.update(d0, kStep);
         CHECK(!t0.classSwitchLogEnabled() && t0.classSwitchStats().frames == 0, "default must be off");
+    }
+
+    // ================= 11: 클래스 게이트 + 그룹 NMS =================
+    inference::Detection detc(int x, int y, int w, int h, int cls, float conf) {
+        auto d = det(x, y, w, h, cls);
+        d.confidence = conf;
+        return d;
+    }
+
+    // 11a: 소파에 앉은 사람. 프레임 3 에서 YOLO 박스가 서로 자리를 바꾼 것처럼 나옴(사람 박스 ≈ 이전 소파 자리,
+    //      소파 박스 ≈ 이전 사람 자리) → 클래스 무관 greedy 는 IoU 1.0 쌍으로 트랙을 맞바꾼다 [dog1 실측 패턴].
+    //      게이트 ON: 사람 트랙은 사람 검출만 → 트랙·정체성 유지. 게이트 OFF: 맞바뀜(테스트가 차이를 잡는지 확인).
+    struct CouchRun {
+        int person_trk_before = -1, person_trk_after = -1, couch_trk_before = -1, couch_trk_after = -1;
+        std::string profile_after;
+        int class_after = -1;
+        const Event* started = nullptr;
+        std::vector<Event> all;
+    };
+    CouchRun runCouch(bool gate) {
+        auto p = baseParams();
+        p.loiter_dwell_sec = 0.5f;
+        if (!gate) p.tracker.class_groups = {};
+        FakeExtractor ex;
+        FakeGallery gal;
+        graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
+        const cv::Mat frame(kH, kW, CV_8UC3, cv::Scalar(0, 0, 0));
+        CouchRun r;
+        const cv::Rect person(150, 260, 500, 320), couch(100, 300, 600, 300);
+        const cv::Rect person_sw(110, 290, 590, 310), couch_sw(150, 260, 500, 320);
+        for (int i = 0; i < 10; ++i) {
+            const bool sw = (i == 3);
+            const cv::Rect pb = sw ? person_sw : person, cb = sw ? couch_sw : couch;
+            std::vector<inference::Detection> d{det(pb.x, pb.y, pb.width, pb.height, kPerson),
+                                                det(cb.x, cb.y, cb.width, cb.height, kCouch)};
+            for (auto& e : g.update(d, (i + 1) * kStep, frame)) r.all.push_back(std::move(e));
+            if (i == 2) { r.person_trk_before = d[0].track_id; r.couch_trk_before = d[1].track_id; }
+            if (i == 3) { r.person_trk_after = d[0].track_id; r.couch_trk_after = d[1].track_id; }
+        }
+        const auto& tracks = g.tracker().tracks();
+        const auto it = tracks.find(r.person_trk_before);
+        if (it != tracks.end()) {
+            r.profile_after = it->second.profile_id;
+            r.class_after = it->second.class_id;
+        }
+        return r;
+    }
+
+    void testClassGate() {
+        std::printf("[11a] class gate: person sitting on a couch keeps its track and identity\n");
+        CouchRun on = runCouch(true);
+        CHECK(on.person_trk_after == on.person_trk_before && on.couch_trk_after == on.couch_trk_before,
+              "gate ON: person %d->%d couch %d->%d", on.person_trk_before, on.person_trk_after,
+              on.couch_trk_before, on.couch_trk_after);
+        CHECK(on.class_after == kPerson && on.profile_after.rfind("unknown-", 0) == 0,
+              "gate ON: person track class=%d profile=%s", on.class_after, on.profile_after.c_str());
+        const Event* st = findLoiter(on.all, on.person_trk_before, graph::LoiterPhase::Started);
+        CHECK(st && st->class_id == kPerson && st->profile_id == on.profile_after,
+              "gate ON: person Started class=%d profile=%s", st ? st->class_id : -1,
+              st ? st->profile_id.c_str() : "-");
+        // 대조: 게이트 OFF 면 같은 입력에서 트랙이 맞바뀐다 (테스트 입력이 실측 패턴을 재현하는지)
+        CouchRun off = runCouch(false);
+        CHECK(off.person_trk_after == off.couch_trk_before && off.couch_trk_after == off.person_trk_before,
+              "gate OFF control: expected swap, person %d->%d couch %d->%d", off.person_trk_before,
+              off.person_trk_after, off.couch_trk_before, off.couch_trk_after);
+
+        std::printf("[11b] person <-> dog blocked (decision), dog <-> cat allowed\n");
+        {
+            auto p = baseParams();
+            graph::SpatioTemporalGraph g(kW, kH, p);
+            const cv::Rect b(300, 200, 200, 300);
+            auto one = [&](int i, int cls) {
+                std::vector<inference::Detection> d{det(b.x, b.y, b.width, b.height, cls)};
+                g.update(d, (i + 1) * kStep);
+                return d[0].track_id;
+            };
+            const int a0 = one(0, kPerson), a1 = one(1, kPerson);
+            const int adog = one(2, kDog);      // 같은 자리의 dog 1 프레임 → 사람 트랙에 붙지 않음
+            const int a3 = one(3, kPerson);     // 사람으로 돌아오면 원래 트랙
+            CHECK(a0 == a1 && a3 == a0 && adog != a0, "person/dog: %d %d dog=%d %d", a0, a1, adog, a3);
+            const int c0 = one(10, kDog);       // 같은 자리의 동물 트랙 (사람 트랙과는 매칭 안 됨)
+            for (int i = 11; i < 13; ++i) one(i, kDog);
+            const int c1 = one(13, 15), c2 = one(14, kDog), c3 = one(15, 15);   // cat↔dog 깜빡임
+            CHECK(c1 == c0 && c2 == c0 && c3 == c0, "cat<->dog flicker must keep the track: %d %d %d %d",
+                  c0, c1, c2, c3);
+        }
+    }
+
+    void testGroupNms() {
+        std::printf("[11c] group NMS: one animal with cat+dog boxes -> one detection, one track\n");
+        auto run = [](bool nms, int& created, long long& dropped, std::size_t& kept_last, int& cls_last) {
+            auto p = baseParams();
+            if (!nms) p.group_nms_classes = {};
+            graph::SpatioTemporalGraph g(kW, kH, p);
+            for (int i = 0; i < 8; ++i) {
+                // 같은 동물: dog·cat 박스(IoU≈0.97). confidence 우위가 프레임마다 바뀐다
+                const float cd = (i % 3 == 2) ? 0.5f : 0.8f, cc = (i % 3 == 2) ? 0.7f : 0.6f;
+                std::vector<inference::Detection> d{detc(500, 300, 200, 150, kDog, cd),
+                                                    detc(502, 301, 198, 150, 15, cc),
+                                                    detc(900, 300, 200, 150, 15, 0.9f),      // 다른 동물 (안 겹침)
+                                                    detc(495, 250, 220, 300, kPerson, 0.9f)}; // 동물을 안은 사람
+                g.update(d, (i + 1) * kStep);
+                kept_last = d.size();
+                cls_last = -1;
+                for (const auto& x : d) if (x.box.x == 500 || x.box.x == 502) cls_last = x.class_id;
+            }
+            created = g.tracker().createdTracks();
+            dropped = g.groupNmsDropped();
+        };
+        int created_on = 0, created_off = 0, cls_on = -1, cls_off = -1;
+        long long dropped_on = 0, dropped_off = 0;
+        std::size_t kept_on = 0, kept_off = 0;
+        run(true, created_on, dropped_on, kept_on, cls_on);
+        run(false, created_off, dropped_off, kept_off, cls_off);
+        // ON: 동물 1(이중 박스 → 1) + 다른 동물 1 + 사람 1 = 트랙 3, 프레임마다 1개 제거
+        CHECK(created_on == 3 && dropped_on == 8 && kept_on == 3, "ON: created=%d dropped=%lld kept=%zu",
+              created_on, dropped_on, kept_on);
+        // 마지막 프레임(i=7, 7%3=1): dog 0.8 > cat 0.6 → dog 박스·클래스가 남음
+        CHECK(cls_on == kDog, "ON: kept class=%d want dog (higher confidence)", cls_on);
+        // OFF: 이중 박스가 트랙 2개를 만든다 (실측 dog1 트랙 1·9 와 같은 상황)
+        CHECK(created_off == 4 && dropped_off == 0 && kept_off == 4, "OFF: created=%d dropped=%lld kept=%zu",
+              created_off, dropped_off, kept_off);
     }
 
 #ifdef USE_GRPC
@@ -605,6 +733,8 @@ int main() {
     testLeaveAndSettle();
     testClassFlip();
     testSwitchLog();
+    testClassGate();
+    testGroupNms();
 #ifdef USE_GRPC
     testMapper();
 #else
