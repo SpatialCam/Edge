@@ -5,7 +5,9 @@
 //   1) 새 파일: 첫 번호 unknown-0, 시작 시 블록 예약(H = lease)이 디스크에 기록됨
 //   2) 저장 없는 종료 흉내: 발급 후 commit·갤러리 저장 없이 재시작 → 다음 번호 > 발급한 모든 번호
 //   3) 실제 kill -9 (30회, 무작위 시점, lease 1/2/16): 자식이 발급한 번호를 파이프로 보내고 부모가 죽인 뒤
-//      재시작 → 다음 번호 > 관측된 최대 번호. 쓰기 도중 죽어 남은 .tmp 도 처리
+//      재시작 → 다음 번호 > 관측된 최대 번호. 쓰기 도중 죽어 남은 .tmp 도 처리.
+//      범위: "예약을 디스크에 쓴 뒤 발급" 순서와 tmp 처리를 증명한다. 전원 차단 내구성(fsync 가 장치에 실제로
+//      반영되는지)은 프로세스 kill 로 증명할 수 없다 — 운영체제 페이지 캐시는 살아 있기 때문.
 //   4) 남은 .tmp → 무시·삭제, 본 파일 기준
 //   5) 깨진 번호 파일(쓰레기 / CRC 불일치) → 갤러리 기준 max + 1000, 즉시 재기록
 //   6) 갤러리 파일만 삭제 → 번호 파일로 이어짐 (카메라 수명 단조)
@@ -14,6 +16,14 @@
 //   9) 정상 종료(commit) → 재시작 시 공백 없음
 //  10) 블록 경계: lease 개 발급까지 쓰기 1회, 다음 발급에서 1회 더
 //  11) durable 쓰기: saveGallery 뒤 .tmp 없음, 쓰기 지연 측정(평균/최대 ms)
+//  12) 못 읽는 번호 파일(권한 0000 / 디렉터리) → 새 파일이 아니라 깨진 파일 경로(건너뛰기), 재사용 0
+//  13) commit 뒤 next() → 새 블록을 예약한 다음 발급
+//  14) 같은 파일 판정(samePath): 갤러리와 번호 파일이 같으면 main 이 시작을 거부하는 데 쓰는 비교
+//  15) 상한 근처: 마지막 번호까지 발급 후 -1(Unknown 안 만듦), commit 은 상한을 넘지 않음, 건너뛰기도 상한에서 멈춤
+//  16) 쓰기 실패 중 raiseTo → 단조 유지, 블록마다 실패 집계
+//  17) load/start 없이 next() → 기존 파일을 읽고 이어감 (0 부터 덮어쓰지 않음)
+//
+// root 로 실행하면 권한 기반 시험(8, 12a, 16)은 건너뛴다 — 결과에 skip 수를 따로 표시.
 //
 // 실행: ./identity_check   (실패 시 exit 1)
 
@@ -48,7 +58,14 @@ using identity::InMemoryProfileGallery;
 
 namespace {
 
-    int g_pass = 0, g_fail = 0;
+    int g_pass = 0, g_fail = 0, g_skip = 0;
+
+    bool skipIfRoot(const char* what) {
+        if (::geteuid() != 0) return false;
+        ++g_skip;
+        std::printf("  SKIP %s: running as root (permissions do not block root)\n", what);
+        return true;
+    }
 
 #define CHECK(cond, ...)                                                        \
     do {                                                                        \
@@ -259,10 +276,7 @@ namespace {
 
     void t8_writeFailure() {
         std::printf("[8] write failure (read-only dir) -> no crash, monotonic, warns per block\n");
-        if (::geteuid() == 0) {
-            std::printf("  skipped: running as root (chmod does not block writes)\n");
-            return;
-        }
+        if (skipIfRoot("[8]")) return;
         const std::string ro = path("ro");
         ::mkdir(ro.c_str(), 0755);
         ::chmod(ro.c_str(), 0555);
@@ -320,7 +334,8 @@ namespace {
         for (int i = 0; i < 5; ++i) g.addUnknown(vec(i), 1);
         CHECK(identity::saveGallery(path("t11.yaml"), g) && !exists(path("t11.yaml.tmp")), "gallery save");
         std::string err;
-        CHECK(!common::commitTmpDurably(path("missing.tmp"), path("missing"), &err), "missing tmp must fail");
+        CHECK(common::commitTmpDurably(path("missing.tmp"), path("missing"), &err) == common::DurableWrite::Failed,
+              "missing tmp must fail");
 
         double sum = 0.0, mx = 0.0;
         const int n = 50;
@@ -334,6 +349,111 @@ namespace {
         CHECK(fileValue(path("lat.seq")) == n - 1, "last value");
         std::printf("  seq file durable write x%d: avg %.2f ms, max %.2f ms (dir %s)\n", n, sum / n, mx,
                     g_dir.c_str());
+    }
+
+    void t12_unreadable() {
+        std::printf("[12] unreadable seq file -> corrupt path (skip ahead), never treated as new\n");
+        // a) 권한 0000 파일: 더 큰 H(500)를 갖고 있지만 못 읽는다 → 0 부터 시작해 덮어쓰면 재사용
+        if (!skipIfRoot("[12a]")) {
+            const std::string sp = path("t12a.seq");
+            writeRaw(sp, FileUnknownIdSequence::format(500));
+            ::chmod(sp.c_str(), 0000);
+            Edge e(sp, "");
+            CHECK(e.lr.state == FileUnknownIdSequence::LoadState::Corrupt, "state=%d err=%s",
+                  static_cast<int>(e.lr.state), e.lr.error.c_str());
+            const int n = seqOf(e.add(0));
+            CHECK(n == 1000 && n > 500, "first id %d (unreadable H was 500)", n);
+            ::chmod(sp.c_str(), 0644);   // 디렉터리는 쓰기 가능 → 새 파일로 교체돼 있어야 함
+            CHECK(fileValue(sp) >= 1001, "rewritten value=%d", fileValue(sp));
+        }
+        // b) 경로가 디렉터리: 못 읽고 교체도 못 함 → 깨진 파일 경로 + 쓰기 실패 정책(계속 발급)
+        {
+            const std::string sp = path("t12b.seq");
+            ::mkdir(sp.c_str(), 0755);
+            Edge e(sp, "");
+            CHECK(e.lr.state == FileUnknownIdSequence::LoadState::Corrupt, "dir state=%d", static_cast<int>(e.lr.state));
+            const int a = seqOf(e.add(0)), b = seqOf(e.add(1));
+            CHECK(a == 1000 && b == 1001 && e.seq->stats().write_failures >= 1 && e.seq->stats().writes == 0,
+                  "ids %d %d failures=%lld writes=%lld", a, b, e.seq->stats().write_failures, e.seq->stats().writes);
+        }
+    }
+
+    void t13_commitThenNext() {
+        std::printf("[13] next() after commit reserves a new block first\n");
+        Edge e(path("t13.seq"), "");
+        for (int i = 0; i < 3; ++i) e.add(i);
+        CHECK(e.seq->commit() && e.seq->reserved() == 3 && fileValue(path("t13.seq")) == 3, "commit reserved=%d",
+              e.seq->reserved());
+        const long long w = e.seq->stats().writes;
+        const auto id = e.add(3);
+        CHECK(id == "unknown-3" && e.seq->stats().writes == w + 1 && fileValue(path("t13.seq")) == 19,
+              "id=%s writes=%lld file=%d", id.c_str(), e.seq->stats().writes, fileValue(path("t13.seq")));
+    }
+
+    void t14_samePath() {
+        std::printf("[14] samePath (gallery == seq file is rejected at startup)\n");
+        const std::string g = path("t14.yaml");
+        CHECK(common::samePath(g, g_dir + "/./sub/../t14.yaml"), "dot segments");
+        CHECK(common::samePath(g, g_dir + "//t14.yaml"), "double slash");
+        CHECK(!common::samePath(g, g + ".seq"), "default .seq differs");
+        ::mkdir(path("t14link").c_str(), 0755);
+        ::symlink(g_dir.c_str(), path("t14link/up").c_str());
+        CHECK(common::samePath(g, path("t14link/up/t14.yaml")), "through a symlink");
+    }
+
+    void t15_limit() {
+        std::printf("[15] near the id limit: stop issuing, never write above the limit\n");
+        const int L = FileUnknownIdSequence::kMaxSeq;
+        const std::string sp = path("t15.seq");
+        writeRaw(sp, FileUnknownIdSequence::format(L - 2));
+        {
+            Edge e(sp, "");
+            const auto a = e.add(0), b = e.add(1), c = e.add(2);
+            CHECK(seqOf(a) == L - 2 && seqOf(b) == L - 1 && c.empty() && e.gallery.size() == 2,
+                  "ids %s %s '%s' size=%zu", a.c_str(), b.c_str(), c.c_str(), e.gallery.size());
+            CHECK(fileValue(sp) == L, "reserve clamped: file=%d", fileValue(sp));
+            e.seq->commit();
+            CHECK(fileValue(sp) == L, "commit not above limit: file=%d", fileValue(sp));
+        }
+        // 건너뛰기도 상한에서 멈춘다 (오버플로 없음)
+        writeRaw(sp, "garbage");
+        FileUnknownIdSequence s({sp, 16, 1000000000});
+        s.load();
+        s.raiseTo(L - 5);
+        s.start();
+        CHECK(s.peekNext() == L && s.next() == -1 && fileValue(sp) == L, "jump clamp next=%d file=%d", s.peekNext(),
+              fileValue(sp));
+    }
+
+    void t16_raiseDuringFailure() {
+        std::printf("[16] raiseTo while writes fail -> monotonic, one failure per block\n");
+        if (skipIfRoot("[16]")) return;
+        const std::string ro = path("ro16");
+        ::mkdir(ro.c_str(), 0755);
+        ::chmod(ro.c_str(), 0555);
+        {
+            Edge e(ro + "/x.seq", "", 16);
+            const int a = seqOf(e.add(0)), b = seqOf(e.add(1));
+            e.seq->raiseTo(50);
+            const int c = seqOf(e.add(2)), d = seqOf(e.add(3));
+            CHECK(a == 0 && b == 1 && c == 50 && d == 51, "ids %d %d %d %d", a, b, c, d);
+            CHECK(e.seq->stats().write_failures == 2 && e.seq->stats().writes == 0, "failures=%lld (start + raise block)",
+                  e.seq->stats().write_failures);
+        }
+        ::chmod(ro.c_str(), 0755);
+    }
+
+    void t17_nextWithoutLoad() {
+        std::printf("[17] next() without load/start continues the existing file\n");
+        const std::string sp = path("t17.seq");
+        writeRaw(sp, FileUnknownIdSequence::format(40));
+        FileUnknownIdSequence s({sp, 16, 1000});
+        const int n = s.next();
+        CHECK(n == 40 && fileValue(sp) == 56, "next=%d file=%d", n, fileValue(sp));
+        writeRaw(path("t17b.seq"), FileUnknownIdSequence::format(7));
+        FileUnknownIdSequence s2({path("t17b.seq"), 16, 1000});
+        s2.start();   // load 없이 start
+        CHECK(s2.next() == 7, "start without load");
     }
 
 }  // namespace
@@ -363,8 +483,14 @@ int main(int argc, char** argv) {
     t9_cleanShutdown();
     t10_blockBoundary();
     t11_durable();
+    t12_unreadable();
+    t13_commitThenNext();
+    t14_samePath();
+    t15_limit();
+    t16_raiseDuringFailure();
+    t17_nextWithoutLoad();
 
-    std::printf("\nidentity_check: %d passed, %d failed\n", g_pass, g_fail);
+    std::printf("\nidentity_check: %d passed, %d failed, %d skipped (root)\n", g_pass, g_fail, g_skip);
     if (g_fail == 0) std::system(("rm -rf '" + g_dir + "'").c_str());
     return g_fail == 0 ? 0 : 1;
 }

@@ -64,6 +64,7 @@ namespace edge::identity {
         if (!acceptDim(unit_vec)) return {};
         // 번호: 시퀀스가 있으면 거기서(영속 구현이면 발급 전에 디스크 확정), 없으면 내부 카운터
         const int seq = id_seq_ ? id_seq_->next() : next_unknown_;
+        if (seq < 0) return {};   // 번호 소진(시퀀스 상한) → Unknown 을 만들지 않음 (graph 는 빈 id 를 거부로 처리)
         next_unknown_ = std::max(next_unknown_, seq + 1);
         Profile p;
         p.id = "unknown-" + std::to_string(seq);

@@ -155,6 +155,8 @@ namespace edge::identity {
         }
         // fsync(tmp) → rename → fsync(디렉터리). rename 만으로는 전원 차단 시 길이 0 파일이 남을 수 있다
         // (ext4 지연 할당: 데이터보다 rename 이 먼저 디스크에 닿음). 실패 시 tmp 는 지우고 기존 파일 유지.
-        return common::commitTmpDurably(tmp, path, error);
+        // 디렉터리 fsync 만 실패하면 파일은 이미 새 내용 → 저장 성공으로 보고, error 에 경고 사유를 남긴다.
+        const common::DurableWrite w = common::commitTmpDurably(tmp, path, error);
+        return w != common::DurableWrite::Failed;
     }
 }

@@ -39,7 +39,8 @@ namespace edge::identity {
     // 빈 갤러리에만 로드한다 (이미 프로필이 있으면 실패).
     GalleryLoadResult loadGallery(const std::string& path, InMemoryProfileGallery& gallery);
 
-    // @return 성공 여부. 실패 시 error 에 원인.
+    // @return 파일이 새 내용으로 바뀌었는지. false 면 error 에 원인 (기존 파일 그대로).
+    //         true 인데 error 가 채워져 있으면 "교체는 됐지만 디렉터리 fsync 실패"(전원 차단 시 이전 내용 가능) 경고.
     bool saveGallery(const std::string& path, const InMemoryProfileGallery& gallery,
                      std::string* error = nullptr);
 }

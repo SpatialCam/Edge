@@ -1,6 +1,7 @@
 #include "config/pipeline_config.hpp"
 #include "capture/frame_grabber.hpp"
 #include "common/dotenv.hpp"
+#include "common/durable_file.hpp"
 #include "common/bounded_queue.hpp"
 #include "common/worker.hpp"
 #include "common/logger.hpp"
@@ -351,6 +352,13 @@ int main() {
     // unknown-N 번호 영속화: 번호를 블록 단위로 디스크에 먼저 예약한 뒤 발급 → 크래시·kill -9·전원 차단
     // 뒤에도 서버로 나간 번호가 재사용되지 않는다. 갤러리 로드 전에 주입해 갤러리 기준값도 반영한다.
     std::unique_ptr<identity::FileUnknownIdSequence> unknown_seq;
+    // 설정 오류: 같은 파일이면 종료 때 번호 한 줄이 갤러리 YAML 을 덮어써 갤러리를 잃는다 → 시작 거부
+    if (!cfg.reid_unknown_seq_file.empty() && !cfg.reid_gallery_file.empty() &&
+        common::samePath(cfg.reid_unknown_seq_file, cfg.reid_gallery_file)) {
+        spdlog::error("config: REID_UNKNOWN_SEQ_FILE and REID_GALLERY_FILE point to the same file ({}) "
+                      "-> refusing to start (the id file would overwrite the gallery)", cfg.reid_gallery_file);
+        return 1;
+    }
     if (!cfg.reid_unknown_seq_file.empty()) {
         unknown_seq_params.path = cfg.reid_unknown_seq_file;
         unknown_seq = std::make_unique<identity::FileUnknownIdSequence>(unknown_seq_params);
@@ -1116,9 +1124,11 @@ int main() {
     // orchestrator.stop() 이후라 갤러리를 만지는 스레드가 없다 → 경합 없이 저장.
     if (gallery_save_enabled) {
         std::string err;
-        if (identity::saveGallery(cfg.reid_gallery_file, gallery, &err))
+        if (identity::saveGallery(cfg.reid_gallery_file, gallery, &err)) {
             spdlog::info("gallery: saved {} profile(s) to {}", gallery.size(), cfg.reid_gallery_file);
-        else
+            if (!err.empty())   // 교체는 됐지만 디렉터리 fsync 실패
+                spdlog::warn("gallery: {} -> a power cut may restore the previous file", err);
+        } else
             spdlog::error("gallery: save failed: {}", err);
     }
     // 번호: 실제 next 를 기록해 예약 공백을 없앤다 (갤러리 저장 실패·비활성과 무관하게)
