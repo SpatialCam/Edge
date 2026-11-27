@@ -358,6 +358,10 @@ PipelineConfig PipelineConfig::from_env() {
     spdlog::info("reid: enabled={}, engine={}, gallery_file={}", cfg.reid_enabled,
                  cfg.reid_engine_path,
                  cfg.reid_gallery_file.empty() ? std::string("(none)") : cfg.reid_gallery_file);
+    // unknown-N 번호 파일: 명시하면 그 경로, 아니면 갤러리 파일 옆 .seq, 갤러리도 없으면 끔
+    cfg.reid_unknown_seq_file = get_env("REID_UNKNOWN_SEQ_FILE",
+                                        cfg.reid_gallery_file.empty() ? "" : cfg.reid_gallery_file + ".seq");
+    r.unknown_seq_lease   = get_env_opt_int  ("REID_UNKNOWN_SEQ_LEASE",   1, 1024);
 
     // ---- 전송 / 이벤트 버퍼 ----
     // 범위는 명백한 오입력 차단용. backoff base ≤ max 는 EventForwarder 가 보정한다.

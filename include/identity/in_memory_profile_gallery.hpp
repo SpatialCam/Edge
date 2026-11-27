@@ -1,6 +1,7 @@
 #pragma once
 
 #include "graph/i_profile_gallery.hpp"
+#include "identity/unknown_id_sequence.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -72,7 +73,19 @@ namespace edge::identity {
         // 거부: 빈 id, 중복 id, 빈 sum, 차원 불일치.
         bool restore(Profile p);
         // unknown-N 번호 카운터. 재시작 후 새 Unknown 이 기존 id 와 겹치지 않게 한다.
-        void setNextUnknownSeq(int seq) { next_unknown_ = std::max(next_unknown_, seq); }
+        // 시퀀스가 주입돼 있으면 거기에도 반영한다 (갤러리 쪽 기준값 = 저장된 next, 최대 id + 1).
+        void setNextUnknownSeq(int seq) {
+            next_unknown_ = std::max(next_unknown_, seq);
+            if (id_seq_) id_seq_->raiseTo(next_unknown_);
+        }
+
+        // unknown-N 발급기 주입 (비소유, nullable = 내부 카운터 — 기존 동작). 수명은 갤러리보다 길어야 한다.
+        // 영속 구현(FileUnknownIdSequence)을 넣으면 크래시·전원 차단 뒤에도 번호가 재사용되지 않는다.
+        // IProfileGallery 계약(addUnknown)은 그대로라 graph 는 모른다.
+        void setIdSequence(IUnknownIdSequence* seq) {
+            id_seq_ = seq;
+            if (id_seq_) id_seq_->raiseTo(next_unknown_);
+        }
 
     private:
         bool acceptDim(const std::vector<float>& v);  // 첫 벡터로 차원 고정
@@ -82,6 +95,7 @@ namespace edge::identity {
         Params params_;
         std::vector<Profile> profiles_;
         std::size_t dim_ = 0;
-        int next_unknown_ = 0;
+        int next_unknown_ = 0;            // 갤러리 파일에 저장되는 값. 시퀀스가 있으면 발급 결과를 따라간다
+        IUnknownIdSequence* id_seq_ = nullptr;
     };
 }

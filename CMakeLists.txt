@@ -107,6 +107,7 @@ list(APPEND EDGE_SOURCES
     # identity 모듈 (정체성 갤러리 — CUDA 무관)
     src/identity/in_memory_profile_gallery.cpp
     src/identity/gallery_file.cpp
+    src/identity/unknown_id_sequence.cpp
     src/common/durable_file.cpp
 )
 
@@ -223,6 +224,18 @@ if(USE_GRPC)
     target_include_directories(scene_check PRIVATE ${PROTO_GEN_DIR})
     target_link_libraries(scene_check PRIVATE protobuf::libprotobuf)
 endif()
+
+# unknown-N 번호 영속화 / 갤러리 파일 자가 검증: 블록 예약, 깨진 파일, 쓰기 실패, 실제 kill -9 반복.
+# 카메라·모델·CUDA·GStreamer 불필요 (OpenCV core 는 갤러리 YAML 용).
+add_executable(identity_check
+    tools/identity_check/identity_check.cpp
+    src/identity/in_memory_profile_gallery.cpp
+    src/identity/gallery_file.cpp
+    src/identity/unknown_id_sequence.cpp
+    src/common/durable_file.cpp
+)
+target_include_directories(identity_check PRIVATE include ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(identity_check PRIVATE ${OpenCV_LIBS} spdlog::spdlog)
 
 if(USE_GRPC)
     # 생성 헤더는 빌드 디렉터리에 있으므로 include path 추가

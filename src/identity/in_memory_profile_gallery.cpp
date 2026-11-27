@@ -62,8 +62,11 @@ namespace edge::identity {
     std::string InMemoryProfileGallery::addUnknown(const std::vector<float>& unit_vec,
                                                    std::uint64_t ts_ns) {
         if (!acceptDim(unit_vec)) return {};
+        // 번호: 시퀀스가 있으면 거기서(영속 구현이면 발급 전에 디스크 확정), 없으면 내부 카운터
+        const int seq = id_seq_ ? id_seq_->next() : next_unknown_;
+        next_unknown_ = std::max(next_unknown_, seq + 1);
         Profile p;
-        p.id = "unknown-" + std::to_string(next_unknown_++);
+        p.id = "unknown-" + std::to_string(seq);
         p.known = false;
         p.first_seen_ns = p.last_seen_ns = ts_ns;
         accumulate(p, unit_vec);

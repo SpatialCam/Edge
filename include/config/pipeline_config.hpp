@@ -129,6 +129,8 @@ struct PipelineConfig
         // 갤러리 저장소 (기본값 단일 출처 = InMemoryProfileGallery::Params)
         std::optional<int>   gallery_max_unknown;
         std::optional<int>   prototype_window;
+        // unknown-N 번호 예약 블록 크기 (기본값 단일 출처 = FileUnknownIdSequence::Params)
+        std::optional<int>   unknown_seq_lease;
     };
 
     // 전송/버퍼링. 기본값 단일 출처 = GrpcClientAgent::Params / EventForwarder::Params /
@@ -155,6 +157,8 @@ struct PipelineConfig
     std::string reid_engine_path;
     // 갤러리 파일 (YAML). 빈 값 = 영속화 안 함(재시작 시 초기화).
     std::string reid_gallery_file;
+    // unknown-N 번호 영속 파일. 비면 영속화 끔(내부 카운터). 기본 = <reid_gallery_file>.seq (갤러리 설정 시)
+    std::string reid_unknown_seq_file;
 
     // ---- 이벤트 영속 버퍼 (USE_REDIS 빌드에서만 소비) ----
     // false 거나 Redis 에 못 붙으면 메모리 보관만(재시작/정전 시 소실), 전송은 그대로.

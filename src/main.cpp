@@ -14,6 +14,7 @@
 #include "graph/spatio_temporal_graph.hpp"
 #include "identity/gallery_file.hpp"
 #include "identity/in_memory_profile_gallery.hpp"
+#include "identity/unknown_id_sequence.hpp"
 #include "clip/clip_packager.hpp"
 #include "clip/clip_recorder.hpp"
 #include "clip/clip_spool.hpp"
@@ -240,6 +241,7 @@ int main() {
     graph_params.event_classes = cfg.event_classes;
     spatial::BoxDepthParams depth_params;
     identity::InMemoryProfileGallery::Params gallery_params;
+    identity::FileUnknownIdSequence::Params unknown_seq_params;
     int overridden = 0;
     {
         const auto& t = cfg.tracker_tuning;
@@ -291,6 +293,7 @@ int main() {
             ++overridden;
         }
         overridden += override_if_set(gallery_params.prototype_window, r.prototype_window);
+        overridden += override_if_set(unknown_seq_params.lease, r.unknown_seq_lease);
     }
 
     // 실효값(기본값 + 오버라이드 결과)을 기록 → 측정 로그만 보고 어떤 임계로
@@ -345,6 +348,29 @@ int main() {
     // 정체성 갤러리. 이후: Redis 백엔드 / 서버 동기화로 교체 (IProfileGallery 뒤).
     identity::InMemoryProfileGallery gallery(gallery_params);
 
+    // unknown-N 번호 영속화: 번호를 블록 단위로 디스크에 먼저 예약한 뒤 발급 → 크래시·kill -9·전원 차단
+    // 뒤에도 서버로 나간 번호가 재사용되지 않는다. 갤러리 로드 전에 주입해 갤러리 기준값도 반영한다.
+    std::unique_ptr<identity::FileUnknownIdSequence> unknown_seq;
+    if (!cfg.reid_unknown_seq_file.empty()) {
+        unknown_seq_params.path = cfg.reid_unknown_seq_file;
+        unknown_seq = std::make_unique<identity::FileUnknownIdSequence>(unknown_seq_params);
+        const auto sr = unknown_seq->load();
+        if (sr.removed_tmp)
+            spdlog::warn("unknown seq: removed leftover {}.tmp (interrupted write)", cfg.reid_unknown_seq_file);
+        if (sr.state == identity::FileUnknownIdSequence::LoadState::Corrupt)
+            spdlog::error("unknown seq: {} unreadable ({}) -> will skip ahead after gallery load",
+                          cfg.reid_unknown_seq_file, sr.error);
+        else
+            spdlog::info("unknown seq: {} {} (lease={})", cfg.reid_unknown_seq_file,
+                         sr.state == identity::FileUnknownIdSequence::LoadState::Loaded
+                             ? "loaded next=" + std::to_string(sr.next) : std::string("not found -> new"),
+                         unknown_seq->params().lease);
+        gallery.setIdSequence(unknown_seq.get());
+    } else {
+        spdlog::info("unknown seq: no file (REID_GALLERY_FILE/REID_UNKNOWN_SEQ_FILE unset) -> "
+                     "in-memory counter, ids may repeat after restart");
+    }
+
     // 파일 로드. 실패(깨진 파일/형식 불일치)면 빈 갤러리로 돌되 종료 시 저장하지 않는다
     // → 사람이 고치던 파일이나 다른 버전 파일을 빈 갤러리로 덮어써 날리는 사고 방지.
     bool gallery_save_enabled = !cfg.reid_gallery_file.empty();
@@ -364,6 +390,12 @@ int main() {
     }
     spdlog::info("gallery params: max_unknown={}, prototype_window={}",
                  gallery.params().max_unknown, gallery.params().prototype_window);
+    // 갤러리 기준값까지 반영한 뒤 첫 블록 예약 (깨진 번호 파일이면 여기서 건너뛰고 즉시 재기록)
+    if (unknown_seq) {
+        unknown_seq->start();
+        spdlog::info("unknown seq: next unknown-{}, reserved up to {}", unknown_seq->peekNext(),
+                     unknown_seq->reserved());
+    }
 
     graph::SpatioTemporalGraph stgraph(
         cfg.width, cfg.height, graph_params, reid_extractor.get(), &gallery);
@@ -1088,6 +1120,14 @@ int main() {
             spdlog::info("gallery: saved {} profile(s) to {}", gallery.size(), cfg.reid_gallery_file);
         else
             spdlog::error("gallery: save failed: {}", err);
+    }
+    // 번호: 실제 next 를 기록해 예약 공백을 없앤다 (갤러리 저장 실패·비활성과 무관하게)
+    if (unknown_seq) {
+        unknown_seq->commit();
+        const auto& st = unknown_seq->stats();
+        spdlog::info("unknown seq: writes={} failures={} write ms max={:.2f} avg={:.2f}", st.writes,
+                     st.write_failures, st.max_write_ms,
+                     st.writes + st.write_failures ? st.total_write_ms / (st.writes + st.write_failures) : 0.0);
     }
 
     return 0;
