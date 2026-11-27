@@ -1,5 +1,6 @@
 #include "identity/gallery_file.hpp"
 #include "identity/in_memory_profile_gallery.hpp"
+#include "common/durable_file.hpp"
 
 #include <opencv2/core/persistence.hpp>
 
@@ -152,12 +153,8 @@ namespace edge::identity {
             std::remove(tmp.c_str());
             return false;
         }
-        // 같은 파일시스템 안의 rename 은 원자적 → 저장 중 죽어도 기존 파일은 온전
-        if (std::rename(tmp.c_str(), path.c_str()) != 0) {
-            if (error) *error = "cannot rename " + tmp + " -> " + path;
-            std::remove(tmp.c_str());
-            return false;
-        }
-        return true;
+        // fsync(tmp) → rename → fsync(디렉터리). rename 만으로는 전원 차단 시 길이 0 파일이 남을 수 있다
+        // (ext4 지연 할당: 데이터보다 rename 이 먼저 디스크에 닿음). 실패 시 tmp 는 지우고 기존 파일 유지.
+        return common::commitTmpDurably(tmp, path, error);
     }
 }
