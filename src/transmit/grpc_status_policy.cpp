@@ -1,0 +1,49 @@
+#include "transmit/grpc_status_policy.hpp"
+
+namespace edge::transmit {
+
+    namespace {
+
+        enum class Kind { Ok, Rejected, Transient, Unauthorized, Unimplemented, Permanent };
+
+        Kind kindOf(int code, bool accepted) {
+            switch (static_cast<GrpcStatusCode>(code)) {
+            case GrpcStatusCode::Ok:
+                return accepted ? Kind::Ok : Kind::Rejected;
+            case GrpcStatusCode::Unavailable:         // 서버 다운, 연결 거부, 네트워크 단절, TLS handshake 실패
+            case GrpcStatusCode::DeadlineExceeded:    // 응답 지연(서버는 처리했을 수도 → 중복은 event_id 로)
+            case GrpcStatusCode::ResourceExhausted:   // 서버 과부하/쿼터
+                return Kind::Transient;
+            case GrpcStatusCode::Unauthenticated:     // 비밀번호 없음/틀림, 모르는 기기, 폐기된 기기
+                return Kind::Unauthorized;
+            case GrpcStatusCode::Unimplemented:
+                return Kind::Unimplemented;
+            default:                                   // PERMISSION_DENIED(본문 camera_id 불일치) 포함
+                return Kind::Permanent;
+            }
+        }
+
+    }
+
+    SendOutcome classifySendStatus(int code, bool accepted) {
+        switch (kindOf(code, accepted)) {
+        case Kind::Ok: return SendOutcome::Ok;
+        case Kind::Transient: return SendOutcome::Transient;
+        case Kind::Unauthorized: return SendOutcome::Unauthorized;
+        default: return SendOutcome::Permanent;
+        }
+    }
+
+    clip::ClipOutcome classifyClipStatus(int code, bool accepted) {
+        switch (kindOf(code, accepted)) {
+        case Kind::Ok: return clip::ClipOutcome::Ok;
+        case Kind::Transient: return clip::ClipOutcome::Transient;
+        case Kind::Unauthorized: return clip::ClipOutcome::Unauthorized;
+        // 메서드 없음 = 서버가 아직 클립을 구현하지 않음(또는 구 서버). 클립이 잘못된 게 아니므로
+        // dead-letter 로 보내지 않는다 — 서버가 업그레이드되면 쌓인 클립이 그대로 나가야 한다.
+        case Kind::Unimplemented: return clip::ClipOutcome::Unsupported;
+        default: return clip::ClipOutcome::Permanent;
+        }
+    }
+
+}

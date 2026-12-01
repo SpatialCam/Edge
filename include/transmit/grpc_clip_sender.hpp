@@ -16,8 +16,9 @@ namespace edge::transmit {
      * meta = 직렬화된 ClipHeader(encodeMeta). total_bytes 는 보낼 때 payload 크기로 다시 채운다
      * (스풀에 저장된 값보다 실제로 보내는 bytes 가 정답).
      *
-     * 분류: OK+accepted → Ok / OK+!accepted → Permanent / UNIMPLEMENTED → Unsupported /
-     *       isTransientGrpcCode(이벤트와 같은 규칙) → Transient / 그 외 → Permanent.
+     * 분류(classifyClipStatus, grpc_status_policy.hpp — 이벤트와 같은 규칙): OK+accepted → Ok /
+     *       OK+!accepted → Permanent / UNIMPLEMENTED → Unsupported / UNAUTHENTICATED → Unauthorized /
+     *       UNAVAILABLE·DEADLINE_EXCEEDED·RESOURCE_EXHAUSTED → Transient / 그 외 → Permanent.
      * 스트림 중간 실패(Write false)는 Finish() 의 상태로 판정한다(서버가 abort 한 사유가 거기 있음).
      *
      * 채널은 makeEdgeChannel 로 별도 생성(설정은 GrpcClientAgent 와 동일). 같은 args 라 gRPC 가 하위 연결을
@@ -50,8 +51,5 @@ namespace edge::transmit {
         struct Impl;
         std::unique_ptr<Impl> impl_;
     };
-
-    // gRPC status code(정수) → 클립 분류 (grpc 헤더 없이 테스트 가능하게 정수로). accepted 는 OK 일 때만 의미.
-    clip::ClipOutcome classifyClipStatus(int code, bool accepted);
 
 }

@@ -374,6 +374,8 @@ PipelineConfig PipelineConfig::from_env() {
     x.rpc_timeout_ms        = get_env_opt_int("GRPC_RPC_TIMEOUT_MS",         100, 60000);
     x.backoff_base_ms       = get_env_opt_int("TRANSMIT_BACKOFF_BASE_MS",     10, 60000);
     x.backoff_max_ms        = get_env_opt_int("TRANSMIT_BACKOFF_MAX_MS",     100, 600000);
+    x.auth_retry_base_ms    = get_env_opt_int("TRANSMIT_AUTH_RETRY_BASE_MS", 1000, 3600000);
+    x.auth_retry_max_ms     = get_env_opt_int("TRANSMIT_AUTH_RETRY_MAX_MS",  1000, 86400000);
     if (const auto en = get_env_opt_int("EVENT_STORE_ENABLED", 0, 1))
         cfg.event_store_enabled = (*en == 1);
     cfg.redis_host          = get_env("REDIS_HOST", "");

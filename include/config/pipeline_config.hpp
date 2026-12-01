@@ -145,6 +145,9 @@ struct PipelineConfig
         std::optional<int> rpc_timeout_ms;      // GrpcClientAgent
         std::optional<int> backoff_base_ms;     // EventForwarder
         std::optional<int> backoff_max_ms;      // EventForwarder (= 복구 후 재개까지 최대 지연)
+        // UNAUTHENTICATED 재시도 간격 — EventForwarder / ClipUploader 공용
+        std::optional<int> auth_retry_base_ms;
+        std::optional<int> auth_retry_max_ms;
         std::optional<int> redis_port;          // RedisEventStore
         std::optional<int> store_max_pending;
         std::optional<int> store_max_dead_letter;

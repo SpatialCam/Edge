@@ -14,7 +14,9 @@ namespace edge::clip {
     }
 
     ClipUploader::ClipUploader(Params p, ClipSpool& spool, IClipSender& sender)
-        : p_(p), spool_(spool), sender_(sender), delay_(p.backoff_base) {}
+        : p_(p), spool_(spool), sender_(sender), delay_(p.backoff_base), auth_delay_(p.auth_retry_base) {
+        if (p_.auth_retry_max < p_.auth_retry_base) p_.auth_retry_max = p_.auth_retry_base;
+    }
 
     ClipUploader::~ClipUploader() { stop(); }
 
@@ -31,9 +33,10 @@ namespace edge::clip {
         notify();
         if (thread_.joinable()) thread_.join();
         const auto s = stats();
-        spdlog::info("clip upload: totals sent={} ({:.1f} MB), transient={}, unsupported={}, dead={}, "
-                     "cancelled={}, spool pending={}", s.sent, s.sent_bytes / 1e6, s.transient, s.unsupported,
-                     s.dead, s.cancelled, spool_.stats().pending + spool_.stats().memory);
+        spdlog::info("clip upload: totals sent={} ({:.1f} MB), transient={}, unsupported={}, unauthorized={}, "
+                     "dead={}, cancelled={}, spool pending={}", s.sent, s.sent_bytes / 1e6, s.transient,
+                     s.unsupported, s.unauthorized, s.dead, s.cancelled,
+                     spool_.stats().pending + spool_.stats().memory);
     }
 
     void ClipUploader::notify() {
@@ -51,6 +54,8 @@ namespace edge::clip {
     }
 
     bool ClipUploader::step() {
+        // 인증 거부 보류 중: 새 클립 notify 로 깨어나도 보류 시각 전에는 보내지 않는다.
+        if (auth_blocked_ && Clock::now() < auth_retry_at_) return false;
         auto item = spool_.next();
         if (!item) return false;
 
@@ -79,6 +84,45 @@ namespace edge::clip {
             spdlog::info("clip upload: {} ok ({} KB, lag {:.2f}s)", item->event_id, item->payload.size() / 1024,
                          lag / 1000.0);
             delay_ = p_.backoff_base;
+            if (auth_blocked_) {
+                auth_blocked_ = false;
+                spdlog::info("clip upload: device credentials accepted again after {}s ({} rejection(s))",
+                             std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - auth_since_).count(),
+                             unauthorized_.load());
+            }
+            auth_delay_ = p_.auth_retry_base;
+            break;
+        }
+        case ClipOutcome::Unauthorized: {
+            spool_.retry(*item);
+            ++unauthorized_;
+            const auto now = Clock::now();
+            server_down_ = false;   // 서버에는 닿았다
+            delay_ = p_.backoff_base;
+            if (!auth_blocked_) {
+                auth_blocked_ = true;
+                auth_since_ = now;
+                last_auth_log_ = now;
+                auth_since_log_ = 0;
+                spdlog::error("clip upload: server rejected device credentials ({}) -> keeping clips (spool "
+                              "pending={}), retry in {}s",
+                              r.detail, spool_.stats().pending, auth_delay_.count() / 1000);
+            } else {
+                ++auth_since_log_;
+                if (now - last_auth_log_ >= p_.auth_log_every) {
+                    spdlog::warn("clip upload: still rejected by server ({}) for {}s, {} more rejection(s) -> "
+                                 "keeping clips (spool pending={}), next retry in {}s",
+                                 r.detail, std::chrono::duration_cast<std::chrono::seconds>(now - auth_since_).count(),
+                                 auth_since_log_, spool_.stats().pending, auth_delay_.count() / 1000);
+                    last_auth_log_ = now;
+                    auth_since_log_ = 0;
+                } else {
+                    spdlog::debug("clip upload: still unauthorized ({}), next in {}s", r.detail,
+                                  auth_delay_.count() / 1000);
+                }
+            }
+            auth_retry_at_ = now + auth_delay_;
+            auth_delay_ = std::min(auth_delay_ * 2, p_.auth_retry_max);
             break;
         }
         case ClipOutcome::Transient:
@@ -125,6 +169,7 @@ namespace edge::clip {
         s.unsupported = unsupported_;
         s.dead = dead_;
         s.cancelled = cancelled_;
+        s.unauthorized = unauthorized_;
         s.sent_bytes = sent_bytes_;
         s.last_lag_ms = last_lag_ms_;
         return s;

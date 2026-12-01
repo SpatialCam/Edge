@@ -16,6 +16,9 @@ namespace edge::transmit {
         Ok,          // 서버가 수용(중복이어도 서버가 ack=true 면 Ok)
         Transient,   // 일시 오류(서버 다운/네트워크/과부하) → 보관, backoff 후 재시도
         Permanent,   // 결정적 오류(서버가 거부/레코드 손상) → 재시도해도 같음 → dead-letter
+        // 기기 자격 증명 거부(UNAUTHENTICATED). 레코드 잘못이 아니므로 버리지 않는다
+        // → 보관, 긴 backoff 후 재시도 (비밀번호가 고쳐지거나 서버 등록이 되면 그대로 배출)
+        Unauthorized,
     };
 
     struct SendResult {

@@ -17,11 +17,12 @@ namespace edge::transmit {
      * 이전 버전의 "4회 backoff 후 drop" 은 여기서 빠지고, 재시도는 forwarder 에서
      * 서버가 돌아올 때까지(보관 상한 안에서) 계속된다.
      *
-     * 분류 (gRPC status code):
-     *   Transient : UNAVAILABLE, DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED
-     *               (서버 다운/네트워크/과부하 — 시간이 지나면 성공할 수 있음)
-     *   Permanent : 그 외 non-OK, 그리고 OK 이지만 ack.accepted=false
-     *               (서버가 이 이벤트를 거부 — 같은 bytes 로 재시도해도 같음)
+     * 분류 (gRPC status code — 규칙의 단일 출처는 grpc_status_policy.hpp):
+     *   Transient    : UNAVAILABLE, DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED
+     *                  (서버 다운/네트워크/과부하/TLS handshake 실패 — 시간이 지나면 성공할 수 있음)
+     *   Unauthorized : UNAUTHENTICATED (기기 자격 증명 거부 — 보관, 긴 backoff)
+     *   Permanent    : 그 외 non-OK(PERMISSION_DENIED = 본문 camera_id 불일치 포함), 그리고 OK 이지만
+     *                  ack.accepted=false (서버가 이 이벤트를 거부 — 같은 bytes 로 재시도해도 같음)
      * 서버는 모르는 enum 값을 거부하지 않는다는 계약(proto 주석)이 있으므로,
      * Permanent 는 서버 버그/계약 위반 신호로 보고 dead-letter 로 보존한다.
      *
@@ -57,9 +58,5 @@ namespace edge::transmit {
         struct Impl;
         std::unique_ptr<Impl> impl_;
     };
-
-    // gRPC status code(정수) → Transient 여부. 분류 규칙의 단일 출처
-    // (grpc 헤더 없이 테스트할 수 있게 정수로 받는다: grpc::StatusCode 값과 동일).
-    bool isTransientGrpcCode(int code);
 
 }

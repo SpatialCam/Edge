@@ -1,5 +1,6 @@
 #include "transmit/grpc_client_agent.hpp"
 #include "transmit/grpc_channel.hpp"
+#include "transmit/grpc_status_policy.hpp"
 
 #include "edge_event.grpc.pb.h"   // 빌드 디렉터리(generated)
 
@@ -11,17 +12,6 @@
 namespace edge::transmit {
 
     namespace pb = edge::event::v1;
-
-    bool isTransientGrpcCode(int code) {
-        switch (static_cast<grpc::StatusCode>(code)) {
-        case grpc::StatusCode::UNAVAILABLE:          // 서버 다운, 연결 거부, 네트워크 단절
-        case grpc::StatusCode::DEADLINE_EXCEEDED:    // 응답 지연(서버는 처리했을 수도 → 중복은 event_id 로)
-        case grpc::StatusCode::RESOURCE_EXHAUSTED:   // 서버 과부하/쿼터
-            return true;
-        default:
-            return false;
-        }
-    }
 
     struct GrpcClientAgent::Impl {
         Params params;
@@ -66,20 +56,12 @@ namespace edge::transmit {
         pb::Ack ack;
         const grpc::Status status = impl_->stub->SendMetadata(&ctx, dto, &ack);
 
-        if (status.ok()) {
-            if (ack.accepted()) {
-                res.outcome = SendOutcome::Ok;
-            } else {
-                res.outcome = SendOutcome::Permanent;
-                res.detail = "rejected by server (accepted=false)";
-            }
-            return res;
-        }
-
-        res.outcome = isTransientGrpcCode(status.error_code()) ? SendOutcome::Transient
-                                                               : SendOutcome::Permanent;
-        res.detail = "grpc " + std::to_string(static_cast<int>(status.error_code())) +
-                     ": " + status.error_message();
+        res.outcome = classifySendStatus(static_cast<int>(status.error_code()), ack.accepted());
+        if (!status.ok())
+            res.detail = "grpc " + std::to_string(static_cast<int>(status.error_code())) +
+                         ": " + status.error_message();
+        else if (!ack.accepted())
+            res.detail = "rejected by server (accepted=false)";
         return res;
     }
 

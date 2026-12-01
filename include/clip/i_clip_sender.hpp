@@ -23,6 +23,7 @@ namespace edge::clip {
         Transient,    // 일시 오류 → 보관, backoff 후 재시도
         Unsupported,  // 서버에 클립 메서드가 없음(UNIMPLEMENTED: 구 서버/클립 미구현) → 보관, 긴 간격으로 재시도
         Permanent,    // 형식 위반 등 결정적 거부 → dead-letter
+        Unauthorized, // 기기 자격 증명 거부(UNAUTHENTICATED) → 보관, 긴 간격으로 재시도 (클립 잘못이 아님)
     };
 
     struct ClipSendResult {

@@ -534,8 +534,12 @@ int main() {
         const auto spool_max = sp.max_bytes, spool_free = sp.min_free_bytes;
         clip_spool = std::make_unique<clip::ClipSpool>(std::move(sp));
 
-        clip_uploader = std::make_unique<clip::ClipUploader>(clip::ClipUploader::Params{}, *clip_spool,
-                                                             *clip_sender);
+        clip::ClipUploader::Params up;
+#ifdef USE_GRPC
+        if (xt.auth_retry_base_ms) up.auth_retry_base = std::chrono::milliseconds(*xt.auth_retry_base_ms);
+        if (xt.auth_retry_max_ms)  up.auth_retry_max  = std::chrono::milliseconds(*xt.auth_retry_max_ms);
+#endif
+        clip_uploader = std::make_unique<clip::ClipUploader>(up, *clip_spool, *clip_sender);
 
         clip::ClipPackager::Params kp;
         kp.camera_id = camera_id;
@@ -588,11 +592,12 @@ int main() {
         spdlog::info("{}: clip requested={}, completed={}, truncated={}, no_data={}, busy={}, open={}, "
                      "ring={:.1f}s/{} KB | packaged={} (raw={}), mux max={:.0f}ms | spool pending={} "
                      "({:.1f} MB, memory={}, dead={}, evicted={}, disk={}) | uploaded={} ({:.1f} MB), "
-                     "transient={}, unsupported={}, dead={}, last_lag={:.2f}s",
+                     "transient={}, unsupported={}, unauthorized={}, dead={}, last_lag={:.2f}s",
                      tag, r.requested, r.completed, r.truncated, r.no_data, r.rejected_busy, r.open,
                      r.ring_span_sec, r.ring_bytes / 1024, k.packaged, k.raw_fallback, k.max_mux_ms,
                      s.pending, s.pending_bytes / 1e6, s.memory, s.dead, s.evicted, s.disk_ok ? "ok" : "DOWN",
-                     u.sent, u.sent_bytes / 1e6, u.transient, u.unsupported, u.dead, u.last_lag_ms / 1000.0);
+                     u.sent, u.sent_bytes / 1e6, u.transient, u.unsupported, u.unauthorized, u.dead,
+                     u.last_lag_ms / 1000.0);
     };
 
     // ----------------------------------------------
@@ -857,6 +862,13 @@ int main() {
     fp.memory_capacity = event_queue.capacity();
     if (xt.backoff_base_ms) fp.backoff_base = std::chrono::milliseconds(*xt.backoff_base_ms);
     if (xt.backoff_max_ms)  fp.backoff_max  = std::chrono::milliseconds(*xt.backoff_max_ms);
+    if (xt.auth_retry_base_ms) fp.auth_backoff_base = std::chrono::milliseconds(*xt.auth_retry_base_ms);
+    if (xt.auth_retry_max_ms)  fp.auth_backoff_max  = std::chrono::milliseconds(*xt.auth_retry_max_ms);
+    // TLS 에서는 인증서 오류도 단절과 같은 UNAVAILABLE → 오래 이어지면 점검 항목을 남긴다.
+    if (cfg.grpc_tls)
+        fp.unavailable_hint = "if the network is up, check TLS: system clock (timedatectl), CA bundle "
+                              "GRPC_TLS_CA_FILE, server certificate/name for GRPC_SERVER_ADDRESS (gRPC's own "
+                              "'Handshake failed' lines in this log give the reason)";
     transmit::EventForwarder transmit_worker(
         fp, event_queue, grpc_agent, event_store,
         [camera_id](const graph::Event& ev, const transmit::EventStamp& st) {

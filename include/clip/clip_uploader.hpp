@@ -21,6 +21,9 @@ namespace edge::clip {
      *   Transient   → spool.retry(보관), backoff 200 ms → ×2 → 10 s 상한
      *   Unsupported → spool.retry(보관), unsupported_retry(60 s) 간격 — 서버가 클립을 구현하면 자동 재개
      *   Permanent   → spool.dead
+     *   Unauthorized → spool.retry(보관), auth 간격(30 s → ×2 → 10 min) 동안 전송 보류. 새 클립 notify 로
+     *                 깨어나도 보류 시각 전에는 보내지 않는다(거부될 게 뻔한 전송으로 서버 bcrypt 부하를 만들지 않게).
+     *                 첫 거부 error, 이후 auth_log_every 마다 warn 요약, 성공하면 info.
      *   종료 중 실패 → 결과와 무관하게 spool.retry (취소로 생긴 CANCELLED 를 영구 실패로 보지 않음)
      *
      * 종료: stop() 은 진행 중인 전송을 sender.cancel() 로 끊는다 → 느린 서버가 종료를 deadline 만큼 늦추지 않음.
@@ -33,10 +36,13 @@ namespace edge::clip {
             std::chrono::milliseconds backoff_max{10000};
             std::chrono::milliseconds unsupported_retry{60000};
             std::chrono::milliseconds idle_tick{1000};   // 할 일 없을 때도 이 주기로 스풀 확인(디스크 복구/외부 변화)
+            std::chrono::milliseconds auth_retry_base{30000};
+            std::chrono::milliseconds auth_retry_max{600000};
+            std::chrono::milliseconds auth_log_every{600000};
         };
 
         struct Stats {
-            std::uint64_t sent = 0, transient = 0, unsupported = 0, dead = 0, cancelled = 0;
+            std::uint64_t sent = 0, transient = 0, unsupported = 0, dead = 0, cancelled = 0, unauthorized = 0;
             std::uint64_t sent_bytes = 0;
             // 마지막 성공 클립의 이벤트 발생 → ack 지연(wall). 실시간 경로 확인용.
             std::int64_t last_lag_ms = 0;
@@ -50,7 +56,7 @@ namespace edge::clip {
         // 스풀에 새 클립이 들어왔음을 알린다(대기 중이면 즉시 깨움). 어느 스레드에서나.
         void notify();
 
-        // 1건 처리(테스트용 공개). 보낼 게 없으면 false.
+        // 1건 처리(테스트용 공개). 보낼 게 없거나 인증 거부로 보류 중이면 false.
         bool step();
 
         Stats stats() const;
@@ -70,7 +76,16 @@ namespace edge::clip {
         bool woken_ = false;
         std::chrono::milliseconds delay_;
         bool server_down_ = false;   // 상태 전이 로그용
-        std::atomic<std::uint64_t> sent_{0}, transient_{0}, unsupported_{0}, dead_{0}, cancelled_{0}, sent_bytes_{0};
+        // UNAUTHENTICATED 보류 상태 (업로더 스레드 전용)
+        using Clock = std::chrono::steady_clock;
+        std::chrono::milliseconds auth_delay_;
+        bool auth_blocked_ = false;
+        Clock::time_point auth_retry_at_{};
+        Clock::time_point auth_since_{};
+        Clock::time_point last_auth_log_{};
+        std::uint64_t auth_since_log_ = 0;
+        std::atomic<std::uint64_t> sent_{0}, transient_{0}, unsupported_{0}, dead_{0}, cancelled_{0}, sent_bytes_{0},
+            unauthorized_{0};
         std::atomic<std::int64_t> last_lag_ms_{0};
     };
 

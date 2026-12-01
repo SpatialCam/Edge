@@ -1,7 +1,7 @@
 #include "transmit/grpc_clip_sender.hpp"
 
 #include "transmit/grpc_channel.hpp"
-#include "transmit/grpc_client_agent.hpp"   // isTransientGrpcCode — 분류 규칙의 단일 출처
+#include "transmit/grpc_status_policy.hpp"   // classifyClipStatus — 분류 규칙의 단일 출처
 
 #include "edge_event.grpc.pb.h"   // 빌드 디렉터리(generated)
 
@@ -14,15 +14,6 @@
 namespace edge::transmit {
 
     namespace pb = edge::event::v1;
-
-    clip::ClipOutcome classifyClipStatus(int code, bool accepted) {
-        if (code == static_cast<int>(grpc::StatusCode::OK))
-            return accepted ? clip::ClipOutcome::Ok : clip::ClipOutcome::Permanent;
-        // 메서드 없음 = 서버가 아직 클립을 구현하지 않음(또는 구 서버). 클립이 잘못된 게 아니므로
-        // dead-letter 로 보내지 않는다 — 서버가 업그레이드되면 쌓인 클립이 그대로 나가야 한다.
-        if (code == static_cast<int>(grpc::StatusCode::UNIMPLEMENTED)) return clip::ClipOutcome::Unsupported;
-        return isTransientGrpcCode(code) ? clip::ClipOutcome::Transient : clip::ClipOutcome::Permanent;
-    }
 
     struct GrpcClipSender::Impl {
         Params params;

@@ -5,8 +5,10 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <exception>
 #include <utility>
+#include <vector>
 
 namespace edge::transmit {
 
@@ -21,10 +23,13 @@ namespace edge::transmit {
           store_(store),
           encoder_(std::move(encoder)),
           stamper_(params_.camera_id),
-          delay_(params_.backoff_base) {
+          delay_(params_.backoff_base),
+          auth_delay_(params_.auth_backoff_base) {
         // 설정 오류 방어: max < base 면 "×2 후 max 로 자르기" 가 오히려 줄어든다.
         if (params_.backoff_max < params_.backoff_base) params_.backoff_max = params_.backoff_base;
+        if (params_.auth_backoff_max < params_.auth_backoff_base) params_.auth_backoff_max = params_.auth_backoff_base;
         if (params_.memory_capacity == 0) params_.memory_capacity = 1;
+        lat_us_.reserve(std::max<std::size_t>(params_.rpc_latency_window, 1));
     }
 
     EventForwarder::~EventForwarder() { stop(); }
@@ -181,7 +186,9 @@ namespace edge::transmit {
             return;
         }
 
+        const auto t0 = Clock::now();
         const SendResult r = sender_.sendOnce(rec);
+        const auto rpc_time = Clock::now() - t0;
 
         switch (r.outcome) {
         case SendOutcome::Ok: {
@@ -197,18 +204,24 @@ namespace edge::transmit {
                 mem_pending_ = memory_.size();
             }
             const auto n = ++sent_;
+            recordLatency(rpc_time);
             onSent();
             spdlog::debug("transmit: ok id={}", r.event_id);
             if (params_.log_every_sent > 0 && n % params_.log_every_sent == 0) {
+                const LatencySummary l = rpcLatency();
                 spdlog::info("transmit: sent={}, store_pending={}, memory={}, event_q={}, "
-                             "drop_event_q={}",
+                             "drop_event_q={}, rpc p50={:.1f}ms p95={:.1f}ms max={:.1f}ms (last {})",
                              n, store_ ? store_->pendingCount() : 0, memory_.size(),
-                             in_.size(), in_.dropped());
+                             in_.size(), in_.dropped(), l.p50_ms, l.p95_ms, l.max_ms, l.count);
             }
             break;
         }
         case SendOutcome::Transient:
             onTransient(r);
+            break;
+        case SendOutcome::Unauthorized:
+            // 레코드는 그대로(저장소/메모리 head). 같은 레코드부터 auth backoff 뒤 재시도.
+            onUnauthorized(r);
             break;
         case SendOutcome::Permanent:
             // 서버가 거부 → 같은 bytes 로 재시도해도 같다. 막고 있으면 뒤 이벤트가 전부
@@ -237,20 +250,100 @@ namespace edge::transmit {
                          "memory={})",
                          store_ ? store_->pendingCount() : 0, memory_.size());
         }
+        if (auth_blocked_) {
+            auth_blocked_ = false;
+            const auto secs = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - auth_since_).count();
+            spdlog::info("transmit: device credentials accepted again after {}s ({} rejection(s)) -> draining "
+                         "(store_pending={}, memory={})",
+                         secs, auth_failures_.load(), store_ ? store_->pendingCount() : 0, memory_.size());
+        }
+        auth_delay_ = params_.auth_backoff_base;
     }
 
     void EventForwarder::onTransient(const SendResult& r) {
         ++transient_;
-        next_attempt_ = Clock::now() + delay_;
+        const auto now = Clock::now();
+        next_attempt_ = now + delay_;
         if (!server_down_) {
             server_down_ = true;
+            down_since_ = now;
+            last_hint_ = Clock::time_point{};
             spdlog::warn("transmit: server unavailable ({}) -> keeping events, retry with "
                          "backoff {}..{}ms",
                          r.detail, params_.backoff_base.count(), params_.backoff_max.count());
         } else {
             spdlog::debug("transmit: retry failed ({}), next in {}ms", r.detail, delay_.count());
         }
+        // 장기 단절 진단: 인증서 문제도 단절과 같은 UNAVAILABLE 이라, 오래 이어지면 점검 항목을 알린다.
+        if (!params_.unavailable_hint.empty() && now - down_since_ >= params_.unavailable_hint_after &&
+            (last_hint_ == Clock::time_point{} || now - last_hint_ >= params_.unavailable_hint_every)) {
+            last_hint_ = now;
+            spdlog::error("transmit: server unreachable for {}s (last: {}), store_pending={}, memory={} -> {}",
+                          std::chrono::duration_cast<std::chrono::seconds>(now - down_since_).count(), r.detail,
+                          store_ ? store_->pendingCount() : 0, memory_.size(), params_.unavailable_hint);
+        }
         delay_ = std::min(delay_ * 2, params_.backoff_max);
+    }
+
+    void EventForwarder::onUnauthorized(const SendResult& r) {
+        ++auth_failures_;
+        const auto now = Clock::now();
+        next_attempt_ = now + auth_delay_;
+        // 서버에는 닿았다 → 네트워크 단절 상태·backoff 는 해제 (인증이 고쳐지면 바로 정상 간격으로)
+        server_down_ = false;
+        delay_ = params_.backoff_base;
+        const std::size_t pending = store_ ? store_->pendingCount() : 0;
+        if (!auth_blocked_) {
+            auth_blocked_ = true;
+            auth_since_ = now;
+            last_auth_log_ = now;
+            auth_since_log_ = 0;
+            spdlog::error("transmit: server rejected device credentials ({}) -> keeping events "
+                          "(store_pending={}, memory={}), retry in {}s. Check DEVICE_SECRET_FILE / CAMERA_ID and "
+                          "the camera registration on the server",
+                          r.detail, pending, memory_.size(), auth_delay_.count() / 1000);
+        } else {
+            ++auth_since_log_;
+            if (now - last_auth_log_ >= params_.auth_log_every) {
+                spdlog::warn("transmit: still rejected by server ({}) for {}s, {} more rejection(s) -> keeping "
+                             "events (store_pending={}, memory={}), next retry in {}s",
+                             r.detail, std::chrono::duration_cast<std::chrono::seconds>(now - auth_since_).count(),
+                             auth_since_log_, pending, memory_.size(), auth_delay_.count() / 1000);
+                last_auth_log_ = now;
+                auth_since_log_ = 0;
+            } else {
+                spdlog::debug("transmit: still unauthorized ({}), next in {}s", r.detail, auth_delay_.count() / 1000);
+            }
+        }
+        auth_delay_ = std::min(auth_delay_ * 2, params_.auth_backoff_max);
+    }
+
+    void EventForwarder::recordLatency(Clock::duration d) {
+        const auto us64 = std::chrono::duration_cast<std::chrono::microseconds>(d).count();
+        const auto us = static_cast<std::uint32_t>(std::min<std::int64_t>(std::max<std::int64_t>(us64, 0), UINT32_MAX));
+        ++rpc_ok_;
+        rpc_ok_total_us_ += us;
+        if (us > rpc_ok_max_us_.load()) rpc_ok_max_us_ = us;   // 쓰는 쪽은 워커 하나
+        const std::size_t cap = std::max<std::size_t>(params_.rpc_latency_window, 1);
+        if (lat_us_.size() < cap) {
+            lat_us_.push_back(us);
+        } else {
+            lat_us_[lat_pos_] = us;
+            lat_pos_ = (lat_pos_ + 1) % cap;
+        }
+    }
+
+    EventForwarder::LatencySummary EventForwarder::rpcLatency() const {
+        LatencySummary s;
+        if (lat_us_.empty()) return s;
+        std::vector<std::uint32_t> v(lat_us_);
+        std::sort(v.begin(), v.end());
+        auto at = [&](double p) { return v[static_cast<std::size_t>(p * static_cast<double>(v.size() - 1) + 0.5)] / 1000.0; };
+        s.count = v.size();
+        s.p50_ms = at(0.50);
+        s.p95_ms = at(0.95);
+        s.max_ms = v.back() / 1000.0;
+        return s;
     }
 
     void EventForwarder::finish() {
@@ -262,11 +355,18 @@ namespace edge::transmit {
         }
         const Stats s = stats();
         spdlog::info("transmit: totals accepted={}, sent={}, transient_failures={}, "
-                     "dead_lettered={}, rejected_dropped={}, memory_dropped={}, "
+                     "auth_failures={}, dead_lettered={}, rejected_dropped={}, memory_dropped={}, "
                      "encode_failed={}, store_pending={}",
-                     s.accepted, s.sent, s.transient_failures, s.dead_lettered,
+                     s.accepted, s.sent, s.transient_failures, s.auth_failures, s.dead_lettered,
                      s.rejected_dropped, s.memory_dropped, s.encode_failed,
                      store_ ? store_->pendingCount() : 0);
+        if (s.rpc_ok > 0) {
+            const LatencySummary l = rpcLatency();
+            spdlog::info("transmit: rpc latency (SendMetadata ok) n={}, mean={:.1f}ms, max={:.1f}ms | last {}: "
+                         "p50={:.1f}ms p95={:.1f}ms",
+                         s.rpc_ok, s.rpc_ok_total_us / 1000.0 / static_cast<double>(s.rpc_ok),
+                         s.rpc_ok_max_us / 1000.0, l.count, l.p50_ms, l.p95_ms);
+        }
     }
 
     EventForwarder::Stats EventForwarder::stats() const {
@@ -279,6 +379,10 @@ namespace edge::transmit {
         s.memory_dropped = mem_dropped_.load();
         s.encode_failed = encode_failed_.load();
         s.memory_pending = mem_pending_.load();
+        s.auth_failures = auth_failures_.load();
+        s.rpc_ok = rpc_ok_.load();
+        s.rpc_ok_total_us = rpc_ok_total_us_.load();
+        s.rpc_ok_max_us = rpc_ok_max_us_.load();
         return s;
     }
 

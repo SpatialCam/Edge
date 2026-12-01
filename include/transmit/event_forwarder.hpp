@@ -13,6 +13,7 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace edge::graph { struct Event; }
 
@@ -37,6 +38,17 @@ namespace edge::transmit {
      *   Ok        → 제거, backoff 해제
      *   Transient → 보관 유지, backoff(base→×2→max) 후 같은 레코드부터 재시도
      *   Permanent → 저장소면 dead-letter 로, 메모리면 로그 후 폐기. 다음 레코드로 진행
+     *   Unauthorized → 보관 유지, auth backoff(30 s → ×2 → 10 min) 후 같은 레코드부터 재시도.
+     *               기기 자격 증명 문제라 모든 레코드가 같은 결과 — 레코드를 버리면 backlog 전체가 사라진다.
+     *               간격이 긴 이유: 실패마다 TLS 연결 + 서버 bcrypt 검증 비용이 든다(즉시 실패 경로 없음).
+     *               첫 거부는 error, 이후 auth_log_every 마다 warn 요약, 성공하면 info.
+     *
+     * 진단: unavailable_hint 가 있으면(TLS 켜짐) Transient 가 unavailable_hint_after 이상 이어질 때
+     * error 로 점검 항목을 남긴다 — 인증서 오류(신뢰 못 하는 CA, 이름 불일치, 만료, 시계)는 gRPC 클라이언트에
+     * 단절과 같은 UNAVAILABLE 로만 오기 때문.
+     *
+     * RPC 소요시간: Ok 인 sendOnce 의 소요시간을 최근 rpc_latency_window 건 기억해 주기 로그·종료 로그에
+     * p50/p95/max 로 남긴다 (T_meta 의 RPC 구간 측정용).
      *
      * 전달 보장: at-least-once. 중복 경로(서버 저장 후 ack 유실, 저장소 timeout 후
      * 메모리 경로 사용 등)는 서버가 event_id 로 흡수한다.
@@ -60,6 +72,15 @@ namespace edge::transmit {
             std::chrono::milliseconds idle_tick{1000};     // 할 일 없을 때도 이 주기로 깨어남(저장소 복구 확인)
             std::size_t memory_capacity = 256;             // event_queue 와 같은 크기
             std::uint64_t log_every_sent = 10;             // 주기 로그 간격(전송 건수)
+            // UNAUTHENTICATED 재시도 간격. 자격 증명은 사람이 고쳐야 바뀌므로 길게.
+            std::chrono::milliseconds auth_backoff_base{30000};
+            std::chrono::milliseconds auth_backoff_max{600000};
+            std::chrono::milliseconds auth_log_every{600000};   // 거부가 이어질 때 warn 요약 주기
+            // 장기 UNAVAILABLE 진단 문구. 빈 값 = 진단 로그 끔(평문 개발 모드).
+            std::string unavailable_hint;
+            std::chrono::milliseconds unavailable_hint_after{300000};
+            std::chrono::milliseconds unavailable_hint_every{1800000};
+            std::size_t rpc_latency_window = 512;          // p50/p95 계산용 최근 Ok RPC 수
         };
 
         // 이 프로세스 기준 계측. 다른 스레드에서 읽어도 안전(atomic).
@@ -72,6 +93,17 @@ namespace edge::transmit {
             std::uint64_t memory_dropped = 0;   // 메모리 상한 초과로 폐기
             std::uint64_t encode_failed = 0;
             std::uint64_t memory_pending = 0;   // 현재 메모리 보관 수
+            std::uint64_t auth_failures = 0;    // Unauthorized 결과 수 (레코드는 보관)
+            // Ok 인 sendOnce 소요시간 (이 프로세스 누적). 분위수는 rpcLatency() — 워커 스레드 전용.
+            std::uint64_t rpc_ok = 0;
+            std::uint64_t rpc_ok_total_us = 0;
+            std::uint64_t rpc_ok_max_us = 0;
+        };
+
+        // 최근 rpc_latency_window 건의 Ok RPC 소요시간 분위수(ms). count=0 이면 측정 없음.
+        struct LatencySummary {
+            std::size_t count = 0;
+            double p50_ms = 0, p95_ms = 0, max_ms = 0;
         };
 
         EventForwarder(Params params,
@@ -99,6 +131,8 @@ namespace edge::transmit {
         bool step();
 
         Stats stats() const;
+        // 워커 스레드(또는 start() 없이 step() 을 돌리는 테스트)에서만 호출.
+        LatencySummary rpcLatency() const;
 
     private:
         using Clock = std::chrono::steady_clock;
@@ -110,6 +144,8 @@ namespace edge::transmit {
         void sendOne();
         void onSent();
         void onTransient(const SendResult& r);
+        void onUnauthorized(const SendResult& r);
+        void recordLatency(Clock::duration d);
         void finish();
         bool hasWork() const;
 
@@ -129,11 +165,25 @@ namespace edge::transmit {
         Clock::time_point next_attempt_{};
         std::chrono::milliseconds delay_;
         bool server_down_ = false;     // 상태 전이 로그용(끊김/복구 때 1번씩만)
+        Clock::time_point down_since_{};   // 이번 단절 시작(첫 Transient)
+        Clock::time_point last_hint_{};    // 마지막 진단 로그. {} = 이번 단절에서 아직 없음
+
+        // UNAUTHENTICATED 상태 (네트워크 backoff 와 별개)
+        std::chrono::milliseconds auth_delay_;
+        bool auth_blocked_ = false;
+        Clock::time_point auth_since_{};
+        Clock::time_point last_auth_log_{};
+        std::uint64_t auth_since_log_ = 0;   // 마지막 요약 이후 거부 수
+
+        // 최근 Ok RPC 소요시간(us) 링
+        std::vector<std::uint32_t> lat_us_;
+        std::size_t lat_pos_ = 0;
 
         std::thread thread_;
 
         std::atomic<std::uint64_t> accepted_{0}, sent_{0}, transient_{0}, dead_{0},
-            rejected_{0}, mem_dropped_{0}, encode_failed_{0}, mem_pending_{0};
+            rejected_{0}, mem_dropped_{0}, encode_failed_{0}, mem_pending_{0}, auth_failures_{0},
+            rpc_ok_{0}, rpc_ok_total_us_{0}, rpc_ok_max_us_{0};
     };
 
 }
