@@ -115,7 +115,6 @@ list(APPEND EDGE_SOURCES
     # identity 모듈 (정체성 갤러리 — CUDA 무관)
     src/identity/in_memory_profile_gallery.cpp
     src/identity/gallery_file.cpp
-    src/identity/unknown_id_sequence.cpp
     src/identity/unknown_id.cpp
     src/common/durable_file.cpp
 )
