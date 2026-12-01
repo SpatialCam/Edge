@@ -1,7 +1,7 @@
 #!/bin/bash
 # 시험용 인증서 생성 (grpc_auth_mock.py 용). 운영에는 쓰지 않는다 — 운영은 EC2 nginx 의 Let's Encrypt.
 #
-# 만드는 것 (<outdir>, 기본 ./certs):
+# 만드는 것 (<outdir>, 기본 ${TMPDIR:-/tmp}/sc-auth/certs — 레포 안에 시험 키를 만들지 않게):
 #   ca.pem / ca.key                  시험용 CA (엣지 GRPC_TLS_CA_FILE 에 넣는다)
 #   server.pem / server.key          SAN = localhost, 127.0.0.1   (정상)
 #   wrongname.pem / wrongname.key    SAN = wrong.example          (이름 불일치 시험)
@@ -9,7 +9,7 @@
 #
 # 사용: tools/grpc_auth_mock/make_test_certs.sh [outdir]
 set -euo pipefail
-out=${1:-certs}
+out=${1:-${TMPDIR:-/tmp}/sc-auth/certs}
 mkdir -p "$out"
 cd "$out"
 

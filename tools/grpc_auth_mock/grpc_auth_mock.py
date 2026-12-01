@@ -11,6 +11,9 @@
 
 비밀번호는 --secret-file 을 요청마다 다시 읽는다 → 서버 쪽 비밀번호 교체(틀림 → 맞음)를 재시작 없이 시험.
 --accept-any 는 metadata 검사를 끈다(평문 회귀용, 예전 mock_server 와 같은 동작).
+--inject-status CODE 는 인증보다 먼저 모든 RPC 를 그 상태로 끝낸다 — nginx/서버 장애가 엣지에 어떤 상태로 보이고
+엣지가 그걸 어떻게 처리하는지(보관/dead-letter) 시험. gRPC 의 HTTP→status 매핑(grpc doc/http-grpc-status-mapping.md):
+  400→INTERNAL, 401→UNAUTHENTICATED, 403→PERMISSION_DENIED, 404→UNIMPLEMENTED, 429/502/503/504→UNAVAILABLE, 그 외→UNKNOWN
 
 stub 은 시작할 때 <repo>/proto/edge_event.proto 에서 임시 폴더로 생성한다(생성물을 레포에 두지 않음).
 
@@ -25,11 +28,12 @@ stub 은 시작할 때 <repo>/proto/edge_event.proto 에서 임시 폴더로 생
 """
 
 import argparse
+import atexit
 import collections
 import datetime as dt
 import importlib
-import os
 import pathlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -44,6 +48,7 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 
 def load_stubs():
     out = tempfile.mkdtemp(prefix="grpc_auth_mock_")
+    atexit.register(shutil.rmtree, out, True)   # 생성한 stub 폴더는 종료 시 지운다
     proto_dir = REPO / "proto"
     subprocess.run([sys.executable, "-m", "grpc_tools.protoc", f"-I{proto_dir}", f"--python_out={out}",
                     f"--grpc_python_out={out}", str(proto_dir / "edge_event.proto")], check=True)
@@ -95,27 +100,35 @@ class AuthInterceptor(grpc.ServerInterceptor):
             return False, "invalid device credentials"
         return True, ""
 
+    @staticmethod
+    def aborting(handler, code, why):
+        def abort_unary(request, context):
+            context.abort(code, why)
+
+        def abort_stream(request_iterator, context):
+            context.abort(code, why)   # 스트림 본문을 읽지 않는다
+
+        if handler is not None and handler.request_streaming:
+            return grpc.stream_unary_rpc_method_handler(abort_stream)
+        return grpc.unary_unary_rpc_method_handler(abort_unary)
+
     def intercept_service(self, continuation, details):
         md = {k: v for k, v in details.invocation_metadata}
-        ok, why = self.check(md)
         name = method_name(details.method)
+        if self.args.inject_status:
+            # 프록시/서버 장애 흉내: 인증보다 먼저 (nginx 가 upstream 전에 끊는 것과 같은 위치)
+            code = grpc.StatusCode[self.args.inject_status]
+            count(f"{name}:INJECTED_{self.args.inject_status}")
+            log(f"{name:16s} injected {self.args.inject_status}")
+            return self.aborting(continuation(details), code, f"injected {self.args.inject_status}")
+        ok, why = self.check(md)
         if ok:
             return continuation(details)
         count(f"{name}:UNAUTHENTICATED")
         # 비밀번호 값은 로그에 남기지 않는다 (실서버도 마찬가지여야 함)
         log(f"{name:16s} UNAUTHENTICATED ({why}) camera={md.get('x-camera-id')!r} "
             f"secret={'present' if 'x-device-secret' in md else 'absent'}")
-        handler = continuation(details)
-
-        def abort_unary(request, context):
-            context.abort(grpc.StatusCode.UNAUTHENTICATED, why)
-
-        def abort_stream(request_iterator, context):
-            context.abort(grpc.StatusCode.UNAUTHENTICATED, why)   # 스트림 본문을 읽지 않는다
-
-        if handler is not None and handler.request_streaming:
-            return grpc.stream_unary_rpc_method_handler(abort_stream)
-        return grpc.unary_unary_rpc_method_handler(abort_unary)
+        return self.aborting(continuation(details), grpc.StatusCode.UNAUTHENTICATED, why)
 
 
 class Service(pb_grpc.EdgeEventServiceServicer):
@@ -179,6 +192,8 @@ def main():
     ap.add_argument("--camera-id", default="cam-dev-1", help="등록된 기기 id")
     ap.add_argument("--secret-file", help="등록된 기기 비밀번호 파일 (요청마다 다시 읽음)")
     ap.add_argument("--accept-any", action="store_true", help="metadata 검사 끔")
+    ap.add_argument("--inject-status", choices=[c.name for c in grpc.StatusCode if c.name != "OK"],
+                    help="모든 RPC 를 인증 전에 이 상태로 끝냄 (프록시/서버 장애 흉내)")
     args = ap.parse_args()
     if not args.accept_any and not args.secret_file:
         ap.error("--secret-file is required unless --accept-any")
@@ -198,7 +213,8 @@ def main():
         sys.exit(f"cannot bind {addr}")
     server.start()
     log(f"grpc_auth_mock listening on {addr} ({'plaintext' if args.plaintext else 'TLS ' + args.cert}), "
-        f"device={args.camera_id}, auth={'OFF' if args.accept_any else 'on'}")
+        f"device={args.camera_id}, auth={'OFF' if args.accept_any else 'on'}"
+        + (f", inject={args.inject_status}" if args.inject_status else ""))
 
     done = threading.Event()
     for s in (signal.SIGINT, signal.SIGTERM):
