@@ -162,7 +162,9 @@ int main() {
     sec_in.server_name_override = cfg.grpc_tls_server_name;
     sec_in.secret_file = cfg.device_secret_file;
     sec_in.camera_id = cfg.camera_id;
+    sec_in.server_address = cfg.grpc_server_address;
     const transmit::SecuritySetup sec = transmit::prepareTransmitSecurity(sec_in);
+    for (const auto& a : sec.alerts) spdlog::error("grpc security: {}", a);
     for (const auto& w : sec.warnings) spdlog::warn("grpc security: {}", w);
     if (!sec.ok) {
         spdlog::error("grpc security: {}", sec.error);

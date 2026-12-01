@@ -16,6 +16,9 @@
 #include <string_view>
 #include <vector>
 
+#include <sys/stat.h>
+#include <sys/types.h>
+
 namespace edge::transmit {
 
     inline constexpr const char* kCameraIdMetadataKey = "x-camera-id";
@@ -46,22 +49,35 @@ namespace edge::transmit {
     // gRPC ASCII metadata 값으로 쓸 수 있는가: 비어 있지 않고, 모든 바이트가 0x21–0x7E(공백·제어문자 없음).
     bool isValidMetadataValue(std::string_view v);
 
+    // gRPC 대상 주소가 이 기기 안인가 (localhost, 127.0.0.0/8, ::1, unix:, 빈 값 = agent 기본 localhost).
+    // 평문(GRPC_TLS=0)이 원격으로 나가는지 판단하는 데 쓴다.
+    bool isLoopbackAddress(std::string_view target);
+
+    // 비밀번호 파일 메타데이터 검사 (fstat 결과): 일반 파일, group/other 권한 없음, 소유자 = 실행 사용자 또는 root.
+    // 문제가 없으면 빈 문자열. euid 를 인자로 받아 다른 소유자 경로를 시험할 수 있게.
+    std::string checkSecretFileStat(const struct stat& st, uid_t euid, const std::string& path);
+
     struct SecretLoadResult {
         bool ok = false;
         std::string secret;   // ok 일 때만
         std::string error;    // 사람이 읽을 사유 (비밀번호 값은 넣지 않는다)
     };
-    // 비밀번호 파일 읽기 + 검증: 일반 파일, group/other 권한 비트 없음(0600 류), 끝 개행(\n, \r\n) 제거 후
-    // 비어 있지 않음, kMaxSecretBytes 이하, isValidMetadataValue.
+    // 비밀번호 파일 읽기 + 검증: open(O_CLOEXEC) 후 같은 fd 를 fstat 해 checkSecretFileStat (검사한 파일 = 읽는 파일),
+    // UTF-8 BOM 거부(안내 문구), 끝 개행(\n, \r\n) 제거 후 비어 있지 않음, kMaxSecretBytes 이하, isValidMetadataValue.
     SecretLoadResult loadDeviceSecret(const std::string& path);
 
     struct CaLoadResult {
         bool ok = false;
         std::string pem;
-        int certs = 0;        // "-----BEGIN CERTIFICATE-----" 개수
+        int markers = 0;      // "-----BEGIN CERTIFICATE-----" 개수
+        int certs = 0;        // 실제로 파싱된 인증서 수 (0 이면 거부). 검증기 = caValidatorName()
         std::string error;
+        std::string warning;  // 파싱 안 되는 블록이 섞여 있음 (markers != certs)
     };
     CaLoadResult loadCaBundle(const std::string& path);
+    // CA 블록 검증기 이름: "OpenSSL X.509"(개발 헤더 있음, PEM_read_bio_X509) 또는 "DER structure"(내장 대체 검사:
+    // base64 → Certificate SEQUENCE{SEQUENCE, SEQUENCE, BIT STRING} 구조·길이). 시작 로그 summary 에 표시.
+    const char* caValidatorName();
 
     // PipelineConfig 에서 넘어오는 원시 설정 (config 는 transmit 헤더를 모르므로 main 이 옮겨 담는다).
     struct SecurityInput {
@@ -70,23 +86,27 @@ namespace edge::transmit {
         std::string server_name_override;
         std::string secret_file;   // 빈 값 = 인증 metadata 안 보냄 (TLS 면 시작 거부)
         std::string camera_id;     // 원시값(빈 값 가능). 인증이 켜지면 필수
+        std::string server_address;   // GRPC_SERVER_ADDRESS 원시값(빈 값 = agent 기본 localhost) — 평문 원격 경고용
     };
 
     struct SecuritySetup {
         bool ok = false;
         std::string error;                   // ok=false 일 때 시작 거부 사유
-        std::vector<std::string> warnings;   // 시작은 하되 알릴 것 (평문으로 비밀번호 전송 등)
+        std::vector<std::string> warnings;   // 시작은 하되 알릴 것 (평문 loopback 으로 비밀번호 전송, name override 등)
+        std::vector<std::string> alerts;     // 시작은 하되 error 로 알릴 것 (평문으로 원격 서버에 전송)
         ChannelSecurity channel;
         DeviceCredential credential;
         int ca_certs = 0;
         std::string summary;                 // 시작 로그 한 줄 (비밀번호 값 없음)
     };
     // 규칙:
-    //   tls && CA 파일 못 읽음/인증서 0개        → 거부
+    //   tls && CA 파일 못 읽음/파싱되는 인증서 0개 → 거부 (일부만 깨졌으면 경고)
     //   tls && secret_file 비어 있음             → 거부 (운영 경로에서 인증 없이 나가지 않게)
+    //   tls && server_name_override              → 경고 (개발 전용)
     //   secret_file 지정 && 로드 실패            → 거부 (권한이 열려 있으면 chmod 600 안내)
     //   인증 켜짐 && camera_id 비어 있음/형식 위반 → 거부
-    //   !tls && 인증 켜짐                         → 경고 (평문으로 비밀번호 전송 — 개발 전용)
+    //   !tls && loopback 아닌 서버               → alert(error 로그) — 비밀번호 유무와 무관, 허용 스위치 없음
+    //   !tls && loopback && 인증 켜짐            → 경고 (평문으로 비밀번호 전송 — 개발 전용)
     //   !tls && server_name_override             → 경고 (무시됨)
     SecuritySetup prepareTransmitSecurity(const SecurityInput& in);
 

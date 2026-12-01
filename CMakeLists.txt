@@ -28,6 +28,17 @@ pkg_check_modules(GST REQUIRED
     gstreamer-app-1.0)
 find_package(OpenCV REQUIRED)
 find_package(spdlog REQUIRED)
+# libcrypto(선택): 있으면 transmit_security 가 CA 묶음을 OpenSSL 로 실제 파싱(PEM_read_bio_X509), 없으면 내장
+# DER 구조 검사. gRPC 패키지는 런타임 libssl 만 끌어와 개발 헤더(libssl-dev)가 없을 수 있다.
+find_package(OpenSSL QUIET)
+if(OPENSSL_FOUND)
+    add_compile_definitions(EDGE_HAVE_OPENSSL)
+    set(EDGE_CRYPTO_LIBS OpenSSL::Crypto)
+    message(STATUS "OpenSSL ${OPENSSL_VERSION}: CA bundle checked by X.509 parse")
+else()
+    set(EDGE_CRYPTO_LIBS "")
+    message(STATUS "OpenSSL dev headers not found (libssl-dev): CA bundle checked by DER structure")
+endif()
 
 if(USE_GRPC)
     # protobuf/gRPC 는 빌드머신 설치 의존(엔진과 달리 GPU 아키텍처 종속은 아님).
@@ -187,6 +198,7 @@ target_link_libraries(edge_capture PRIVATE
     ${GST_LIBRARIES}
     ${OpenCV_LIBS}
     spdlog::spdlog
+    ${EDGE_CRYPTO_LIBS}
     pthread
 )
 
@@ -253,7 +265,7 @@ add_executable(transmit_auth_check
     src/graph/spatio_temporal_graph.cpp
 )
 target_include_directories(transmit_auth_check PRIVATE include ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(transmit_auth_check PRIVATE ${OpenCV_LIBS} spdlog::spdlog pthread)
+target_link_libraries(transmit_auth_check PRIVATE ${OpenCV_LIBS} spdlog::spdlog ${EDGE_CRYPTO_LIBS} pthread)
 
 if(USE_GRPC)
     # 생성 헤더는 빌드 디렉터리에 있으므로 include path 추가
@@ -280,7 +292,7 @@ if(USE_GRPC)
         ${GRPC_SRCS}
     )
     target_include_directories(grpc_auth_probe PRIVATE include ${PROTO_GEN_DIR})
-    target_link_libraries(grpc_auth_probe PRIVATE spdlog::spdlog)
+    target_link_libraries(grpc_auth_probe PRIVATE spdlog::spdlog ${EDGE_CRYPTO_LIBS})
     if(gRPC_FOUND)
         target_link_libraries(grpc_auth_probe PRIVATE gRPC::grpc++ protobuf::libprotobuf)
     else()

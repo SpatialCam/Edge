@@ -3,10 +3,13 @@
 // 검증 항목:
 //   1) metadata 값 규칙: 0x21–0x7E 만 (서버 발급 base64url 24자 통과, 공백/제어/비ASCII 거부)
 //   2) 비밀번호 파일: 0600 + 끝 개행 제거, \r\n 제거, group/other 권한 → 거부(chmod 600 안내),
-//      없음/빈 파일/공백/여러 줄/너무 김/디렉터리 → 거부, 오류 문구에 비밀번호 값이 없음
+//      없음/빈 파일/공백/여러 줄/너무 김/디렉터리/BOM → 거부, 오류 문구에 비밀번호 값이 없음,
+//      심볼릭 링크는 대상 기준, 소유자 = 실행 사용자 또는 root (합성 stat 으로 다른 uid 경로)
 //   3) 문서화한 생성 방법: install -m 600 /dev/null <path> 후 쓰기 → 통과 / umask 022 에서 그냥 쓰기 → 거부
-//   4) CA 묶음: PEM 개수, PEM 없음/파일 없음 거부, 시스템 묶음(있으면) 읽힘
-//   5) prepareTransmitSecurity 조합 규칙 (TLS 기본·평문 경고·CAMERA_ID 필수 등), summary 에 비밀번호 없음
+//   4) CA 묶음: OpenSSL 실제 파싱 개수, 마커만 있는 깨진 블록 → 거부, 깨진 블록 섞임 → 경고, 시스템 묶음 전부 파싱
+//   5) prepareTransmitSecurity 조합 규칙 (TLS 기본·평문 loopback 경고·평문 원격 alert·override 경고·
+//      CAMERA_ID 필수 등), summary 에 비밀번호 없음
+//  10) loopback 주소 판정 (평문 원격 alert 기준)
 //   6) 시계 검사: 빌드 날짜보다 하루 넘게 이르면 unsynced
 //   7) gRPC 상태 코드 분류표 (이벤트/클립): UNAUTHENTICATED → Unauthorized, PERMISSION_DENIED → Permanent 등
 //   8) EventForwarder + 가짜 sender (메모리 모드): Unauthorized 면 레코드 유지·dead/rejected 0·같은 레코드부터
@@ -75,8 +78,33 @@ namespace {
 
     bool contains(const std::string& s, const std::string& needle) { return s.find(needle) != std::string::npos; }
 
-    const std::string kPem1 = "-----BEGIN CERTIFICATE-----\nMIIBfake1\n-----END CERTIFICATE-----\n";
-    const std::string kPem2 = "-----BEGIN CERTIFICATE-----\nMIIBfake2\n-----END CERTIFICATE-----\n";
+    // 실제로 파싱되는 자체 서명 인증서 2개 (EC P-256, 시험 전용 — 유효기간은 파싱과 무관)
+    const std::string kPem1 =
+        "-----BEGIN CERTIFICATE-----\n"
+        "MIIBljCCATugAwIBAgIUUjK319LNAnf+H8JmiANS7Oc/lh0wCgYIKoZIzj0EAwIw\n"
+        "HzEdMBsGA1UEAwwUdHJhbnNtaXQtYXV0aC1jaGVjay0wIBcNMjYxMjAxMDQzNTIw\n"
+        "WhgPMjEyNjExMDcwNDM1MjBaMB8xHTAbBgNVBAMMFHRyYW5zbWl0LWF1dGgtY2hl\n"
+        "Y2stMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE+WbSTTxm1H9GhqAMXrOcAGGr\n"
+        "TecWY6fuvKrEJAD2r9O7T4MvWF8PafvOTP5Pzi676YIPJXmC868jjXK0MNYLxaNT\n"
+        "MFEwHQYDVR0OBBYEFEOdGtIbAUV/z4S213BRgqbI+ZnzMB8GA1UdIwQYMBaAFEOd\n"
+        "GtIbAUV/z4S213BRgqbI+ZnzMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwID\n"
+        "SQAwRgIhAK4V8p+eMdNViJeRhRThMsie/Y1duF5G7AYLBxXXWvoZAiEA1PL8R22h\n"
+        "vpJpJhiKf8eo2omrSf7v4mH59RaRcRLBmSQ=\n"
+        "-----END CERTIFICATE-----\n";
+    const std::string kPem2 =
+        "-----BEGIN CERTIFICATE-----\n"
+        "MIIBljCCATugAwIBAgIUMlpeoRgQ7htxWrk3xlGGhwXXeTEwCgYIKoZIzj0EAwIw\n"
+        "HzEdMBsGA1UEAwwUdHJhbnNtaXQtYXV0aC1jaGVjay0wIBcNMjYxMjAxMDQzNTIw\n"
+        "WhgPMjEyNjExMDcwNDM1MjBaMB8xHTAbBgNVBAMMFHRyYW5zbWl0LWF1dGgtY2hl\n"
+        "Y2stMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtXbzPt4jfEriJ7dOUk4nrq1P\n"
+        "PWowjGfZy7Fdaf3HoFRY3Wa+6zqOR39jIvAJDteTwmtT82SH6t+JZ6x64TahNqNT\n"
+        "MFEwHQYDVR0OBBYEFLolatgHAI+fHEXJ0pyyoMTeKSR+MB8GA1UdIwQYMBaAFLol\n"
+        "atgHAI+fHEXJ0pyyoMTeKSR+MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwID\n"
+        "SQAwRgIhAPqDLGUI7CrMs3XhA1vFyLbE84CQuwub49v3v90U6bQiAiEAh0EC5b6g\n"
+        "P7Tb+k7FrxlaABi8IaPee7/NomJ9ps329No=\n"
+        "-----END CERTIFICATE-----\n";
+    // 마커만 있고 내용이 깨진 블록 (예전 검사 = 마커 수만 셈 → 통과했던 형태)
+    const std::string kPemBroken = "-----BEGIN CERTIFICATE-----\nMIIBfake1\n-----END CERTIFICATE-----\n";
     // 서버 CameraService 발급 형식 = base64url 24자
     const std::string kSecret = "Ab-_0123456789xyzXYZ_-aQ";
 
@@ -168,7 +196,41 @@ namespace {
         r = transmit::loadDeviceSecret(d);
         CHECK(!r.ok && contains(r.error, "regular"), "directory -> refused (err=%s)", r.error.c_str());
         ::rmdir(d.c_str());
+
+        // UTF-8 BOM (Windows 메모장 저장) → 원인을 알려 주는 문구
+        writeFile(p, "\xEF\xBB\xBF" + kSecret + "\r\n", 0600);
+        r = transmit::loadDeviceSecret(p);
+        CHECK(!r.ok && contains(r.error, "BOM"), "UTF-8 BOM -> refused with hint (err=%s)", r.error.c_str());
+
+        // 심볼릭 링크 → 대상 파일 기준으로 검사·읽기 (open 이 따라감, fstat 은 대상)
+        writeFile(p, kSecret + "\n", 0600);
+        const std::string link = path("secret_link");
+        ::unlink(link.c_str());
+        CHECK(::symlink(p.c_str(), link.c_str()) == 0, "symlink created");
+        r = transmit::loadDeviceSecret(link);
+        CHECK(r.ok && r.secret == kSecret, "symlink to a 0600 file -> ok (err=%s)", r.error.c_str());
+        ::chmod(p.c_str(), 0644);
+        r = transmit::loadDeviceSecret(link);
+        CHECK(!r.ok && contains(r.error, "chmod 600"), "symlink to a 0644 file -> refused by the target's mode");
+        ::unlink(link.c_str());
         ::unlink(p.c_str());
+
+        // 소유자 규칙 (fstat 결과를 합성 — 다른 uid 파일은 root 없이 만들 수 없으므로)
+        struct stat st {};
+        st.st_mode = S_IFREG | 0600;
+        const uid_t me = ::geteuid();
+        st.st_uid = me;
+        CHECK(transmit::checkSecretFileStat(st, me, "f").empty(), "owned by the running user -> ok");
+        st.st_uid = 0;
+        CHECK(transmit::checkSecretFileStat(st, me, "f").empty(), "owned by root -> ok");
+        st.st_uid = me == 4242 ? 4243 : 4242;
+        const std::string ow = transmit::checkSecretFileStat(st, me, "f");
+        CHECK(contains(ow, "owned by uid") && contains(ow, "chown"), "owned by another user -> refused (%s)", ow.c_str());
+        st.st_uid = me;
+        st.st_mode = S_IFDIR | 0700;
+        CHECK(contains(transmit::checkSecretFileStat(st, me, "f"), "regular"), "directory -> refused");
+        st.st_mode = S_IFREG | 0660;
+        CHECK(contains(transmit::checkSecretFileStat(st, me, "f"), "group/other"), "group rw -> refused");
     }
 
     // ------------------------------------------------------------------
@@ -205,12 +267,29 @@ namespace {
         const std::string p = path("ca.pem");
         writeFile(p, kPem1 + kPem2, 0644);
         auto r = transmit::loadCaBundle(p);
-        CHECK(r.ok && r.certs == 2 && r.pem == kPem1 + kPem2, "two PEM blocks (certs=%d err=%s)", r.certs,
-              r.error.c_str());
+        CHECK(r.ok && r.certs == 2 && r.markers == 2 && r.warning.empty() && r.pem == kPem1 + kPem2,
+              "two parsable certificates (certs=%d err=%s)", r.certs, r.error.c_str());
 
         writeFile(p, "not a certificate\n", 0644);
         r = transmit::loadCaBundle(p);
-        CHECK(!r.ok && contains(r.error, "no PEM"), "no PEM -> refused (err=%s)", r.error.c_str());
+        CHECK(!r.ok && contains(r.error, "no parsable PEM"), "no PEM -> refused (err=%s)", r.error.c_str());
+
+        // 마커만 있는 깨진 블록: 예전(마커 개수) 검사는 통과했지만 이제 실제 파싱 → 거부
+        writeFile(p, kPemBroken, 0644);
+        r = transmit::loadCaBundle(p);
+        CHECK(!r.ok && r.markers == 1 && r.certs == 0 && contains(r.error, "no parsable"),
+              "markers only -> refused (err=%s)", r.error.c_str());
+
+        // 깨진 블록이 앞에 섞임: 뒤의 정상 인증서는 계속 파싱되고 경고
+        writeFile(p, kPemBroken + kPem1, 0644);
+        r = transmit::loadCaBundle(p);
+        CHECK(r.ok && r.markers == 2 && r.certs == 1 && contains(r.warning, "1 of 2"),
+              "broken + valid -> ok with warning (warn=%s)", r.warning.c_str());
+
+        // 깨진 블록이 뒤에 섞임
+        writeFile(p, kPem1 + kPemBroken + kPem2, 0644);
+        r = transmit::loadCaBundle(p);
+        CHECK(r.ok && r.markers == 3 && r.certs == 2, "valid + broken + valid -> 2 parsed (certs=%d)", r.certs);
 
         r = transmit::loadCaBundle(path("missing.pem"));
         CHECK(!r.ok, "missing -> refused");
@@ -218,8 +297,10 @@ namespace {
         struct stat st {};
         if (::stat(transmit::kDefaultCaBundle, &st) == 0) {
             r = transmit::loadCaBundle(transmit::kDefaultCaBundle);
-            CHECK(r.ok && r.certs > 50, "system bundle readable (certs=%d err=%s)", r.certs, r.error.c_str());
-            std::printf("  info: %s has %d certificates\n", transmit::kDefaultCaBundle, r.certs);
+            CHECK(r.ok && r.certs > 50 && r.certs == r.markers, "system bundle parses fully (certs=%d markers=%d err=%s)",
+                  r.certs, r.markers, r.error.c_str());
+            std::printf("  info: %s has %d certificates (all pass: %s)\n", transmit::kDefaultCaBundle, r.certs,
+                        transmit::caValidatorName());
         } else {
             ++g_skip;
             std::printf("  SKIP system bundle: %s not present\n", transmit::kDefaultCaBundle);
@@ -276,13 +357,29 @@ namespace {
         s = transmit::prepareTransmitSecurity(in2);
         CHECK(!s.ok && contains(s.error, "CAMERA_ID"), "camera id with space -> refused");
 
-        // f) 평문 + 비밀번호 → 경고
+        // f) 평문 + 비밀번호 + loopback → 경고 (error 아님)
         in2 = in;
         in2.tls = false;
         s = transmit::prepareTransmitSecurity(in2);
         CHECK(s.ok && s.credential.enabled() && !s.channel.tls, "plaintext + secret -> ok (err=%s)", s.error.c_str());
-        CHECK(s.warnings.size() == 1 && contains(s.warnings[0], "PLAINTEXT"), "plaintext warning");
+        CHECK(s.warnings.size() == 1 && contains(s.warnings[0], "PLAINTEXT") && s.alerts.empty(),
+              "plaintext loopback -> warning only");
         CHECK(s.channel.root_certs_pem.empty(), "no CA read in plaintext mode");
+
+        // f2) 평문 + 원격 주소 → alert(error 급), 비밀번호 유무 모두
+        in2.server_address = "192.168.0.10:50051";
+        s = transmit::prepareTransmitSecurity(in2);
+        CHECK(s.ok && s.alerts.size() == 1 && contains(s.alerts[0], "device secret and event data") &&
+              contains(s.alerts[0], "dev only") && s.warnings.empty(),
+              "plaintext remote + secret -> alert (alerts=%zu)", s.alerts.size());
+        in2.secret_file.clear();
+        s = transmit::prepareTransmitSecurity(in2);
+        CHECK(s.ok && s.alerts.size() == 1 && contains(s.alerts[0], "event data are sent in PLAINTEXT") &&
+              !contains(s.alerts[0], "device secret"),
+              "plaintext remote without secret -> alert too");
+        in2.server_address = "localhost:50051";
+        s = transmit::prepareTransmitSecurity(in2);
+        CHECK(s.ok && s.alerts.empty() && s.warnings.empty(), "plaintext loopback without secret -> quiet");
 
         // g) 평문 + 인증 없음 (예전 목 서버) → 경고 없음, CA 파일이 없어도 됨
         in2 = in;
@@ -311,6 +408,17 @@ namespace {
         s = transmit::prepareTransmitSecurity(in2);
         CHECK(s.ok && s.channel.server_name_override == "localhost" && contains(s.summary, "server_name_override"),
               "override passed to channel");
+        CHECK(s.warnings.size() == 1 && contains(s.warnings[0], "development only"), "override warns in TLS mode");
+
+        // k) CA 묶음에 깨진 블록 섞임 → 시작은 하되 경고
+        writeFile(ca, kPemBroken + kPem1, 0644);
+        s = transmit::prepareTransmitSecurity(in);
+        CHECK(s.ok && s.ca_certs == 1 && s.warnings.size() == 1 && contains(s.warnings[0], "do not parse"),
+              "partly broken CA bundle -> warning");
+        // l) 마커만 있는 CA → 거부
+        writeFile(ca, kPemBroken, 0644);
+        s = transmit::prepareTransmitSecurity(in);
+        CHECK(!s.ok && contains(s.error, "no parsable"), "markers-only CA bundle -> refused (err=%s)", s.error.c_str());
 
         ::unlink(ca.c_str());
         ::unlink(sec.c_str());
@@ -326,6 +434,18 @@ namespace {
         CHECK(!transmit::clockLooksUnsynced(b + 86400 * 365, b), "a year later -> fine");
         CHECK(!transmit::clockLooksUnsynced(0, 0), "unknown build date -> no judgement");
         CHECK(transmit::clockLooksUnsynced(0, b), "epoch clock (no RTC) -> unsynced");
+    }
+
+    // ------------------------------------------------------------------
+    void testLoopback() {
+        std::printf("[10] loopback address rule (plaintext remote alert)\n");
+        for (const char* a : {"", "localhost:50051", "LOCALHOST:1", "localhost", "127.0.0.1:50051", "127.1.2.3:5",
+                              "[::1]:50051", "::1", "dns:///localhost:50051", "ipv4:127.0.0.1:1", "unix:/tmp/s.sock"})
+            CHECK(transmit::isLoopbackAddress(a), "loopback: '%s'", a);
+        for (const char* a : {"10.0.0.5:50051", "192.168.0.10:50051", "api.example.com:443", "dns:///api.example.com:443",
+                              "[2001:db8::1]:443", "128.0.0.1:1", "localhost.example.com:443", "127.0.0.1.evil.com:443",
+                              "0.0.0.0:50051"})
+            CHECK(!transmit::isLoopbackAddress(a), "remote: '%s'", a);
     }
 
     // ------------------------------------------------------------------
@@ -596,6 +716,7 @@ int main() {
     testCaBundle();
     testPrepare();
     testClock();
+    testLoopback();
     testClassification();
     testForwarderUnauthorized();
     testUploaderUnauthorized();
