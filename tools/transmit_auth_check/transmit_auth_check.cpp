@@ -10,13 +10,18 @@
 //   5) prepareTransmitSecurity 조합 규칙 (TLS 기본·평문 loopback 경고·평문 원격 alert·override 경고·
 //      CAMERA_ID 필수 등), summary 에 비밀번호 없음
 //  10) loopback 주소 판정 (평문 원격 alert 기준)
+//  11) AuthGate (합성 시각): 간격 base→×2→max, 같은 회차 재거부는 간격 유지, 요약 주기, 구간 단위 복구 수,
+//      base 하한(Params 직접 경로)
+//  12) 이벤트 워커 ↔ 클립 업로더 인증 상태 공유: 한쪽 거부 = 양쪽 보류, 한쪽 수용 = 양쪽 해제
 //   6) 시계 검사: 빌드 날짜보다 하루 넘게 이르면 unsynced
-//   7) gRPC 상태 코드 분류표 (이벤트/클립): UNAUTHENTICATED → Unauthorized, PERMISSION_DENIED → Permanent 등
+//   7) gRPC 상태 코드 분류표 (이벤트/클립, UNKNOWN/ABORTED/DATA_LOSS/범위 밖 포함), 인증 통과 신호 코드,
+//      서버 메시지 다듬기(제어문자·길이)
 //   8) EventForwarder + 가짜 sender (메모리 모드): Unauthorized 면 레코드 유지·dead/rejected 0·같은 레코드부터
 //      재시도, 간격 base→×2→max, 성공 후 순서대로 배출, 로그(첫 거부 error 1회 / 복구 info) / Permanent 는 그 레코드만
-//      버리고 진행 / Ok RPC 소요시간 분위수 / 장기 Transient 진단 로그(after 이후 1회, every 주기)
+//      버리고 진행 / Ok RPC 소요시간 분위수 / 장기 Transient 진단 로그(after 이후 1회, every 주기) /
+//      Redis 모드(가짜 저장소) deadLetter 미호출 / Unauthorized↔Transient 교차 / Permanent 의 인증 해제 조건
 //   9) ClipUploader + 가짜 sender (메모리 스풀): Unauthorized 면 보관, 보류 시각 전 step 은 전송 안 함, 간격 ×2,
-//      성공 후 배출, dead 0
+//      성공 후 배출, dead 0 / 종료 중 도착한 Unauthorized = cancelled / 스레드 모드 + notify
 //
 // 실행: ./transmit_auth_check   (실패 시 exit 1)
 
@@ -24,6 +29,7 @@
 #include "clip/clip_uploader.hpp"
 #include "common/bounded_queue.hpp"
 #include "graph/spatio_temporal_graph.hpp"
+#include "transmit/auth_gate.hpp"
 #include "transmit/event_forwarder.hpp"
 #include "transmit/grpc_status_policy.hpp"
 #include "transmit/transmit_security.hpp"
@@ -31,12 +37,15 @@
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/ostream_sink.h>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -450,26 +459,93 @@ namespace {
 
     // ------------------------------------------------------------------
     void testClassification() {
-        std::printf("[7] gRPC status classification\n");
+        std::printf("[7] gRPC status classification, auth signal, message sanitizing\n");
         using transmit::SendOutcome;
         using clip::ClipOutcome;
-        struct Row { int code; bool accepted; SendOutcome ev; ClipOutcome cl; const char* what; };
+        struct Row { int code; bool accepted; SendOutcome ev; ClipOutcome cl; bool authed; const char* what; };
         const Row rows[] = {
-            {0, true, SendOutcome::Ok, ClipOutcome::Ok, "OK accepted"},
-            {0, false, SendOutcome::Permanent, ClipOutcome::Permanent, "OK accepted=false"},
-            {14, false, SendOutcome::Transient, ClipOutcome::Transient, "UNAVAILABLE (also TLS handshake failure)"},
-            {4, false, SendOutcome::Transient, ClipOutcome::Transient, "DEADLINE_EXCEEDED"},
-            {8, false, SendOutcome::Transient, ClipOutcome::Transient, "RESOURCE_EXHAUSTED"},
-            {16, false, SendOutcome::Unauthorized, ClipOutcome::Unauthorized, "UNAUTHENTICATED"},
-            {7, false, SendOutcome::Permanent, ClipOutcome::Permanent, "PERMISSION_DENIED (body camera_id)"},
-            {12, false, SendOutcome::Permanent, ClipOutcome::Unsupported, "UNIMPLEMENTED"},
-            {3, false, SendOutcome::Permanent, ClipOutcome::Permanent, "INVALID_ARGUMENT"},
-            {13, false, SendOutcome::Permanent, ClipOutcome::Permanent, "INTERNAL"},
-            {1, false, SendOutcome::Permanent, ClipOutcome::Permanent, "CANCELLED"},
+            {0, true, SendOutcome::Ok, ClipOutcome::Ok, true, "OK accepted"},
+            {0, false, SendOutcome::Permanent, ClipOutcome::Permanent, true, "OK accepted=false"},
+            {14, false, SendOutcome::Transient, ClipOutcome::Transient, false, "UNAVAILABLE (also TLS handshake failure)"},
+            {4, false, SendOutcome::Transient, ClipOutcome::Transient, false, "DEADLINE_EXCEEDED"},
+            {8, false, SendOutcome::Transient, ClipOutcome::Transient, false, "RESOURCE_EXHAUSTED"},
+            {16, false, SendOutcome::Unauthorized, ClipOutcome::Unauthorized, false, "UNAUTHENTICATED"},
+            {7, false, SendOutcome::Permanent, ClipOutcome::Permanent, true, "PERMISSION_DENIED (body camera_id)"},
+            {12, false, SendOutcome::Permanent, ClipOutcome::Unsupported, false, "UNIMPLEMENTED"},
+            {3, false, SendOutcome::Permanent, ClipOutcome::Permanent, true, "INVALID_ARGUMENT"},
+            {13, false, SendOutcome::Permanent, ClipOutcome::Permanent, false, "INTERNAL"},
+            {1, false, SendOutcome::Permanent, ClipOutcome::Permanent, false, "CANCELLED"},
+            {2, false, SendOutcome::Permanent, ClipOutcome::Permanent, false, "UNKNOWN (nginx HTTP 500)"},
+            {10, false, SendOutcome::Permanent, ClipOutcome::Permanent, false, "ABORTED"},
+            {15, false, SendOutcome::Permanent, ClipOutcome::Permanent, false, "DATA_LOSS"},
+            {17, false, SendOutcome::Permanent, ClipOutcome::Permanent, false, "out of range 17"},
+            {-1, false, SendOutcome::Permanent, ClipOutcome::Permanent, false, "out of range -1"},
+            {99, false, SendOutcome::Permanent, ClipOutcome::Permanent, false, "out of range 99"},
         };
         for (const auto& r : rows) {
             CHECK(transmit::classifySendStatus(r.code, r.accepted) == r.ev, "event: %s", r.what);
             CHECK(transmit::classifyClipStatus(r.code, r.accepted) == r.cl, "clip: %s", r.what);
+            CHECK(transmit::statusImpliesAuthenticated(r.code) == r.authed, "auth signal: %s", r.what);
+        }
+        // N1: 서버 메시지 다듬기
+        CHECK(transmit::sanitizeServerMessage("invalid device credentials") == "invalid device credentials",
+              "short clean message unchanged");
+        CHECK(transmit::sanitizeServerMessage("line1\nline2\r\t\x1b[31m") == "line1?line2???[31m",
+              "control chars replaced (got %s)", transmit::sanitizeServerMessage("line1\nline2\r\t\x1b[31m").c_str());
+        const std::string longmsg(5000, 'h');
+        const std::string cut = transmit::sanitizeServerMessage(longmsg);
+        CHECK(cut.size() == 203 && cut.substr(200) == "...", "long message cut to 200 + '...' (size=%zu)", cut.size());
+        CHECK(transmit::sanitizeServerMessage(std::string(200, 'x')).size() == 200, "exactly 200 not cut");
+    }
+
+    // ------------------------------------------------------------------
+    // AuthGate 단위 시험: now 를 인자로 받으므로 실제 시간과 무관하게 결정적.
+    void testAuthGate() {
+        std::printf("[11] AuthGate backoff math, shared rounds, reports (synthetic clock)\n");
+        using transmit::AuthGate;
+        using std::chrono::milliseconds;
+        const auto t0 = AuthGate::Clock::time_point{} + std::chrono::hours(1);
+        {
+            AuthGate g(AuthGate::Params{milliseconds(1000), milliseconds(4000), milliseconds(10000)});
+            CHECK(!g.blocked() && !g.holdUntil(t0), "starts open");
+            auto r = g.reject(t0);
+            CHECK(r.report == AuthGate::Report::First && r.next_in == milliseconds(1000) && r.rejections == 1,
+                  "first rejection: report First, next 1000 (got %lld)", static_cast<long long>(r.next_in.count()));
+            CHECK(g.holdUntil(t0 + milliseconds(999)).has_value() && !g.holdUntil(t0 + milliseconds(1000)),
+                  "held until retry time, open at retry time");
+            // 같은 회차: 다른 워커가 보류 전에 보낸 요청이 늦게 거부됨 → 간격을 다시 늘리지 않는다
+            r = g.reject(t0 + milliseconds(5));
+            CHECK(r.next_in == milliseconds(995) && r.report == AuthGate::Report::Quiet && r.rejections == 2,
+                  "same round: no second escalation (next=%lld)", static_cast<long long>(r.next_in.count()));
+            // 다음 회차들: 2000, 4000(상한), 4000
+            r = g.reject(t0 + milliseconds(1000));
+            CHECK(r.next_in == milliseconds(2000), "round 2: 2000 (got %lld)", static_cast<long long>(r.next_in.count()));
+            r = g.reject(t0 + milliseconds(3000));
+            CHECK(r.next_in == milliseconds(4000), "round 3: 4000 cap (got %lld)", static_cast<long long>(r.next_in.count()));
+            r = g.reject(t0 + milliseconds(7000));
+            CHECK(r.next_in == milliseconds(4000), "round 4: stays at cap");
+            // 요약 주기(10 s) 도래 → Summary, 마지막 보고 이후 거부 수
+            r = g.reject(t0 + milliseconds(11000));
+            CHECK(r.report == AuthGate::Report::Summary && r.since_last_report == 5 && r.blocked_for.count() == 11,
+                  "summary after log_every (since=%llu blocked=%llds)", static_cast<unsigned long long>(r.since_last_report),
+                  static_cast<long long>(r.blocked_for.count()));
+            auto a = g.accept(t0 + milliseconds(12000));
+            CHECK(a.recovered && a.rejections == 6 && a.blocked_for.count() == 12 && !g.blocked(),
+                  "accept: recovered with this episode's count (rej=%llu)", static_cast<unsigned long long>(a.rejections));
+            a = g.accept(t0 + milliseconds(12001));
+            CHECK(!a.recovered, "second accept: nothing to recover");
+            // 새 구간: 간격·횟수 처음부터 (복구 로그 수는 구간 단위)
+            r = g.reject(t0 + milliseconds(20000));
+            CHECK(r.report == AuthGate::Report::First && r.next_in == milliseconds(1000) && r.rejections == 1,
+                  "new episode starts from base and count 1");
+        }
+        {
+            // N8: 하한 — Params 직접 경로에서 0 이 들어와도 서버를 두드리지 않게
+            AuthGate g(AuthGate::Params{milliseconds(0), milliseconds(0), milliseconds(0)});
+            CHECK(g.params().base == AuthGate::kMinBase && g.params().max >= g.params().base,
+                  "base clamped to %lld ms", static_cast<long long>(AuthGate::kMinBase.count()));
+            const auto r = g.reject(t0);
+            CHECK(r.next_in == AuthGate::kMinBase, "clamped base used");
         }
     }
 
@@ -495,11 +571,13 @@ namespace {
     };
 
     // 스크립트대로 결과를 돌려주는 가짜 sender. 스크립트가 끝나면 Ok.
+    struct Step { transmit::SendOutcome outcome; bool authed; };
     struct FakeSender : transmit::IEventSender {
-        std::deque<transmit::SendOutcome> script;
+        std::deque<Step> script;
         std::vector<std::string> calls;
         std::vector<std::chrono::steady_clock::time_point> at;
         std::chrono::milliseconds ok_delay{0};
+        void push(transmit::SendOutcome o, bool authed = false) { script.push_back({o, authed}); }
         transmit::SendResult sendOnce(const std::string& record) override {
             calls.push_back(record);
             at.push_back(std::chrono::steady_clock::now());
@@ -508,8 +586,10 @@ namespace {
             if (script.empty()) {
                 if (ok_delay.count() > 0) std::this_thread::sleep_for(ok_delay);
                 r.outcome = transmit::SendOutcome::Ok;
+                r.server_authenticated = true;
             } else {
-                r.outcome = script.front();
+                r.outcome = script.front().outcome;
+                r.server_authenticated = script.front().authed;
                 script.pop_front();
                 r.detail = r.outcome == transmit::SendOutcome::Unauthorized ? "grpc 16: invalid device credentials"
                          : r.outcome == transmit::SendOutcome::Transient   ? "grpc 14: failed to connect to all addresses"
@@ -519,6 +599,36 @@ namespace {
         }
     };
 
+    // 메모리 대신 쓰는 가짜 저장소 (Redis 모드 경로). 어떤 연산이 불렸는지 센다.
+    struct FakeStore : transmit::IEventStore {
+        std::deque<std::string> q;
+        int removed = 0, dead_lettered = 0;
+        transmit::StoreStatus append(const std::string& r) override { q.push_back(r); return transmit::StoreStatus::Ok; }
+        transmit::PeekResult peekOldest() override {
+            transmit::PeekResult p;
+            if (q.empty()) { p.status = transmit::StoreStatus::Empty; return p; }
+            p.status = transmit::StoreStatus::Ok;
+            p.record = q.front();
+            return p;
+        }
+        transmit::StoreStatus removeOldest(const std::string& e) override {
+            if (q.empty() || q.front() != e) return transmit::StoreStatus::Mismatch;
+            q.pop_front(); ++removed; return transmit::StoreStatus::Ok;
+        }
+        transmit::StoreStatus deadLetterOldest(const std::string& e) override {
+            if (q.empty() || q.front() != e) return transmit::StoreStatus::Mismatch;
+            q.pop_front(); ++dead_lettered; return transmit::StoreStatus::Ok;
+        }
+        std::int64_t pendingCount() override { return static_cast<std::int64_t>(q.size()); }
+        bool available() const override { return true; }
+        std::uint64_t droppedCount() const override { return 0; }
+        std::uint64_t deadLetteredCount() const override { return static_cast<std::uint64_t>(dead_lettered); }
+    };
+
+    // 시간 의존 시험은 간격을 넉넉히(200 ms 단위) — 느린 CI/노트북 부하에서도 흔들리지 않게.
+    constexpr std::chrono::milliseconds kAuthBase{200};
+    constexpr std::chrono::milliseconds kAuthMax{600};
+
     transmit::EventForwarder::Params fastParams() {
         transmit::EventForwarder::Params p;
         p.camera_id = "cam-test";
@@ -526,8 +636,8 @@ namespace {
         p.backoff_max = std::chrono::milliseconds(20);
         p.idle_tick = std::chrono::milliseconds(2);
         p.log_every_sent = 0;
-        p.auth_backoff_base = std::chrono::milliseconds(40);
-        p.auth_backoff_max = std::chrono::milliseconds(120);
+        p.auth_backoff_base = kAuthBase;
+        p.auth_backoff_max = kAuthMax;
         p.auth_log_every = std::chrono::milliseconds(60000);
         return p;
     }
@@ -535,6 +645,14 @@ namespace {
     // 이벤트 i → 레코드 "rec<timestamp>" (forwarder 의 수용 순서 검증용)
     std::string encodeTs(const graph::Event& ev, const transmit::EventStamp&) {
         return "rec" + std::to_string(ev.timestamp_ns);
+    }
+
+    void pushEvents(common::BoundedQueue<graph::Event>& q, int n) {
+        for (int i = 1; i <= n; ++i) {
+            graph::Event ev;
+            ev.timestamp_ns = static_cast<std::uint64_t>(i);
+            q.push(ev);
+        }
     }
 
     template <class Pred>
@@ -547,26 +665,30 @@ namespace {
         return false;
     }
 
+    void drain(transmit::EventForwarder& f, common::BoundedQueue<graph::Event>& q) {
+        q.shutdown();
+        const auto lvl = spdlog::default_logger()->level();
+        spdlog::default_logger()->set_level(spdlog::level::off);
+        while (f.step()) {}
+        spdlog::default_logger()->set_level(lvl);
+    }
+
     double gapMs(const std::vector<std::chrono::steady_clock::time_point>& at, std::size_t i) {
         return std::chrono::duration<double, std::milli>(at[i] - at[i - 1]).count();
     }
 
     void testForwarderUnauthorized() {
         std::printf("[8] EventForwarder: Unauthorized holds records\n");
+        using O = transmit::SendOutcome;
         {
             LogCapture cap;
             common::BoundedQueue<graph::Event> q(16);
             FakeSender s;
-            using O = transmit::SendOutcome;
-            s.script = {O::Unauthorized, O::Unauthorized, O::Unauthorized, O::Unauthorized};
+            for (int i = 0; i < 4; ++i) s.push(O::Unauthorized);
             s.ok_delay = std::chrono::milliseconds(2);
             transmit::EventForwarder f(fastParams(), q, s, nullptr, encodeTs);
-            for (int i = 1; i <= 3; ++i) {
-                graph::Event ev;
-                ev.timestamp_ns = static_cast<std::uint64_t>(i);
-                q.push(ev);
-            }
-            const bool ok = runUntil(f, [&] { return f.stats().sent == 3; }, std::chrono::milliseconds(3000));
+            pushEvents(q, 3);
+            const bool ok = runUntil(f, [&] { return f.stats().sent == 3; }, std::chrono::milliseconds(5000));
             const auto st = f.stats();
             CHECK(ok && st.sent == 3, "all 3 delivered after credentials fixed (sent=%llu)",
                   static_cast<unsigned long long>(st.sent));
@@ -579,68 +701,102 @@ namespace {
             CHECK(same, "the same head record is retried while unauthorized");
             CHECK(s.calls.size() == 7 && s.calls[5] == "rec2" && s.calls[6] == "rec3", "then the rest in order");
             if (s.at.size() >= 5) {
-                // 기대 간격: 40, 80, 120(상한), 120 ms. 타이머 지터만큼 여유(-3 ms).
-                const double g1 = gapMs(s.at, 1), g2 = gapMs(s.at, 2), g3 = gapMs(s.at, 3), g4 = gapMs(s.at, 4);
-                CHECK(g1 >= 37 && g2 >= 77 && g3 >= 117 && g4 >= 117, "auth backoff 40/80/120/120 ms (got %.0f/%.0f/%.0f/%.0f)",
-                      g1, g2, g3, g4);
-                CHECK(g4 < 200, "capped at auth_backoff_max (got %.0f)", g4);
+                // 기대 간격 200/400/600(상한)/600 ms. 하한은 0.95배, 상한은 +250 ms 여유.
+                const double g[4] = {gapMs(s.at, 1), gapMs(s.at, 2), gapMs(s.at, 3), gapMs(s.at, 4)};
+                const double e[4] = {200, 400, 600, 600};
+                bool in_range = true;
+                for (int i = 0; i < 4; ++i) in_range = in_range && g[i] >= e[i] * 0.95 && g[i] < e[i] + 250;
+                CHECK(in_range, "auth backoff 200/400/600/600 ms (got %.0f/%.0f/%.0f/%.0f)", g[0], g[1], g[2], g[3]);
             }
             CHECK(cap.count("error transmit: server rejected device credentials") == 1, "first rejection logged once at error");
-            CHECK(cap.count("device credentials accepted again") == 1, "recovery logged at info");
+            CHECK(cap.count("device credentials accepted again") == 1 && cap.count("4 rejection(s) in this episode") == 1,
+                  "recovery logged once with the episode count");
             const auto l = f.rpcLatency();
             CHECK(l.count == 3 && l.p50_ms >= 1.9 && l.max_ms >= l.p95_ms && l.p95_ms >= l.p50_ms,
                   "rpc latency over ok sends only (n=%zu p50=%.2f p95=%.2f max=%.2f)", l.count, l.p50_ms, l.p95_ms, l.max_ms);
             CHECK(st.rpc_ok == 3 && st.rpc_ok_max_us >= 1900, "rpc stats counters (n=%llu max_us=%llu)",
                   static_cast<unsigned long long>(st.rpc_ok), static_cast<unsigned long long>(st.rpc_ok_max_us));
-            q.shutdown();
-            while (f.step()) {}
+            drain(f, q);
         }
         {
-            // PERMISSION_DENIED(→ Permanent): 그 레코드만 버리고 다음으로 (head-of-line 막힘 없음)
+            // Redis 모드(가짜 저장소): Unauthorized 동안 deadLetterOldest·removeOldest 를 부르지 않는다
             common::BoundedQueue<graph::Event> q(16);
             FakeSender s;
-            s.script = {transmit::SendOutcome::Permanent};
-            transmit::EventForwarder f(fastParams(), q, s, nullptr, encodeTs);
-            for (int i = 1; i <= 2; ++i) {
-                graph::Event ev;
-                ev.timestamp_ns = static_cast<std::uint64_t>(i);
-                q.push(ev);
-            }
-            spdlog::set_level(spdlog::level::off);
-            const bool ok = runUntil(f, [&] { return f.stats().sent == 1; }, std::chrono::milliseconds(1000));
-            spdlog::set_level(spdlog::level::warn);
-            const auto st = f.stats();
-            CHECK(ok && st.rejected_dropped == 1 && st.auth_failures == 0 && s.calls.size() == 2 && s.calls[1] == "rec2",
-                  "permanent drops only that record (rejected=%llu calls=%zu)",
-                  static_cast<unsigned long long>(st.rejected_dropped), s.calls.size());
-            q.shutdown();
-            while (f.step()) {}
+            s.push(O::Unauthorized);
+            s.push(O::Unauthorized);
+            FakeStore store;
+            spdlog::default_logger()->set_level(spdlog::level::off);
+            transmit::EventForwarder f(fastParams(), q, s, &store, encodeTs);
+            pushEvents(q, 2);
+            runUntil(f, [&] { return f.stats().auth_failures == 2; }, std::chrono::milliseconds(3000));
+            CHECK(store.dead_lettered == 0 && store.removed == 0 && store.q.size() == 2,
+                  "store mode: rejected records stay in the store (dead=%d removed=%d size=%zu)", store.dead_lettered,
+                  store.removed, store.q.size());
+            const bool ok = runUntil(f, [&] { return f.stats().sent == 2; }, std::chrono::milliseconds(3000));
+            CHECK(ok && store.removed == 2 && store.dead_lettered == 0 && store.q.empty(), "store mode: drained in order after ok");
+            drain(f, q);
+            spdlog::default_logger()->set_level(spdlog::level::warn);
         }
         {
-            // 장기 Transient 진단: after(30 ms) 지나면 error 1회, every(10 s) 안에는 반복 안 함. 빈 hint 면 없음.
+            // Unauthorized ↔ Transient 교차: 어느 것도 버리지 않는다
+            common::BoundedQueue<graph::Event> q(16);
+            FakeSender s;
+            s.push(O::Unauthorized);
+            s.push(O::Transient);
+            s.push(O::Unauthorized);
+            s.push(O::Transient);
+            spdlog::default_logger()->set_level(spdlog::level::off);
+            transmit::EventForwarder f(fastParams(), q, s, nullptr, encodeTs);
+            pushEvents(q, 2);
+            const bool ok = runUntil(f, [&] { return f.stats().sent == 2; }, std::chrono::milliseconds(5000));
+            const auto st = f.stats();
+            CHECK(ok && st.auth_failures == 2 && st.transient_failures == 2 && st.rejected_dropped == 0 &&
+                      st.memory_dropped == 0 && s.calls.size() == 6 && s.calls[4] == "rec1" && s.calls[5] == "rec2",
+                  "U/T/U/T then ok: all kept, order kept (calls=%zu)", s.calls.size());
+            drain(f, q);
+            spdlog::default_logger()->set_level(spdlog::level::warn);
+        }
+        {
+            // Permanent: 인증 통과 신호(PERMISSION_DENIED)면 보류 해제, nginx 류(UNKNOWN)면 보류 유지 (N2)
+            for (const bool authed : {true, false}) {
+                common::BoundedQueue<graph::Event> q(16);
+                FakeSender s;
+                s.push(O::Unauthorized);
+                s.push(O::Permanent, authed);
+                transmit::AuthGate gate(transmit::AuthGate::Params{kAuthBase, kAuthMax, std::chrono::milliseconds(60000)});
+                auto p = fastParams();
+                p.auth_gate = &gate;
+                spdlog::default_logger()->set_level(spdlog::level::off);
+                transmit::EventForwarder f(p, q, s, nullptr, encodeTs);
+                pushEvents(q, 2);
+                runUntil(f, [&] { return s.calls.size() == 2; }, std::chrono::milliseconds(3000));
+                CHECK(f.stats().rejected_dropped == 1 && gate.blocked() == !authed,
+                      "permanent (authed=%d): record dropped, gate %s", authed, authed ? "released" : "kept");
+                drain(f, q);
+                spdlog::default_logger()->set_level(spdlog::level::warn);
+            }
+        }
+        {
+            // 장기 Transient 진단: after(100 ms) 지나면 error 1회, every(10 s) 안에는 반복 안 함. 빈 hint 면 없음.
             for (const bool with_hint : {true, false}) {
                 LogCapture cap;
                 common::BoundedQueue<graph::Event> q(16);
                 FakeSender s;
-                for (int i = 0; i < 1000; ++i) s.script.push_back(transmit::SendOutcome::Transient);
+                for (int i = 0; i < 1000; ++i) s.push(O::Transient);
                 auto p = fastParams();
                 if (with_hint) p.unavailable_hint = "CHECK-TLS-HINT";
-                p.unavailable_hint_after = std::chrono::milliseconds(30);
+                p.unavailable_hint_after = std::chrono::milliseconds(100);
                 p.unavailable_hint_every = std::chrono::milliseconds(10000);
                 transmit::EventForwarder f(p, q, s, nullptr, encodeTs);
-                graph::Event ev;
-                ev.timestamp_ns = 1;
-                q.push(ev);
-                runUntil(f, [] { return false; }, std::chrono::milliseconds(150));
+                pushEvents(q, 1);
+                runUntil(f, [] { return false; }, std::chrono::milliseconds(400));
                 if (with_hint)
                     CHECK(cap.count("CHECK-TLS-HINT") == 1 && cap.count("error transmit: server unreachable for") == 1,
-                          "hint logged once after 30 ms (count=%zu)", cap.count("CHECK-TLS-HINT"));
+                          "hint logged once after 100 ms (count=%zu)", cap.count("CHECK-TLS-HINT"));
                 else
                     CHECK(cap.count("server unreachable for") == 0, "no hint when hint is empty");
                 CHECK(f.stats().sent == 0 && f.stats().memory_pending == 1, "record kept during outage");
-                q.shutdown();
-                spdlog::set_level(spdlog::level::off);
-                while (f.step()) {}
+                drain(f, q);
             }
         }
     }
@@ -648,13 +804,14 @@ namespace {
     // ------------------------------------------------------------------
     struct FakeClipSender : clip::IClipSender {
         std::deque<clip::ClipOutcome> script;
-        int calls = 0;
+        std::atomic<int> calls{0};
         std::string encodeMeta(const clip::ClipMeta& m) const override { return m.event_id; }
         clip::ClipSendResult sendOnce(const std::string&, const std::string&) override {
             ++calls;
             clip::ClipSendResult r;
             if (script.empty()) {
                 r.outcome = clip::ClipOutcome::Ok;
+                r.server_authenticated = true;
             } else {
                 r.outcome = script.front();
                 script.pop_front();
@@ -665,38 +822,187 @@ namespace {
         void cancel() override {}
     };
 
+    // cancel() 될 때까지 막혀 있다가 Unauthorized 를 돌려준다 (종료 중 도착한 결과 흉내).
+    struct BlockingClipSender : clip::IClipSender {
+        std::mutex m;
+        std::condition_variable cv;
+        bool cancelled = false;
+        std::atomic<bool> entered{false};
+        std::string encodeMeta(const clip::ClipMeta& m2) const override { return m2.event_id; }
+        clip::ClipSendResult sendOnce(const std::string&, const std::string&) override {
+            entered = true;
+            std::unique_lock<std::mutex> lk(m);
+            cv.wait(lk, [&] { return cancelled; });
+            clip::ClipSendResult r;
+            r.outcome = clip::ClipOutcome::Unauthorized;
+            r.detail = "grpc 16: invalid device credentials";
+            return r;
+        }
+        void cancel() override {
+            { std::lock_guard<std::mutex> lk(m); cancelled = true; }
+            cv.notify_all();
+        }
+    };
+
+    template <class Pred>
+    bool waitUntil(Pred p, std::chrono::milliseconds limit) {
+        const auto end = std::chrono::steady_clock::now() + limit;
+        while (std::chrono::steady_clock::now() < end) {
+            if (p()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return p();
+    }
+
     void testUploaderUnauthorized() {
         std::printf("[9] ClipUploader: Unauthorized holds clips\n");
-        LogCapture cap;
-        clip::ClipSpool::Params sp;   // root 빈 값 = 메모리 스풀
-        clip::ClipSpool spool(sp);
-        FakeClipSender s;
-        s.script = {clip::ClipOutcome::Unauthorized, clip::ClipOutcome::Unauthorized};
-        clip::ClipUploader::Params up;
-        up.auth_retry_base = std::chrono::milliseconds(60);
-        up.auth_retry_max = std::chrono::milliseconds(100);
-        clip::ClipUploader u(up, spool, s);
-        spool.put("ev-1", 1000, ".mp4", "ev-1", std::string(1024, 'x'));
+        {
+            LogCapture cap;
+            clip::ClipSpool::Params sp;   // root 빈 값 = 메모리 스풀
+            clip::ClipSpool spool(sp);
+            FakeClipSender s;
+            s.script = {clip::ClipOutcome::Unauthorized, clip::ClipOutcome::Unauthorized};
+            clip::ClipUploader::Params up;
+            up.auth_retry_base = std::chrono::milliseconds(300);
+            up.auth_retry_max = std::chrono::milliseconds(500);
+            clip::ClipUploader u(up, spool, s);
+            spool.put("ev-1", 1000, ".mp4", "ev-1", std::string(1024, 'x'));
 
-        CHECK(u.step(), "first attempt runs");
-        CHECK(s.calls == 1 && u.stats().unauthorized == 1, "rejected once");
-        CHECK(!u.step() && s.calls == 1, "held: no send before the retry time (calls=%d)", s.calls);
-        spool.put("ev-2", 2000, ".mp4", "ev-2", std::string(1024, 'y'));   // 새 클립이 와도
-        u.notify();
-        CHECK(!u.step() && s.calls == 1, "still held after a new clip arrives (calls=%d)", s.calls);
-        std::this_thread::sleep_for(std::chrono::milliseconds(70));
-        CHECK(u.step() && s.calls == 2 && u.stats().unauthorized == 2, "second attempt after 60 ms");
-        std::this_thread::sleep_for(std::chrono::milliseconds(70));
-        CHECK(!u.step() && s.calls == 2, "doubled interval (100 ms cap) not yet over at 70 ms");
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
-        CHECK(u.step() && s.calls == 3, "third attempt ok");
-        CHECK(u.step() && s.calls == 4, "next clip goes right away");
-        const auto st = u.stats();
-        CHECK(st.sent == 2 && st.dead == 0 && st.unauthorized == 2, "sent=2 dead=0 (sent=%llu dead=%llu)",
-              static_cast<unsigned long long>(st.sent), static_cast<unsigned long long>(st.dead));
-        CHECK(spool.stats().memory == 0 && spool.stats().pending == 0, "spool drained");
-        CHECK(cap.count("error clip upload: server rejected device credentials") == 1, "first rejection logged once at error");
-        CHECK(cap.count("clip upload: device credentials accepted again") == 1, "recovery logged");
+            CHECK(u.step(), "first attempt runs");
+            CHECK(s.calls == 1 && u.stats().unauthorized == 1, "rejected once");
+            CHECK(!u.step() && s.calls == 1, "held: no send before the retry time (calls=%d)", s.calls.load());
+            spool.put("ev-2", 2000, ".mp4", "ev-2", std::string(1024, 'y'));   // 새 클립이 와도
+            u.notify();
+            CHECK(!u.step() && s.calls == 1, "still held after a new clip arrives (calls=%d)", s.calls.load());
+            std::this_thread::sleep_for(std::chrono::milliseconds(350));
+            CHECK(u.step() && s.calls == 2 && u.stats().unauthorized == 2, "second attempt after 300 ms");
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            CHECK(!u.step() && s.calls == 2, "doubled interval (500 ms cap) not yet over at 300 ms");
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            CHECK(u.step() && s.calls == 3, "third attempt ok");
+            CHECK(u.step() && s.calls == 4, "next clip goes right away");
+            const auto st = u.stats();
+            CHECK(st.sent == 2 && st.dead == 0 && st.unauthorized == 2, "sent=2 dead=0 (sent=%llu dead=%llu)",
+                  static_cast<unsigned long long>(st.sent), static_cast<unsigned long long>(st.dead));
+            CHECK(spool.stats().memory == 0 && spool.stats().pending == 0, "spool drained");
+            CHECK(cap.count("error clip upload: server rejected device credentials") == 1, "first rejection logged once at error");
+            CHECK(cap.count("clip upload: device credentials accepted again") == 1, "recovery logged");
+        }
+        {
+            // 종료 중 도착한 Unauthorized: 취소 결과로 보고 보관(cancelled), 인증 보류는 걸지 않는다
+            spdlog::default_logger()->set_level(spdlog::level::off);
+            clip::ClipSpool spool(clip::ClipSpool::Params{});
+            BlockingClipSender s;
+            transmit::AuthGate gate;
+            clip::ClipUploader::Params up;
+            up.auth_gate = &gate;
+            up.idle_tick = std::chrono::milliseconds(20);
+            clip::ClipUploader u(up, spool, s);
+            spool.put("ev-1", 1000, ".mp4", "ev-1", std::string(1024, 'x'));
+            u.start();
+            u.notify();
+            const bool entered = waitUntil([&] { return s.entered.load(); }, std::chrono::milliseconds(2000));
+            u.stop();
+            const auto st = u.stats();
+            CHECK(entered && st.cancelled == 1 && st.unauthorized == 0 && st.dead == 0 && !gate.blocked() &&
+                      spool.stats().memory == 1,
+                  "unauthorized during shutdown -> kept as cancelled, gate untouched (cancelled=%llu unauth=%llu)",
+                  static_cast<unsigned long long>(st.cancelled), static_cast<unsigned long long>(st.unauthorized));
+            spdlog::default_logger()->set_level(spdlog::level::warn);
+        }
+        {
+            // 스레드 모드 + notify: 보류 중엔 notify 로 깨어나도 안 보내고, 보류가 끝나면 스스로 보낸다
+            spdlog::default_logger()->set_level(spdlog::level::off);
+            clip::ClipSpool spool(clip::ClipSpool::Params{});
+            FakeClipSender s;
+            transmit::AuthGate gate(transmit::AuthGate::Params{std::chrono::milliseconds(400), std::chrono::milliseconds(400),
+                                                               std::chrono::milliseconds(60000)});
+            clip::ClipUploader::Params up;
+            up.auth_gate = &gate;
+            up.idle_tick = std::chrono::milliseconds(20);
+            clip::ClipUploader u(up, spool, s);
+            gate.reject(transmit::AuthGate::Clock::now());   // 다른 워커가 막 거부당한 상태
+            u.start();
+            spool.put("ev-1", 1000, ".mp4", "ev-1", std::string(1024, 'x'));
+            u.notify();
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            const int early = s.calls.load();
+            const bool later = waitUntil([&] { return u.stats().sent == 1; }, std::chrono::milliseconds(2000));
+            u.stop();
+            CHECK(early == 0 && later && s.calls == 1 && !gate.blocked(),
+                  "thread mode: held despite notify (early calls=%d), sent after the hold, gate released", early);
+            spdlog::default_logger()->set_level(spdlog::level::warn);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // S3: 이벤트 워커와 클립 업로더가 AuthGate 하나를 공유
+    void testSharedGate() {
+        std::printf("[12] shared auth state between event and clip workers\n");
+        using O = transmit::SendOutcome;
+        {
+            // 이벤트 쪽 거부 → 클립 쪽 보류 → 클립 쪽 Ok → 양쪽 해제 → 이벤트 배출
+            LogCapture cap;
+            transmit::AuthGate gate(transmit::AuthGate::Params{std::chrono::milliseconds(300), std::chrono::milliseconds(600),
+                                                               std::chrono::milliseconds(60000)});
+            common::BoundedQueue<graph::Event> q(16);
+            FakeSender es;
+            es.push(O::Unauthorized);
+            auto fp = fastParams();
+            fp.auth_gate = &gate;
+            transmit::EventForwarder f(fp, q, es, nullptr, encodeTs);
+            clip::ClipSpool spool(clip::ClipSpool::Params{});
+            FakeClipSender cs;
+            clip::ClipUploader::Params up;
+            up.auth_gate = &gate;
+            clip::ClipUploader u(up, spool, cs);
+
+            pushEvents(q, 1);
+            runUntil(f, [&] { return f.stats().auth_failures == 1; }, std::chrono::milliseconds(1000));
+            spool.put("ev-1", 1000, ".mp4", "ev-1", std::string(1024, 'x'));
+            CHECK(gate.blocked() && !u.step() && cs.calls == 0, "event-side rejection holds clip uploads (calls=%d)",
+                  cs.calls.load());
+            std::this_thread::sleep_for(std::chrono::milliseconds(330));
+            CHECK(u.step() && cs.calls == 1 && u.stats().sent == 1 && !gate.blocked(), "clip ok after the hold releases the gate");
+            const bool ok = runUntil(f, [&] { return f.stats().sent == 1; }, std::chrono::milliseconds(1000));
+            CHECK(ok && es.calls.size() == 2, "event worker drains without another rejection (calls=%zu)", es.calls.size());
+            CHECK(cap.count("error transmit: server rejected device credentials") == 1 &&
+                      cap.count("error clip upload: server rejected") == 0,
+                  "only the rejected worker logs the first rejection");
+            CHECK(cap.count("clip upload: device credentials accepted again") == 1 &&
+                      cap.count("transmit: device credentials accepted again") == 0,
+                  "recovery logged once, by the worker that saw it");
+            drain(f, q);
+        }
+        {
+            // 클립 쪽 거부 → 이벤트 쪽 보류(보내지 않음) → 보류가 끝나면 이벤트 쪽이 보내고 해제
+            spdlog::default_logger()->set_level(spdlog::level::off);
+            transmit::AuthGate gate(transmit::AuthGate::Params{std::chrono::milliseconds(300), std::chrono::milliseconds(600),
+                                                               std::chrono::milliseconds(60000)});
+            clip::ClipSpool spool(clip::ClipSpool::Params{});
+            FakeClipSender cs;
+            cs.script = {clip::ClipOutcome::Unauthorized};
+            clip::ClipUploader::Params up;
+            up.auth_gate = &gate;
+            clip::ClipUploader u(up, spool, cs);
+            common::BoundedQueue<graph::Event> q(16);
+            FakeSender es;
+            auto fp = fastParams();
+            fp.auth_gate = &gate;
+            transmit::EventForwarder f(fp, q, es, nullptr, encodeTs);
+
+            spool.put("ev-1", 1000, ".mp4", "ev-1", std::string(1024, 'x'));
+            CHECK(u.step() && gate.blocked(), "clip-side rejection blocks the gate");
+            pushEvents(q, 1);
+            runUntil(f, [] { return false; }, std::chrono::milliseconds(150));
+            CHECK(es.calls.empty() && f.stats().memory_pending == 1, "event worker holds during the clip-side block (calls=%zu)",
+                  es.calls.size());
+            const bool ok = runUntil(f, [&] { return f.stats().sent == 1; }, std::chrono::milliseconds(1000));
+            CHECK(ok && es.calls.size() == 1 && !gate.blocked(), "event worker sends after the hold and releases the gate");
+            CHECK(!u.step() || cs.calls == 2, "clip worker is free again");
+            drain(f, q);
+            spdlog::default_logger()->set_level(spdlog::level::warn);
+        }
     }
 
 }
@@ -718,8 +1024,10 @@ int main() {
     testClock();
     testLoopback();
     testClassification();
+    testAuthGate();
     testForwarderUnauthorized();
     testUploaderUnauthorized();
+    testSharedGate();
 
     ::rmdir(g_dir.c_str());
     std::printf("\ntransmit_auth_check: %d passed, %d failed, %d skipped\n", g_pass, g_fail, g_skip);

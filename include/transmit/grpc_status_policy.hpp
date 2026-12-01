@@ -18,6 +18,10 @@
 #include "clip/i_clip_sender.hpp"
 #include "transmit/i_event_sender.hpp"
 
+#include <cstddef>
+#include <string>
+#include <string_view>
+
 namespace edge::transmit {
 
     enum class GrpcStatusCode : int {
@@ -42,5 +46,14 @@ namespace edge::transmit {
 
     SendOutcome classifySendStatus(int code, bool accepted);
     clip::ClipOutcome classifyClipStatus(int code, bool accepted);
+
+    // 이 상태가 서버 인증(interceptor)을 통과한 뒤에만 나올 수 있는가: OK, PERMISSION_DENIED(본문 camera_id 불일치),
+    // INVALID_ARGUMENT(형식 위반). 인증 보류 해제는 이 경우에만 — UNKNOWN/INTERNAL/UNIMPLEMENTED 는 nginx 가
+    // 인증 전에 만들 수 있다(HTTP 500/400/404 매핑).
+    bool statusImpliesAuthenticated(int code);
+
+    // 서버 오류 메시지를 로그에 넣기 전에 다듬는다: 제어문자(개행 등)는 '?' 로, 길이는 max_len 바이트로 자르고 "..."
+    // — 서버나 중간 프록시가 보낸 긴 HTML/여러 줄 본문이 로그 줄을 깨뜨리거나 부풀리지 않게.
+    std::string sanitizeServerMessage(std::string_view msg, std::size_t max_len = 200);
 
 }

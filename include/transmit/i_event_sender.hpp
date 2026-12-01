@@ -25,6 +25,9 @@ namespace edge::transmit {
         SendOutcome outcome = SendOutcome::Transient;
         std::string event_id;   // 로그 대조용(알 수 있으면)
         std::string detail;     // 실패 사유(상태 코드/메시지)
+        // 서버 인증(interceptor)을 통과한 뒤에만 나오는 응답인가 (OK, PERMISSION_DENIED, INVALID_ARGUMENT).
+        // Permanent 중 이것만 인증 보류 해제 신호로 쓴다 — nginx 가 만든 UNKNOWN/INTERNAL 은 인증 전일 수 있다.
+        bool server_authenticated = false;
     };
 
     class IEventSender {

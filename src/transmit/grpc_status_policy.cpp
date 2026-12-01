@@ -1,5 +1,7 @@
 #include "transmit/grpc_status_policy.hpp"
 
+#include <algorithm>
+
 namespace edge::transmit {
 
     namespace {
@@ -44,6 +46,29 @@ namespace edge::transmit {
         case Kind::Unimplemented: return clip::ClipOutcome::Unsupported;
         default: return clip::ClipOutcome::Permanent;
         }
+    }
+
+    bool statusImpliesAuthenticated(int code) {
+        switch (static_cast<GrpcStatusCode>(code)) {
+        case GrpcStatusCode::Ok:
+        case GrpcStatusCode::PermissionDenied:
+        case GrpcStatusCode::InvalidArgument:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    std::string sanitizeServerMessage(std::string_view msg, std::size_t max_len) {
+        std::string out;
+        const bool cut = msg.size() > max_len;
+        out.reserve(std::min(msg.size(), max_len) + 3);
+        for (std::size_t i = 0; i < msg.size() && i < max_len; ++i) {
+            const auto c = static_cast<unsigned char>(msg[i]);
+            out.push_back((c < 0x20 || c == 0x7F) ? '?' : static_cast<char>(c));
+        }
+        if (cut) out += "...";
+        return out;
     }
 
 }

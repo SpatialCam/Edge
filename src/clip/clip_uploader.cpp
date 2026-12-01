@@ -14,8 +14,22 @@ namespace edge::clip {
     }
 
     ClipUploader::ClipUploader(Params p, ClipSpool& spool, IClipSender& sender)
-        : p_(p), spool_(spool), sender_(sender), delay_(p.backoff_base), auth_delay_(p.auth_retry_base) {
-        if (p_.auth_retry_max < p_.auth_retry_base) p_.auth_retry_max = p_.auth_retry_base;
+        : p_(p), spool_(spool), sender_(sender), delay_(p.backoff_base) {
+        // 인증 상태: 공유 객체(이벤트 전송 워커와 함께 보류/해제)가 없으면 자기 것. 하한·max 보정은 AuthGate 가.
+        if (p_.auth_gate) {
+            gate_ = p_.auth_gate;
+        } else {
+            own_gate_ = std::make_unique<transmit::AuthGate>(
+                transmit::AuthGate::Params{p_.auth_retry_base, p_.auth_retry_max, p_.auth_log_every});
+            gate_ = own_gate_.get();
+        }
+    }
+
+    void ClipUploader::onServerAccepted() {
+        const auto a = gate_->accept(Clock::now());
+        if (a.recovered)
+            spdlog::info("clip upload: device credentials accepted again after {}s ({} rejection(s) in this episode)",
+                         a.blocked_for.count(), a.rejections);
     }
 
     ClipUploader::~ClipUploader() { stop(); }
@@ -54,8 +68,8 @@ namespace edge::clip {
     }
 
     bool ClipUploader::step() {
-        // 인증 거부 보류 중: 새 클립 notify 로 깨어나도 보류 시각 전에는 보내지 않는다.
-        if (auth_blocked_ && Clock::now() < auth_retry_at_) return false;
+        // 인증 거부 보류 중(이 워커든 이벤트 전송 워커든): 새 클립 notify 로 깨어나도 보류 시각 전에는 보내지 않는다.
+        if (gate_->holdUntil(Clock::now())) return false;
         auto item = spool_.next();
         if (!item) return false;
 
@@ -84,13 +98,7 @@ namespace edge::clip {
             spdlog::info("clip upload: {} ok ({} KB, lag {:.2f}s)", item->event_id, item->payload.size() / 1024,
                          lag / 1000.0);
             delay_ = p_.backoff_base;
-            if (auth_blocked_) {
-                auth_blocked_ = false;
-                spdlog::info("clip upload: device credentials accepted again after {}s ({} rejection(s))",
-                             std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - auth_since_).count(),
-                             unauthorized_.load());
-            }
-            auth_delay_ = p_.auth_retry_base;
+            onServerAccepted();
             break;
         }
         case ClipOutcome::Unauthorized: {
@@ -99,30 +107,24 @@ namespace edge::clip {
             const auto now = Clock::now();
             server_down_ = false;   // 서버에는 닿았다
             delay_ = p_.backoff_base;
-            if (!auth_blocked_) {
-                auth_blocked_ = true;
-                auth_since_ = now;
-                last_auth_log_ = now;
-                auth_since_log_ = 0;
+            const auto info = gate_->reject(now);
+            const double next_s = info.next_in.count() / 1000.0;
+            switch (info.report) {
+            case transmit::AuthGate::Report::First:
                 spdlog::error("clip upload: server rejected device credentials ({}) -> keeping clips (spool "
-                              "pending={}), retry in {}s",
-                              r.detail, spool_.stats().pending, auth_delay_.count() / 1000);
-            } else {
-                ++auth_since_log_;
-                if (now - last_auth_log_ >= p_.auth_log_every) {
-                    spdlog::warn("clip upload: still rejected by server ({}) for {}s, {} more rejection(s) -> "
-                                 "keeping clips (spool pending={}), next retry in {}s",
-                                 r.detail, std::chrono::duration_cast<std::chrono::seconds>(now - auth_since_).count(),
-                                 auth_since_log_, spool_.stats().pending, auth_delay_.count() / 1000);
-                    last_auth_log_ = now;
-                    auth_since_log_ = 0;
-                } else {
-                    spdlog::debug("clip upload: still unauthorized ({}), next in {}s", r.detail,
-                                  auth_delay_.count() / 1000);
-                }
+                              "pending={}), retry in {:.0f}s (event sending held too)",
+                              r.detail, spool_.stats().pending, next_s);
+                break;
+            case transmit::AuthGate::Report::Summary:
+                spdlog::warn("clip upload: still rejected by server ({}) for {}s, {} more rejection(s) -> keeping "
+                             "clips (spool pending={}), next retry in {:.0f}s",
+                             r.detail, info.blocked_for.count(), info.since_last_report, spool_.stats().pending,
+                             next_s);
+                break;
+            case transmit::AuthGate::Report::Quiet:
+                spdlog::debug("clip upload: still unauthorized ({}), next in {:.0f}s", r.detail, next_s);
+                break;
             }
-            auth_retry_at_ = now + auth_delay_;
-            auth_delay_ = std::min(auth_delay_ * 2, p_.auth_retry_max);
             break;
         }
         case ClipOutcome::Transient:
@@ -148,6 +150,7 @@ namespace edge::clip {
             spool_.dead(*item);
             ++dead_;
             spdlog::warn("clip upload: {} rejected ({}) -> dead-letter", item->name, r.detail);
+            if (r.server_authenticated) onServerAccepted();   // 형식 거부·PERMISSION_DENIED 는 인증 통과 뒤에만
             break;
         }
         return true;

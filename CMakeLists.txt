@@ -136,7 +136,8 @@ list(APPEND EDGE_SOURCES
 # gRPC 매핑/구현부만 USE_GRPC 로 가드 → OFF 여도 파이프라인 전체가 빌드된다.
 # transmit_security: TLS/기기 비밀번호 설정 검증, grpc_status_policy: 상태 코드 분류 — 둘 다 grpc 무관
 # (check 에서 gRPC 없이 시험).
-list(APPEND EDGE_SOURCES src/transmit/transmit_security.cpp src/transmit/grpc_status_policy.cpp)
+list(APPEND EDGE_SOURCES src/transmit/transmit_security.cpp src/transmit/grpc_status_policy.cpp
+                         src/transmit/auth_gate.cpp)
 if(USE_GRPC)
     list(APPEND EDGE_SOURCES
         src/transmit/event_mapper.cpp
@@ -258,6 +259,7 @@ add_executable(transmit_auth_check
     tools/transmit_auth_check/transmit_auth_check.cpp
     src/transmit/transmit_security.cpp
     src/transmit/grpc_status_policy.cpp
+    src/transmit/auth_gate.cpp
     src/transmit/event_forwarder.cpp
     src/clip/clip_spool.cpp
     src/clip/clip_uploader.cpp

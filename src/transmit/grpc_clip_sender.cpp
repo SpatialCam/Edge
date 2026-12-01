@@ -107,9 +107,11 @@ namespace edge::transmit {
             impl_->active = nullptr;
         }
 
-        res.outcome = classifyClipStatus(static_cast<int>(st.error_code()), ack.accepted());
+        const int code = static_cast<int>(st.error_code());
+        res.outcome = classifyClipStatus(code, ack.accepted());
+        res.server_authenticated = statusImpliesAuthenticated(code);
         if (!st.ok())
-            res.detail = "grpc " + std::to_string(static_cast<int>(st.error_code())) + ": " + st.error_message();
+            res.detail = "grpc " + std::to_string(code) + ": " + sanitizeServerMessage(st.error_message());
         else if (!ack.accepted())
             res.detail = "rejected by server (accepted=false)";
         return res;

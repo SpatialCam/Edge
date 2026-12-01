@@ -29,6 +29,7 @@ namespace edge::clip {
     struct ClipSendResult {
         ClipOutcome outcome = ClipOutcome::Transient;
         std::string detail;
+        bool server_authenticated = false;   // SendResult 와 같은 의미 (인증 보류 해제 신호)
     };
 
     /**

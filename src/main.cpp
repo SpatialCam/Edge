@@ -39,6 +39,7 @@
 #include "transmit/grpc_client_agent.hpp"
 #include "transmit/grpc_clip_sender.hpp"
 #include "transmit/transmit_security.hpp"
+#include "transmit/auth_gate.hpp"
 #else
 #include "clip/logging_clip_sender.hpp"
 #endif
@@ -469,6 +470,13 @@ int main() {
     gp.credential = sec.credential;
     transmit::GrpcClientAgent grpc_agent(std::move(gp));
 
+    // 기기 인증 거부 상태 — 이벤트 전송 워커와 클립 업로더가 공유(한쪽 거부 = 양쪽 보류, 한쪽 수용 = 양쪽 해제).
+    // 선언 위치 = 두 워커보다 먼저 → 나중에 소멸.
+    transmit::AuthGate::Params agp;
+    if (xt.auth_retry_base_ms) agp.base = std::chrono::milliseconds(*xt.auth_retry_base_ms);
+    if (xt.auth_retry_max_ms)  agp.max  = std::chrono::milliseconds(*xt.auth_retry_max_ms);
+    transmit::AuthGate auth_gate(agp);
+
     // 영속 저장소. nullptr = 메모리 보관만(프로세스 종료 시 소실).
     // Redis 가 지금 꺼져 있어도 객체는 만든다 — 연결 실패면 store 가 warn 후 주기적으로
     // 재연결하고, 그동안 forwarder 는 메모리로 보관하다가 복구되면 옮긴다(장애 격리).
@@ -538,8 +546,7 @@ int main() {
 
         clip::ClipUploader::Params up;
 #ifdef USE_GRPC
-        if (xt.auth_retry_base_ms) up.auth_retry_base = std::chrono::milliseconds(*xt.auth_retry_base_ms);
-        if (xt.auth_retry_max_ms)  up.auth_retry_max  = std::chrono::milliseconds(*xt.auth_retry_max_ms);
+        up.auth_gate = &auth_gate;
 #endif
         clip_uploader = std::make_unique<clip::ClipUploader>(up, *clip_spool, *clip_sender);
 
@@ -864,8 +871,7 @@ int main() {
     fp.memory_capacity = event_queue.capacity();
     if (xt.backoff_base_ms) fp.backoff_base = std::chrono::milliseconds(*xt.backoff_base_ms);
     if (xt.backoff_max_ms)  fp.backoff_max  = std::chrono::milliseconds(*xt.backoff_max_ms);
-    if (xt.auth_retry_base_ms) fp.auth_backoff_base = std::chrono::milliseconds(*xt.auth_retry_base_ms);
-    if (xt.auth_retry_max_ms)  fp.auth_backoff_max  = std::chrono::milliseconds(*xt.auth_retry_max_ms);
+    fp.auth_gate = &auth_gate;
     // TLS 에서는 인증서 오류도 단절과 같은 UNAVAILABLE → 오래 이어지면 점검 항목을 남긴다.
     if (cfg.grpc_tls)
         fp.unavailable_hint = "if the network is up, check TLS: system clock (timedatectl), CA bundle "

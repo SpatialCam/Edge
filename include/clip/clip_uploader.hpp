@@ -2,11 +2,13 @@
 
 #include "clip/clip_spool.hpp"
 #include "clip/i_clip_sender.hpp"
+#include "transmit/auth_gate.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -23,7 +25,9 @@ namespace edge::clip {
      *   Permanent   → spool.dead
      *   Unauthorized → spool.retry(보관), auth 간격(30 s → ×2 → 10 min) 동안 전송 보류. 새 클립 notify 로
      *                 깨어나도 보류 시각 전에는 보내지 않는다(거부될 게 뻔한 전송으로 서버 bcrypt 부하를 만들지 않게).
-     *                 첫 거부 error, 이후 auth_log_every 마다 warn 요약, 성공하면 info.
+     *                 첫 거부 error, 이후 auth_log_every 마다 warn 요약, 풀리면 info.
+     *                 인증 상태는 AuthGate 로 이벤트 전송 워커와 공유(params.auth_gate) — 한쪽 거부면 양쪽 보류,
+     *                 한쪽이 서버 수용(Ok / Permanent)이면 양쪽 해제.
      *   종료 중 실패 → 결과와 무관하게 spool.retry (취소로 생긴 CANCELLED 를 영구 실패로 보지 않음)
      *
      * 종료: stop() 은 진행 중인 전송을 sender.cancel() 로 끊는다 → 느린 서버가 종료를 deadline 만큼 늦추지 않음.
@@ -36,7 +40,9 @@ namespace edge::clip {
             std::chrono::milliseconds backoff_max{10000};
             std::chrono::milliseconds unsupported_retry{60000};
             std::chrono::milliseconds idle_tick{1000};   // 할 일 없을 때도 이 주기로 스풀 확인(디스크 복구/외부 변화)
-            std::chrono::milliseconds auth_retry_base{30000};
+            // 공유 인증 상태(이벤트 전송 워커와 같은 객체). nullptr 이면 아래 값으로 자기 것을 만든다.
+            transmit::AuthGate* auth_gate = nullptr;
+            std::chrono::milliseconds auth_retry_base{30000};   // auth_gate 가 없을 때만. 하한 AuthGate::kMinBase
             std::chrono::milliseconds auth_retry_max{600000};
             std::chrono::milliseconds auth_log_every{600000};
         };
@@ -76,14 +82,11 @@ namespace edge::clip {
         bool woken_ = false;
         std::chrono::milliseconds delay_;
         bool server_down_ = false;   // 상태 전이 로그용
-        // UNAUTHENTICATED 보류 상태 (업로더 스레드 전용)
-        using Clock = std::chrono::steady_clock;
-        std::chrono::milliseconds auth_delay_;
-        bool auth_blocked_ = false;
-        Clock::time_point auth_retry_at_{};
-        Clock::time_point auth_since_{};
-        Clock::time_point last_auth_log_{};
-        std::uint64_t auth_since_log_ = 0;
+        // UNAUTHENTICATED 보류 상태 (이벤트 전송 워커와 공유 가능)
+        using Clock = transmit::AuthGate::Clock;
+        std::unique_ptr<transmit::AuthGate> own_gate_;
+        transmit::AuthGate* gate_ = nullptr;
+        void onServerAccepted();
         std::atomic<std::uint64_t> sent_{0}, transient_{0}, unsupported_{0}, dead_{0}, cancelled_{0}, sent_bytes_{0},
             unauthorized_{0};
         std::atomic<std::int64_t> last_lag_ms_{0};

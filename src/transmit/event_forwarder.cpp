@@ -23,12 +23,18 @@ namespace edge::transmit {
           store_(store),
           encoder_(std::move(encoder)),
           stamper_(params_.camera_id),
-          delay_(params_.backoff_base),
-          auth_delay_(params_.auth_backoff_base) {
+          delay_(params_.backoff_base) {
         // 설정 오류 방어: max < base 면 "×2 후 max 로 자르기" 가 오히려 줄어든다.
         if (params_.backoff_max < params_.backoff_base) params_.backoff_max = params_.backoff_base;
-        if (params_.auth_backoff_max < params_.auth_backoff_base) params_.auth_backoff_max = params_.auth_backoff_base;
         if (params_.memory_capacity == 0) params_.memory_capacity = 1;
+        // 인증 상태: 공유 객체가 있으면 그것(클립 업로더와 함께 보류/해제), 없으면 자기 것. 하한·max 보정은 AuthGate 가.
+        if (params_.auth_gate) {
+            gate_ = params_.auth_gate;
+        } else {
+            own_gate_ = std::make_unique<AuthGate>(
+                AuthGate::Params{params_.auth_backoff_base, params_.auth_backoff_max, params_.auth_log_every});
+            gate_ = own_gate_.get();
+        }
         lat_us_.reserve(std::max<std::size_t>(params_.rpc_latency_window, 1));
     }
 
@@ -162,6 +168,11 @@ namespace edge::transmit {
     }
 
     void EventForwarder::sendOne() {
+        // 인증 거부 보류 중(이 워커든 클립 업로더든): 재시도 시각까지 보내지 않는다.
+        if (const auto hold = gate_->holdUntil(Clock::now())) {
+            next_attempt_ = *hold;
+            return;
+        }
         // 출처 선택: 메모리에 있으면 메모리 먼저(= 저장소를 못 쓰는 상황).
         // 아니면 저장소의 가장 오래된 것.
         bool from_store = false;
@@ -226,7 +237,10 @@ namespace edge::transmit {
         case SendOutcome::Permanent:
             // 서버가 거부 → 같은 bytes 로 재시도해도 같다. 막고 있으면 뒤 이벤트가 전부
             // 멈추므로(head-of-line blocking) 빼내고 다음으로 진행한다. backoff 는 안 건다.
+            // PERMISSION_DENIED·INVALID_ARGUMENT·ack=false 는 서버 interceptor 의 인증을 통과해야 나온다
+            // → 인증 보류 해제 신호. nginx 가 만들 수 있는 UNKNOWN/INTERNAL 은 해제하지 않는다.
             spdlog::error("transmit: rejected id={} ({})", r.event_id, r.detail);
+            if (r.server_authenticated) onServerAccepted();
             if (from_store) {
                 const StoreStatus st = store_->deadLetterOldest(rec);
                 if (st == StoreStatus::Ok) ++dead_;
@@ -250,14 +264,15 @@ namespace edge::transmit {
                          "memory={})",
                          store_ ? store_->pendingCount() : 0, memory_.size());
         }
-        if (auth_blocked_) {
-            auth_blocked_ = false;
-            const auto secs = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - auth_since_).count();
-            spdlog::info("transmit: device credentials accepted again after {}s ({} rejection(s)) -> draining "
-                         "(store_pending={}, memory={})",
-                         secs, auth_failures_.load(), store_ ? store_->pendingCount() : 0, memory_.size());
-        }
-        auth_delay_ = params_.auth_backoff_base;
+        onServerAccepted();
+    }
+
+    void EventForwarder::onServerAccepted() {
+        const AuthGate::AcceptInfo a = gate_->accept(Clock::now());
+        if (a.recovered)
+            spdlog::info("transmit: device credentials accepted again after {}s ({} rejection(s) in this "
+                         "episode) -> draining (store_pending={}, memory={})",
+                         a.blocked_for.count(), a.rejections, store_ ? store_->pendingCount() : 0, memory_.size());
     }
 
     void EventForwarder::onTransient(const SendResult& r) {
@@ -288,34 +303,29 @@ namespace edge::transmit {
     void EventForwarder::onUnauthorized(const SendResult& r) {
         ++auth_failures_;
         const auto now = Clock::now();
-        next_attempt_ = now + auth_delay_;
+        const AuthGate::RejectInfo info = gate_->reject(now);
+        next_attempt_ = now + info.next_in;
         // 서버에는 닿았다 → 네트워크 단절 상태·backoff 는 해제 (인증이 고쳐지면 바로 정상 간격으로)
         server_down_ = false;
         delay_ = params_.backoff_base;
         const std::size_t pending = store_ ? store_->pendingCount() : 0;
-        if (!auth_blocked_) {
-            auth_blocked_ = true;
-            auth_since_ = now;
-            last_auth_log_ = now;
-            auth_since_log_ = 0;
+        const double next_s = info.next_in.count() / 1000.0;
+        switch (info.report) {
+        case AuthGate::Report::First:
             spdlog::error("transmit: server rejected device credentials ({}) -> keeping events "
-                          "(store_pending={}, memory={}), retry in {}s. Check DEVICE_SECRET_FILE / CAMERA_ID and "
-                          "the camera registration on the server",
-                          r.detail, pending, memory_.size(), auth_delay_.count() / 1000);
-        } else {
-            ++auth_since_log_;
-            if (now - last_auth_log_ >= params_.auth_log_every) {
-                spdlog::warn("transmit: still rejected by server ({}) for {}s, {} more rejection(s) -> keeping "
-                             "events (store_pending={}, memory={}), next retry in {}s",
-                             r.detail, std::chrono::duration_cast<std::chrono::seconds>(now - auth_since_).count(),
-                             auth_since_log_, pending, memory_.size(), auth_delay_.count() / 1000);
-                last_auth_log_ = now;
-                auth_since_log_ = 0;
-            } else {
-                spdlog::debug("transmit: still unauthorized ({}), next in {}s", r.detail, auth_delay_.count() / 1000);
-            }
+                          "(store_pending={}, memory={}), retry in {:.0f}s (clip uploads held too). Check "
+                          "DEVICE_SECRET_FILE / CAMERA_ID and the camera registration on the server",
+                          r.detail, pending, memory_.size(), next_s);
+            break;
+        case AuthGate::Report::Summary:
+            spdlog::warn("transmit: still rejected by server ({}) for {}s, {} more rejection(s) -> keeping events "
+                         "(store_pending={}, memory={}), next retry in {:.0f}s",
+                         r.detail, info.blocked_for.count(), info.since_last_report, pending, memory_.size(), next_s);
+            break;
+        case AuthGate::Report::Quiet:
+            spdlog::debug("transmit: still unauthorized ({}), next in {:.0f}s", r.detail, next_s);
+            break;
         }
-        auth_delay_ = std::min(auth_delay_ * 2, params_.auth_backoff_max);
     }
 
     void EventForwarder::recordLatency(Clock::duration d) {

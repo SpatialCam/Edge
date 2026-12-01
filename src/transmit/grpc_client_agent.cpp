@@ -56,10 +56,11 @@ namespace edge::transmit {
         pb::Ack ack;
         const grpc::Status status = impl_->stub->SendMetadata(&ctx, dto, &ack);
 
-        res.outcome = classifySendStatus(static_cast<int>(status.error_code()), ack.accepted());
+        const int code = static_cast<int>(status.error_code());
+        res.outcome = classifySendStatus(code, ack.accepted());
+        res.server_authenticated = statusImpliesAuthenticated(code);
         if (!status.ok())
-            res.detail = "grpc " + std::to_string(static_cast<int>(status.error_code())) +
-                         ": " + status.error_message();
+            res.detail = "grpc " + std::to_string(code) + ": " + sanitizeServerMessage(status.error_message());
         else if (!ack.accepted())
             res.detail = "rejected by server (accepted=false)";
         return res;

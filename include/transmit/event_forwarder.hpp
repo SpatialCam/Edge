@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/bounded_queue.hpp"
+#include "transmit/auth_gate.hpp"
 #include "transmit/event_stamp.hpp"
 #include "transmit/i_event_sender.hpp"
 #include "transmit/i_event_store.hpp"
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -41,7 +43,9 @@ namespace edge::transmit {
      *   Unauthorized → 보관 유지, auth backoff(30 s → ×2 → 10 min) 후 같은 레코드부터 재시도.
      *               기기 자격 증명 문제라 모든 레코드가 같은 결과 — 레코드를 버리면 backlog 전체가 사라진다.
      *               간격이 긴 이유: 실패마다 TLS 연결 + 서버 bcrypt 검증 비용이 든다(즉시 실패 경로 없음).
-     *               첫 거부는 error, 이후 auth_log_every 마다 warn 요약, 성공하면 info.
+     *               첫 거부는 error, 이후 auth_log_every 마다 warn 요약, 풀리면 info.
+     *               인증 상태는 AuthGate 로 클립 업로더와 공유(params.auth_gate): 한쪽이 거부되면 양쪽 보류,
+     *               한쪽이 서버 수용(Ok, 또는 인증 통과 뒤에만 나오는 Permanent)을 받으면 양쪽 해제.
      *
      * 진단: unavailable_hint 가 있으면(TLS 켜짐) Transient 가 unavailable_hint_after 이상 이어질 때
      * error 로 점검 항목을 남긴다 — 인증서 오류(신뢰 못 하는 CA, 이름 불일치, 만료, 시계)는 gRPC 클라이언트에
@@ -72,7 +76,10 @@ namespace edge::transmit {
             std::chrono::milliseconds idle_tick{1000};     // 할 일 없을 때도 이 주기로 깨어남(저장소 복구 확인)
             std::size_t memory_capacity = 256;             // event_queue 와 같은 크기
             std::uint64_t log_every_sent = 10;             // 주기 로그 간격(전송 건수)
-            // UNAUTHENTICATED 재시도 간격. 자격 증명은 사람이 고쳐야 바뀌므로 길게.
+            // 공유 인증 상태(클립 업로더와 같은 객체). nullptr 이면 아래 값으로 자기 것을 만든다.
+            AuthGate* auth_gate = nullptr;
+            // UNAUTHENTICATED 재시도 간격 (auth_gate 가 없을 때만). 자격 증명은 사람이 고쳐야 바뀌므로 길게.
+            // base 하한 AuthGate::kMinBase.
             std::chrono::milliseconds auth_backoff_base{30000};
             std::chrono::milliseconds auth_backoff_max{600000};
             std::chrono::milliseconds auth_log_every{600000};   // 거부가 이어질 때 warn 요약 주기
@@ -145,6 +152,7 @@ namespace edge::transmit {
         void onSent();
         void onTransient(const SendResult& r);
         void onUnauthorized(const SendResult& r);
+        void onServerAccepted();   // 인증을 통과한 응답(Ok/Permanent) → 공유 인증 보류 해제
         void recordLatency(Clock::duration d);
         void finish();
         bool hasWork() const;
@@ -168,12 +176,9 @@ namespace edge::transmit {
         Clock::time_point down_since_{};   // 이번 단절 시작(첫 Transient)
         Clock::time_point last_hint_{};    // 마지막 진단 로그. {} = 이번 단절에서 아직 없음
 
-        // UNAUTHENTICATED 상태 (네트워크 backoff 와 별개)
-        std::chrono::milliseconds auth_delay_;
-        bool auth_blocked_ = false;
-        Clock::time_point auth_since_{};
-        Clock::time_point last_auth_log_{};
-        std::uint64_t auth_since_log_ = 0;   // 마지막 요약 이후 거부 수
+        // UNAUTHENTICATED 상태 (네트워크 backoff 와 별개, 클립 업로더와 공유 가능)
+        std::unique_ptr<AuthGate> own_gate_;
+        AuthGate* gate_ = nullptr;
 
         // 최근 Ok RPC 소요시간(us) 링
         std::vector<std::uint32_t> lat_us_;
