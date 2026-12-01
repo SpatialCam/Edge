@@ -24,7 +24,8 @@ namespace edge::identity {
             return false;
         }
 
-        // "unknown-12" -> 12, 아니면 -1. 사용자가 이름을 바꾼 프로필은 -1.
+        // 예전 형식 "unknown-12" -> 12, 아니면 -1 (새 무작위 id·이름 붙인 프로필은 -1).
+        // 예전 카운터(next_unknown)를 보존하는 데만 쓴다 — 새 id 발급에는 쓰지 않음.
         int unknownSeq(const std::string& id) {
             const std::string pre(kUnknownPrefix);
             if (id.size() <= pre.size() || id.compare(0, pre.size(), pre) != 0) return -1;
@@ -103,7 +104,9 @@ namespace edge::identity {
             return r;
         }
 
-        // unknown-N 카운터: 저장값과 실제 id 중 큰 쪽 + 1. 사용자가 파일을 고쳐도 충돌 없음.
+        // 예전 unknown-N 카운터: 저장값과 실제 예전 id 중 큰 쪽 + 1 을 그대로 보존해 다시 저장한다.
+        // 새 엣지는 무작위 id 를 쓰므로 발급에는 쓰지 않지만, 이 파일을 예전 엣지로 롤백하면 그 엣지가 이
+        // 값부터 번호를 이어 가 옛 unknown-N 과 겹치지 않는다(v1 형식 유지 이유).
         int next = std::max(0, saved_next);
         for (const auto& p : staged) {
             const int seq = unknownSeq(p.id);
@@ -116,7 +119,7 @@ namespace edge::identity {
                 return r;
             }
         }
-        gallery.setNextUnknownSeq(next);
+        gallery.setLegacyNextUnknown(next);
         r.profiles = gallery.size();
         r.ok = true;
         return r;
@@ -135,7 +138,7 @@ namespace edge::identity {
             fs << "format" << kFormat;
             fs << "version" << kVersion;
             fs << "dim" << static_cast<int>(gallery.dim());
-            fs << "next_unknown" << gallery.nextUnknownSeq();
+            fs << "next_unknown" << gallery.legacyNextUnknown();   // 예전 카운터 보존 (롤백 안전)
             fs << "profiles" << "[";
             for (const auto& p : gallery.profiles()) {
                 fs << "{";

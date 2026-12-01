@@ -1,4 +1,5 @@
 #include "identity/in_memory_profile_gallery.hpp"
+#include "identity/unknown_id.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -62,19 +63,32 @@ namespace edge::identity {
     std::string InMemoryProfileGallery::addUnknown(const std::vector<float>& unit_vec,
                                                    std::uint64_t ts_ns) {
         if (!acceptDim(unit_vec)) return {};
-        // 번호: 시퀀스가 있으면 거기서(영속 구현이면 발급 전에 디스크 확정), 없으면 내부 카운터
-        const int seq = id_seq_ ? id_seq_->next() : next_unknown_;
-        if (seq < 0) return {};   // 번호 소진(시퀀스 상한) → Unknown 을 만들지 않음 (graph 는 빈 id 를 거부로 처리)
-        next_unknown_ = std::max(next_unknown_, seq + 1);
+        // id: 64비트 무작위. 갤러리 안의 id 와 겹치면 다시 뽑는다(최대 kMaxIdRegenerations 번).
+        std::string id;
+        for (int attempt = 0; attempt <= kMaxIdRegenerations; ++attempt) {
+            std::string cand = formatUnknownId(id_gen_ ? id_gen_() : randomUnknownBits());
+            if (!hasId(cand)) {
+                id = std::move(cand);
+                break;
+            }
+            ++id_collisions_;
+            spdlog::warn("gallery: generated id {} already exists -> regenerating ({}/{})", cand, attempt + 1,
+                         kMaxIdRegenerations);
+        }
+        if (id.empty()) {   // 계속 겹침 = 난수원 고장 → Unknown 을 만들지 않음 (graph 는 빈 id 를 거부로 처리)
+            spdlog::error("gallery: could not generate a unique unknown id after {} regenerations -> not adding",
+                          kMaxIdRegenerations);
+            return {};
+        }
         Profile p;
-        p.id = "unknown-" + std::to_string(seq);
+        p.id = std::move(id);
         p.known = false;
         p.first_seen_ns = p.last_seen_ns = ts_ns;
         accumulate(p, unit_vec);
         profiles_.push_back(std::move(p));
-        const std::string id = profiles_.back().id;
+        const std::string issued = profiles_.back().id;
         evictUnknownIfNeeded();
-        return id;
+        return issued;
     }
 
     bool InMemoryProfileGallery::observe(const std::string& profile_id,
@@ -111,6 +125,10 @@ namespace edge::identity {
         accumulate(p, unit_vec);
         profiles_.push_back(std::move(p));
         return true;
+    }
+
+    bool InMemoryProfileGallery::hasId(const std::string& id) const {
+        return std::any_of(profiles_.begin(), profiles_.end(), [&](const Profile& p) { return p.id == id; });
     }
 
     void InMemoryProfileGallery::evictUnknownIfNeeded() {

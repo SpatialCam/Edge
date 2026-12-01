@@ -36,7 +36,7 @@ namespace edge::graph {
         virtual std::vector<ProfileMatch> rank(const std::vector<float>& unit_vec,
                                                std::size_t k) const = 0;
 
-        // 매칭 실패 → 임시 Unknown 프로필 생성. 새 profile_id 반환 (예: "unknown-3").
+        // 매칭 실패 → 임시 Unknown 프로필 생성. 새 profile_id 반환 (예: "unknown-3f9a0c17e2b84d56").
         virtual std::string addUnknown(const std::vector<float>& unit_vec,
                                        std::uint64_t ts_ns) = 0;
 

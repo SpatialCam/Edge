@@ -116,6 +116,7 @@ list(APPEND EDGE_SOURCES
     src/identity/in_memory_profile_gallery.cpp
     src/identity/gallery_file.cpp
     src/identity/unknown_id_sequence.cpp
+    src/identity/unknown_id.cpp
     src/common/durable_file.cpp
 )
 
@@ -238,13 +239,13 @@ if(USE_GRPC)
     target_link_libraries(scene_check PRIVATE protobuf::libprotobuf)
 endif()
 
-# unknown-N 번호 영속화 / 갤러리 파일 자가 검증: 블록 예약, 깨진 파일, 쓰기 실패, 실제 kill -9 반복.
-# 카메라·모델·CUDA·GStreamer 불필요 (OpenCV core 는 갤러리 YAML 용).
+# Unknown 무작위 id / 갤러리 파일 자가 검증: id 형식·중복·충돌 재생성, 다른 프로세스·kill -9 뒤 독립,
+# 예전 unknown-N 과 섞인 갤러리 왕복, durable 저장. 카메라·모델·CUDA·GStreamer 불필요 (OpenCV core 는 YAML 용).
 add_executable(identity_check
     tools/identity_check/identity_check.cpp
     src/identity/in_memory_profile_gallery.cpp
     src/identity/gallery_file.cpp
-    src/identity/unknown_id_sequence.cpp
+    src/identity/unknown_id.cpp
     src/common/durable_file.cpp
 )
 target_include_directories(identity_check PRIVATE include ${OpenCV_INCLUDE_DIRS})

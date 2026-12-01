@@ -363,10 +363,14 @@ PipelineConfig PipelineConfig::from_env() {
     spdlog::info("reid: enabled={}, engine={}, gallery_file={}", cfg.reid_enabled,
                  cfg.reid_engine_path,
                  cfg.reid_gallery_file.empty() ? std::string("(none)") : cfg.reid_gallery_file);
-    // unknown-N 번호 파일: 명시하면 그 경로, 아니면 갤러리 파일 옆 .seq, 갤러리도 없으면 끔
-    cfg.reid_unknown_seq_file = get_env("REID_UNKNOWN_SEQ_FILE",
-                                        cfg.reid_gallery_file.empty() ? "" : cfg.reid_gallery_file + ".seq");
-    r.unknown_seq_lease   = get_env_opt_int  ("REID_UNKNOWN_SEQ_LEASE",   1, 1024);
+    // 예전 unknown-N 번호 파일 설정: Unknown id 가 64비트 무작위로 바뀌어 쓰지 않는다. 남아 있는 .env 를
+    // 위해 값이 있으면 한 번 알리고 무시한다(기존 .seq 파일은 읽지도 지우지도 않음).
+    for (const char* key : {"REID_UNKNOWN_SEQ_FILE", "REID_UNKNOWN_SEQ_LEASE"}) {
+        const char* v = std::getenv(key);
+        if (v && *v)
+            spdlog::warn("{}={} is ignored: unknown ids are random 64-bit now (existing .seq files are neither "
+                         "read nor deleted)", key, v);
+    }
 
     // ---- 전송 / 이벤트 버퍼 ----
     // 범위는 명백한 오입력 차단용. backoff base ≤ max 는 EventForwarder 가 보정한다.

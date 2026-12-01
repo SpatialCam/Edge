@@ -1,11 +1,11 @@
 #pragma once
 
 #include "graph/i_profile_gallery.hpp"
-#include "identity/unknown_id_sequence.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -26,6 +26,10 @@ namespace edge::identity {
      * Top-N 유지 (SRS REQ-02 "자주 등장하는 Top-N 객체 임베딩 유지"):
      *  Unknown 이 max_unknown 을 넘으면 last_seen 이 가장 오래된 Unknown 부터 제거.
      *  Known(사용자 등록)은 제거하지 않는다.
+     *
+     * Unknown id: "unknown-<16자리 16진수>" 64비트 무작위 (identity/unknown_id.hpp). 갤러리 안의 id 와
+     *  겹치면 kMaxIdRegenerations 번까지 다시 뽑고, 그래도 겹치면 Unknown 을 만들지 않는다(빈 id).
+     *  예전 unknown-N 은 파일에서 읽힌 그대로 두고 계속 매칭한다(서버에 이미 있는 id).
      *
      * 스레드: thread-safe 아님 (orchestrator 단일 스레드).
      */
@@ -65,37 +69,35 @@ namespace edge::identity {
 
         const std::vector<Profile>& profiles() const { return profiles_; }  // 영속화/진단
         std::size_t dim() const { return dim_; }
-        int nextUnknownSeq() const { return next_unknown_; }
         const Params& params() const { return params_; }
+
+        // Unknown id 충돌 시 다시 뽑는 횟수 (사용자 결정). 64비트라 실제로는 일어나지 않는다.
+        static constexpr int kMaxIdRegenerations = 3;
+        // id 생성기 주입 (테스트용). 빈 함수 = 기본(randomUnknownBits — getrandom).
+        using IdGenerator = std::function<std::uint64_t()>;
+        void setIdGenerator(IdGenerator gen) { id_gen_ = std::move(gen); }
+        long long idCollisions() const { return id_collisions_; }   // 겹쳐서 다시 뽑은 횟수 (진단)
 
         // ---- 영속화 복원 전용 (gallery_file 이 사용) ----
         // 저장된 프로필 1개를 그대로 복원. prototype 은 sum 에서 다시 계산한다.
         // 거부: 빈 id, 중복 id, 빈 sum, 차원 불일치.
         bool restore(Profile p);
-        // unknown-N 번호 카운터. 재시작 후 새 Unknown 이 기존 id 와 겹치지 않게 한다.
-        // 시퀀스가 주입돼 있으면 거기에도 반영한다 (갤러리 쪽 기준값 = 저장된 next, 최대 id + 1).
-        void setNextUnknownSeq(int seq) {
-            next_unknown_ = std::max(next_unknown_, seq);
-            if (id_seq_) id_seq_->raiseTo(next_unknown_);
-        }
-
-        // unknown-N 발급기 주입 (비소유, nullable = 내부 카운터 — 기존 동작). 수명은 갤러리보다 길어야 한다.
-        // 영속 구현(FileUnknownIdSequence)을 넣으면 크래시·전원 차단 뒤에도 번호가 재사용되지 않는다.
-        // IProfileGallery 계약(addUnknown)은 그대로라 graph 는 모른다.
-        void setIdSequence(IUnknownIdSequence* seq) {
-            id_seq_ = seq;
-            if (id_seq_) id_seq_->raiseTo(next_unknown_);
-        }
+        // 예전 unknown-N 카운터 (갤러리 파일의 next_unknown). 무작위 id 로 바뀐 뒤에는 발급에 쓰지 않고,
+        // 읽은 값을 그대로 다시 저장만 한다 → 이 갤러리를 예전 엣지로 롤백해도 옛 번호와 겹치지 않는다.
+        int legacyNextUnknown() const { return legacy_next_unknown_; }
+        void setLegacyNextUnknown(int next) { legacy_next_unknown_ = std::max(legacy_next_unknown_, next); }
 
     private:
         bool acceptDim(const std::vector<float>& v);  // 첫 벡터로 차원 고정
         void accumulate(Profile& p, const std::vector<float>& v) const;
         void evictUnknownIfNeeded();
+        bool hasId(const std::string& id) const;
 
         Params params_;
         std::vector<Profile> profiles_;
         std::size_t dim_ = 0;
-        int next_unknown_ = 0;            // 갤러리 파일에 저장되는 값. 시퀀스가 있으면 발급 결과를 따라간다
-        IUnknownIdSequence* id_seq_ = nullptr;
+        int legacy_next_unknown_ = 0;
+        IdGenerator id_gen_;
+        long long id_collisions_ = 0;
     };
 }
