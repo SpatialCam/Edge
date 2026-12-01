@@ -6,7 +6,7 @@
 //      없음/빈 파일/공백/여러 줄/너무 김/디렉터리/BOM → 거부, 오류 문구에 비밀번호 값이 없음,
 //      심볼릭 링크는 대상 기준, 소유자 = 실행 사용자 또는 root (합성 stat 으로 다른 uid 경로)
 //   3) 문서화한 생성 방법: install -m 600 /dev/null <path> 후 쓰기 → 통과 / umask 022 에서 그냥 쓰기 → 거부
-//   4) CA 묶음: OpenSSL 실제 파싱 개수, 마커만 있는 깨진 블록 → 거부, 깨진 블록 섞임 → 경고, 시스템 묶음 전부 파싱
+//   4) CA 묶음: OpenSSL(PEM_read_bio_X509) 실제 파싱 개수, 마커만 있는 깨진 블록 → 거부, 깨진 블록 섞임 → 경고, 시스템 묶음 전부 파싱
 //   5) prepareTransmitSecurity 조합 규칙 (TLS 기본·평문 loopback 경고·평문 원격 alert·override 경고·
 //      CAMERA_ID 필수 등), summary 에 비밀번호 없음
 //  10) loopback 주소 판정 (평문 원격 alert 기준)
@@ -308,8 +308,8 @@ namespace {
             r = transmit::loadCaBundle(transmit::kDefaultCaBundle);
             CHECK(r.ok && r.certs > 50 && r.certs == r.markers, "system bundle parses fully (certs=%d markers=%d err=%s)",
                   r.certs, r.markers, r.error.c_str());
-            std::printf("  info: %s has %d certificates (all pass: %s)\n", transmit::kDefaultCaBundle, r.certs,
-                        transmit::caValidatorName());
+            std::printf("  info: %s has %d certificates (all parsed by OpenSSL)\n", transmit::kDefaultCaBundle,
+                        r.certs);
         } else {
             ++g_skip;
             std::printf("  SKIP system bundle: %s not present\n", transmit::kDefaultCaBundle);

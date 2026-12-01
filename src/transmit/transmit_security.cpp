@@ -1,13 +1,10 @@
 #include "transmit/transmit_security.hpp"
 
-// CA 검증기: OpenSSL 개발 헤더가 있으면 실제 X.509 파싱(PEM_read_bio_X509), 없으면 내장 DER 구조 검사.
-// (노트북은 libssl-dev 미설치 — gRPC 패키지는 런타임 libssl 만 끌어온다. CMake 가 EDGE_HAVE_OPENSSL 을 정한다.)
-#if defined(EDGE_HAVE_OPENSSL)
+// CA 묶음은 OpenSSL 로 실제 X.509 파싱(PEM_read_bio_X509) — libssl-dev 필수(CMake 가 강제).
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
-#endif
 
 #include <cctype>
 #include <cerrno>
@@ -76,7 +73,6 @@ namespace edge::transmit {
         constexpr std::string_view kBegin = "-----BEGIN CERTIFICATE-----";
         constexpr std::string_view kEnd = "-----END CERTIFICATE-----";
 
-#if defined(EDGE_HAVE_OPENSSL)
         bool parseCertificateBlock(const std::string& block) {
             BIO* bio = BIO_new_mem_buf(block.data(), static_cast<int>(block.size()));
             if (!bio) return false;
@@ -87,70 +83,6 @@ namespace edge::transmit {
             ERR_clear_error();   // 깨진 블록이 남긴 오류 큐가 gRPC 의 OpenSSL 호출로 새지 않게
             return ok;
         }
-#else
-        // base64(RFC 4648, 공백 무시) → bytes. 잘못된 문자면 false.
-        bool base64Decode(std::string_view in, std::string& out) {
-            out.clear();
-            unsigned buf = 0;
-            int bits = 0, pad = 0;
-            for (const char c : in) {
-                if (c == '\n' || c == '\r' || c == ' ' || c == '\t') continue;
-                int v;
-                if (c >= 'A' && c <= 'Z') v = c - 'A';
-                else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
-                else if (c >= '0' && c <= '9') v = c - '0' + 52;
-                else if (c == '+') v = 62;
-                else if (c == '/') v = 63;
-                else if (c == '=') { ++pad; continue; }
-                else return false;
-                if (pad) return false;   // '=' 뒤에 데이터
-                buf = (buf << 6) | static_cast<unsigned>(v);
-                bits += 6;
-                if (bits >= 8) {
-                    bits -= 8;
-                    out.push_back(static_cast<char>((buf >> bits) & 0xFF));
-                }
-            }
-            return pad <= 2;
-        }
-
-        // DER TLV 하나: tag 확인 후 [pos] 를 내용 시작으로, len 을 내용 길이로. 범위 밖이면 false.
-        bool derElement(const std::string& d, std::size_t& pos, unsigned char tag, std::size_t& len) {
-            if (pos + 2 > d.size() || static_cast<unsigned char>(d[pos]) != tag) return false;
-            std::size_t p = pos + 1;
-            const auto first = static_cast<unsigned char>(d[p++]);
-            if (first < 0x80) {
-                len = first;
-            } else {
-                const int n = first & 0x7F;
-                if (n == 0 || n > 4 || p + static_cast<std::size_t>(n) > d.size()) return false;
-                len = 0;
-                for (int i = 0; i < n; ++i) len = (len << 8) | static_cast<unsigned char>(d[p++]);
-            }
-            if (p + len > d.size()) return false;
-            pos = p;
-            return true;
-        }
-
-        // X.509 Certificate ::= SEQUENCE { tbsCertificate SEQUENCE, signatureAlgorithm SEQUENCE, signature BIT STRING }
-        // 의 바깥 구조와 길이만 확인한다 (서명·필드 의미는 보지 않음 — OpenSSL 헤더가 없을 때의 대체 검사).
-        bool parseCertificateBlock(const std::string& block) {
-            const auto b = block.find(kBegin);
-            const auto e = block.find(kEnd);
-            if (b == std::string::npos || e == std::string::npos || e < b) return false;
-            std::string der;
-            if (!base64Decode(std::string_view(block).substr(b + kBegin.size(), e - b - kBegin.size()), der)) return false;
-            std::size_t pos = 0, len = 0;
-            if (!derElement(der, pos, 0x30, len) || pos + len != der.size()) return false;
-            const std::size_t end = pos + len;
-            for (const unsigned char tag : {0x30, 0x30, 0x03}) {
-                std::size_t l = 0;
-                if (!derElement(der, pos, tag, l)) return false;
-                pos += l;
-            }
-            return pos == end;
-        }
-#endif
 
         // 파싱되는 PEM 인증서 수. 블록 단위로 잘라 각각 검사 — 깨진 블록이 뒤의 정상 블록을 막지 않게.
         int countParsableCertificates(const std::string& pem) {
@@ -196,14 +128,6 @@ namespace edge::transmit {
             if (u < 0x21 || u > 0x7E) return false;
         }
         return true;
-    }
-
-    const char* caValidatorName() {
-#if defined(EDGE_HAVE_OPENSSL)
-        return "OpenSSL X.509";
-#else
-        return "DER structure";
-#endif
     }
 
     bool isLoopbackAddress(std::string_view target) {
@@ -380,7 +304,7 @@ namespace edge::transmit {
         std::ostringstream os;
         os << "tls=" << (in.tls ? "on" : "OFF (plaintext)");
         if (in.tls) {
-            os << ", ca_file=" << in.ca_file << " (" << s.ca_certs << " certs, checked by " << caValidatorName() << ")";
+            os << ", ca_file=" << in.ca_file << " (" << s.ca_certs << " certs)";
             if (!s.channel.server_name_override.empty())
                 os << ", server_name_override=" << s.channel.server_name_override;
         }

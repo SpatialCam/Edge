@@ -28,17 +28,14 @@ pkg_check_modules(GST REQUIRED
     gstreamer-app-1.0)
 find_package(OpenCV REQUIRED)
 find_package(spdlog REQUIRED)
-# libcrypto(선택): 있으면 transmit_security 가 CA 묶음을 OpenSSL 로 실제 파싱(PEM_read_bio_X509), 없으면 내장
-# DER 구조 검사. gRPC 패키지는 런타임 libssl 만 끌어와 개발 헤더(libssl-dev)가 없을 수 있다.
-find_package(OpenSSL QUIET)
-if(OPENSSL_FOUND)
-    add_compile_definitions(EDGE_HAVE_OPENSSL)
-    set(EDGE_CRYPTO_LIBS OpenSSL::Crypto)
-    message(STATUS "OpenSSL ${OPENSSL_VERSION}: CA bundle checked by X.509 parse")
-else()
-    set(EDGE_CRYPTO_LIBS "")
-    message(STATUS "OpenSSL dev headers not found (libssl-dev): CA bundle checked by DER structure")
+# libcrypto(필수): transmit_security 가 CA 묶음을 OpenSSL 로 실제 파싱(PEM_read_bio_X509).
+# gRPC 패키지는 런타임 libssl 만 끌어오므로 개발 헤더는 따로 설치해야 한다.
+find_package(OpenSSL)
+if(NOT OPENSSL_FOUND)
+    message(FATAL_ERROR "OpenSSL development files not found (needed to validate the TLS CA bundle).\n"
+                        "  Install them: sudo apt install libssl-dev")
 endif()
+set(EDGE_CRYPTO_LIBS OpenSSL::Crypto)
 
 if(USE_GRPC)
     # protobuf/gRPC 는 빌드머신 설치 의존(엔진과 달리 GPU 아키텍처 종속은 아님).

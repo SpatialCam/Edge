@@ -70,14 +70,11 @@ namespace edge::transmit {
         bool ok = false;
         std::string pem;
         int markers = 0;      // "-----BEGIN CERTIFICATE-----" 개수
-        int certs = 0;        // 실제로 파싱된 인증서 수 (0 이면 거부). 검증기 = caValidatorName()
+        int certs = 0;        // OpenSSL(PEM_read_bio_X509)로 실제 파싱된 인증서 수 (0 이면 거부)
         std::string error;
         std::string warning;  // 파싱 안 되는 블록이 섞여 있음 (markers != certs)
     };
     CaLoadResult loadCaBundle(const std::string& path);
-    // CA 블록 검증기 이름: "OpenSSL X.509"(개발 헤더 있음, PEM_read_bio_X509) 또는 "DER structure"(내장 대체 검사:
-    // base64 → Certificate SEQUENCE{SEQUENCE, SEQUENCE, BIT STRING} 구조·길이). 시작 로그 summary 에 표시.
-    const char* caValidatorName();
 
     // PipelineConfig 에서 넘어오는 원시 설정 (config 는 transmit 헤더를 모르므로 main 이 옮겨 담는다).
     struct SecurityInput {
