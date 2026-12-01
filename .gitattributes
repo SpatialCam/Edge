@@ -1,0 +1,4 @@
+# 셸·파이썬 스크립트는 작업 트리에서도 LF — core.autocrlf=true(Windows 도구) 환경에서 CRLF 로 체크아웃되면
+# bash("$'\r': command not found")·python(shebang) 이 깨진다. 저장소 blob 은 원래 LF 라 내용 변화 없음.
+*.sh text eol=lf
+*.py text eol=lf
