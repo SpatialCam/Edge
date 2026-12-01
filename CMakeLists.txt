@@ -264,6 +264,29 @@ if(USE_GRPC)
         target_include_directories(edge_capture PRIVATE ${GRPCPP_INCLUDE_DIRS})
         target_link_libraries(edge_capture PRIVATE ${GRPCPP_LIBRARIES} ${Protobuf_LIBRARIES})
     endif()
+
+    # gRPC 전송 probe: .env 설정 + 실제 sender 로 RPC 를 보내 분류·지연 출력 (TLS/인증 목 서버 시험, Jetson
+    # TLS/평문 지연 비교). 카메라·모델·GStreamer 불필요.
+    add_executable(grpc_auth_probe
+        tools/grpc_auth_probe/grpc_auth_probe.cpp
+        src/common/dotenv.cpp
+        src/config/pipeline_config.cpp
+        src/transmit/transmit_security.cpp
+        src/transmit/grpc_status_policy.cpp
+        src/transmit/grpc_channel.cpp
+        src/transmit/grpc_client_agent.cpp
+        src/transmit/grpc_clip_sender.cpp
+        ${PROTO_SRCS}
+        ${GRPC_SRCS}
+    )
+    target_include_directories(grpc_auth_probe PRIVATE include ${PROTO_GEN_DIR})
+    target_link_libraries(grpc_auth_probe PRIVATE spdlog::spdlog)
+    if(gRPC_FOUND)
+        target_link_libraries(grpc_auth_probe PRIVATE gRPC::grpc++ protobuf::libprotobuf)
+    else()
+        target_include_directories(grpc_auth_probe PRIVATE ${GRPCPP_INCLUDE_DIRS})
+        target_link_libraries(grpc_auth_probe PRIVATE ${GRPCPP_LIBRARIES} ${Protobuf_LIBRARIES})
+    endif()
 endif()
 
 if(USE_REDIS)

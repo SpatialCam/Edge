@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""
+기기 인증(TLS + x-camera-id / x-device-secret)을 흉내 내는 EdgeEventService 목 서버. 시험 전용.
+
+실서버(Spring Boot interceptor)가 지킬 계약을 그대로 흉내 낸다:
+  - 모든 RPC 의 metadata 를 handler 전에 검사한다(클립 스트림은 본문을 읽기 전에 거부).
+      x-camera-id 가 등록 기기(--camera-id)가 아니거나 x-device-secret 이 틀리면 → UNAUTHENTICATED
+  - 인증된 뒤, 본문 camera_id(EventDTO.camera_id / ClipHeader.camera_id)가 인증된 기기와 다르면
+      → PERMISSION_DENIED (그 레코드만의 문제)
+  - 정상이면 ack(accepted=true). event_id 중복은 DUP 으로 표시하고 ack.
+
+비밀번호는 --secret-file 을 요청마다 다시 읽는다 → 서버 쪽 비밀번호 교체(틀림 → 맞음)를 재시작 없이 시험.
+--accept-any 는 metadata 검사를 끈다(평문 회귀용, 예전 mock_server 와 같은 동작).
+
+stub 은 시작할 때 <repo>/proto/edge_event.proto 에서 임시 폴더로 생성한다(생성물을 레포에 두지 않음).
+
+실행 예:
+  tools/grpc_auth_mock/make_test_certs.sh /tmp/sc-certs
+  install -m 600 /dev/null /tmp/sc-secret && printf '%s\\n' 'Ab-_0123456789xyzXYZ_-aQ' > /tmp/sc-secret
+  python3 tools/grpc_auth_mock/grpc_auth_mock.py --port 50443 \\
+      --cert /tmp/sc-certs/server.pem --key /tmp/sc-certs/server.key \\
+      --camera-id cam-dev-1 --secret-file /tmp/sc-secret
+  python3 tools/grpc_auth_mock/grpc_auth_mock.py --port 50051 --plaintext --accept-any
+종료: Ctrl-C (SIGINT/SIGTERM) → 통계 출력.
+"""
+
+import argparse
+import collections
+import datetime as dt
+import importlib
+import os
+import pathlib
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+from concurrent import futures
+
+import grpc
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+
+
+def load_stubs():
+    out = tempfile.mkdtemp(prefix="grpc_auth_mock_")
+    proto_dir = REPO / "proto"
+    subprocess.run([sys.executable, "-m", "grpc_tools.protoc", f"-I{proto_dir}", f"--python_out={out}",
+                    f"--grpc_python_out={out}", str(proto_dir / "edge_event.proto")], check=True)
+    sys.path.insert(0, out)
+    return importlib.import_module("edge_event_pb2"), importlib.import_module("edge_event_pb2_grpc")
+
+
+pb, pb_grpc = load_stubs()
+
+lock = threading.Lock()
+stats = collections.Counter()
+
+
+def now():
+    return dt.datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+
+def log(msg):
+    print(f"{now()} {msg}", flush=True)
+
+
+def count(key):
+    with lock:
+        stats[key] += 1
+
+
+def method_name(full):
+    return full.rsplit("/", 1)[-1]
+
+
+class AuthInterceptor(grpc.ServerInterceptor):
+    def __init__(self, args):
+        self.args = args
+
+    def expected_secret(self):
+        with open(self.args.secret_file, "r", encoding="ascii") as f:
+            return f.read().rstrip("\r\n")
+
+    def check(self, md):
+        if self.args.accept_any:
+            return True, ""
+        cam = md.get("x-camera-id")
+        sec = md.get("x-device-secret")
+        if cam is None or sec is None:
+            return False, "missing device credentials"
+        if cam != self.args.camera_id:
+            return False, "unknown device"
+        if sec != self.expected_secret():
+            return False, "invalid device credentials"
+        return True, ""
+
+    def intercept_service(self, continuation, details):
+        md = {k: v for k, v in details.invocation_metadata}
+        ok, why = self.check(md)
+        name = method_name(details.method)
+        if ok:
+            return continuation(details)
+        count(f"{name}:UNAUTHENTICATED")
+        # 비밀번호 값은 로그에 남기지 않는다 (실서버도 마찬가지여야 함)
+        log(f"{name:16s} UNAUTHENTICATED ({why}) camera={md.get('x-camera-id')!r} "
+            f"secret={'present' if 'x-device-secret' in md else 'absent'}")
+        handler = continuation(details)
+
+        def abort_unary(request, context):
+            context.abort(grpc.StatusCode.UNAUTHENTICATED, why)
+
+        def abort_stream(request_iterator, context):
+            context.abort(grpc.StatusCode.UNAUTHENTICATED, why)   # 스트림 본문을 읽지 않는다
+
+        if handler is not None and handler.request_streaming:
+            return grpc.stream_unary_rpc_method_handler(abort_stream)
+        return grpc.unary_unary_rpc_method_handler(abort_unary)
+
+
+class Service(pb_grpc.EdgeEventServiceServicer):
+    def __init__(self, args):
+        self.args = args
+        self.seen = set()
+
+    def authed_camera(self, context):
+        md = {k: v for k, v in context.invocation_metadata()}
+        return md.get("x-camera-id")
+
+    def SendMetadata(self, request, context):
+        authed = self.authed_camera(context)
+        if not self.args.accept_any and request.camera_id != authed:
+            count("SendMetadata:PERMISSION_DENIED")
+            log(f"SendMetadata     PERMISSION_DENIED body camera={request.camera_id!r} != {authed!r} "
+                f"id={request.event_id}")
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, "camera_id in message does not match device")
+        with lock:
+            dup = request.event_id in self.seen
+            self.seen.add(request.event_id)
+        count("SendMetadata:OK" + (":DUP" if dup else ""))
+        log(f"SendMetadata     OK{' DUP' if dup else ''} id={request.event_id} camera={request.camera_id}")
+        return pb.Ack(accepted=True)
+
+    def StreamVideoClip(self, request_iterator, context):
+        authed = self.authed_camera(context)
+        header = None
+        total = 0
+        for chunk in request_iterator:
+            if chunk.HasField("header"):
+                if header is not None:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, "second header")
+                header = chunk.header
+                if not self.args.accept_any and header.camera_id != authed:
+                    count("StreamVideoClip:PERMISSION_DENIED")
+                    log(f"StreamVideoClip  PERMISSION_DENIED body camera={header.camera_id!r} != {authed!r} "
+                        f"id={header.event_id}")
+                    context.abort(grpc.StatusCode.PERMISSION_DENIED, "camera_id in clip does not match device")
+            else:
+                if header is None:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, "data before header")
+                total += len(chunk.data)
+        if header is None:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "empty stream")
+        if total != header.total_bytes:
+            count("StreamVideoClip:INCOMPLETE")
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"got {total} of {header.total_bytes} bytes")
+        count("StreamVideoClip:OK")
+        log(f"StreamVideoClip  OK id={header.event_id} camera={header.camera_id} {total} bytes")
+        return pb.Ack(accepted=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--port", type=int, default=50443)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--plaintext", action="store_true", help="TLS 없이 (평문 회귀용)")
+    ap.add_argument("--cert", help="서버 인증서 PEM (TLS)")
+    ap.add_argument("--key", help="서버 개인키 PEM (TLS)")
+    ap.add_argument("--camera-id", default="cam-dev-1", help="등록된 기기 id")
+    ap.add_argument("--secret-file", help="등록된 기기 비밀번호 파일 (요청마다 다시 읽음)")
+    ap.add_argument("--accept-any", action="store_true", help="metadata 검사 끔")
+    args = ap.parse_args()
+    if not args.accept_any and not args.secret_file:
+        ap.error("--secret-file is required unless --accept-any")
+    if not args.plaintext and not (args.cert and args.key):
+        ap.error("--cert and --key are required unless --plaintext")
+
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8), interceptors=[AuthInterceptor(args)])
+    pb_grpc.add_EdgeEventServiceServicer_to_server(Service(args), server)
+    addr = f"{args.host}:{args.port}"
+    if args.plaintext:
+        bound = server.add_insecure_port(addr)
+    else:
+        creds = grpc.ssl_server_credentials([(pathlib.Path(args.key).read_bytes(),
+                                              pathlib.Path(args.cert).read_bytes())])
+        bound = server.add_secure_port(addr, creds)
+    if bound == 0:
+        sys.exit(f"cannot bind {addr}")
+    server.start()
+    log(f"grpc_auth_mock listening on {addr} ({'plaintext' if args.plaintext else 'TLS ' + args.cert}), "
+        f"device={args.camera_id}, auth={'OFF' if args.accept_any else 'on'}")
+
+    done = threading.Event()
+    for s in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(s, lambda *_: done.set())
+    done.wait()
+    server.stop(grace=1)
+    with lock:
+        log("stats: " + (", ".join(f"{k}={v}" for k, v in sorted(stats.items())) or "(no requests)"))
+
+
+if __name__ == "__main__":
+    main()
