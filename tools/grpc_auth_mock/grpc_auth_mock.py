@@ -152,7 +152,34 @@ class Service(pb_grpc.EdgeEventServiceServicer):
             self.seen.add(request.event_id)
         count("SendMetadata:OK" + (":DUP" if dup else ""))
         log(f"SendMetadata     OK{' DUP' if dup else ''} id={request.event_id} camera={request.camera_id}")
+        if self.events_csv and not dup:
+            self.write_event(request)
         return pb.Ack(accepted=True)
+
+    def write_event(self, r):
+        """--events-csv: 이벤트 1건 = 1줄 (파편화 비교용 — 서버 DB 없이 분당 episode·Transit·dwell 을 센다)."""
+        kind = r.WhichOneof("payload") or ""
+        phase = dwell = episode = tend = ""
+        f = t = a = None
+        m3 = ""
+        if kind == "loitering":
+            phase = pb.LoiteringPhase.Name(r.loitering.phase).replace("LOITERING_PHASE_", "")
+            dwell = f"{r.loitering.dwell_sec:.2f}"
+            episode = r.loitering.episode_id
+            a = r.loitering.anchor
+            m3 = int(r.loitering.metric_3d)
+        elif kind == "transit":
+            tend = pb.TransitEnd.Name(r.transit.end).replace("TRANSIT_END_", "")
+            f, t = getattr(r.transit, "from"), r.transit.to
+            m3 = int(r.transit.metric_3d)
+        def xyz(p):
+            return ["", "", ""] if p is None else [f"{p.x:.4f}", f"{p.y:.4f}", f"{p.z:.4f}"]
+        row = [r.event_id, str(r.wall_time_unix_ms), pb.EventType.Name(r.type).replace("EVENT_TYPE_", ""), phase,
+               episode, dwell, str(r.track_id), str(r.class_id), r.profile_id, tend, *xyz(f), *xyz(t), *xyz(a),
+               str(m3), r.semantic_tag.replace('"', "'")]
+        with lock:
+            self.events_csv.write(",".join(f'"{c}"' for c in row) + "\n")
+            self.events_csv.flush()
 
     def StreamVideoClip(self, request_iterator, context):
         authed = self.authed_camera(context)
@@ -192,6 +219,7 @@ def main():
     ap.add_argument("--camera-id", default="cam-dev-1", help="등록된 기기 id")
     ap.add_argument("--secret-file", help="등록된 기기 비밀번호 파일 (요청마다 다시 읽음)")
     ap.add_argument("--accept-any", action="store_true", help="metadata 검사 끔")
+    ap.add_argument("--events-csv", help="받은 이벤트(SendMetadata OK)를 CSV 로 기록 (파편화 비교용)")
     ap.add_argument("--inject-status", choices=[c.name for c in grpc.StatusCode if c.name != "OK"],
                     help="모든 RPC 를 인증 전에 이 상태로 끝냄 (프록시/서버 장애 흉내)")
     args = ap.parse_args()
@@ -201,7 +229,14 @@ def main():
         ap.error("--cert and --key are required unless --plaintext")
 
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=8), interceptors=[AuthInterceptor(args)])
-    pb_grpc.add_EdgeEventServiceServicer_to_server(Service(args), server)
+    service = Service(args)
+    service.events_csv = None
+    if args.events_csv:
+        service.events_csv = open(args.events_csv, "w", encoding="utf-8")
+        service.events_csv.write("event_id,wall_ms,type,phase,episode_id,dwell_sec,track_id,class_id,profile_id,"
+                                 "transit_end,from_x,from_y,from_z,to_x,to_y,to_z,anchor_x,anchor_y,anchor_z,"
+                                 "metric_3d,semantic_tag\n")
+    pb_grpc.add_EdgeEventServiceServicer_to_server(service, server)
     addr = f"{args.host}:{args.port}"
     if args.plaintext:
         bound = server.add_insecure_port(addr)
