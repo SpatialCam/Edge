@@ -16,6 +16,7 @@
 //   9) YOLO 클래스 흔들림(person → dog → person): 주체와 동반이 같은 정체성 규칙
 //      (Re-ID 비대상 클래스로 관측된 프레임이면 빈 값, 사람으로 돌아오면 다시 실림)
 //  10) 측정 로그(TRACKER_LOG_CLASS_SWITCH): 켜도 이벤트 동일, 전환·교차 클래스 겹침 집계, 기본 꺼짐
+//      + 박스 로그(TRACKER_LOG_BOXES): 켜도 이벤트 동일, 대상 클래스만·prune·clear 줄 수, 상한에서 멈춤
 //  11) 클래스 게이트: 소파에 앉은 사람 트랙·정체성 유지(게이트 OFF 대조군은 맞바뀜), 사람↔개 차단,
 //      cat↔dog 깜빡임 유지 / 그룹 NMS: 같은 동물 cat+dog 박스 → 1개(confidence 최고), OFF 면 트랙 2개
 //  12) 파편화: F1(떠남·Transit 에 2D 이동 필수) / F2(떠남 Ended 보류·같은 자리 재정착 시 episode 이어 붙이기)
@@ -169,10 +170,11 @@ namespace {
         std::map<char, int> tid;         // 이름 → track_id
     };
 
-    FallScenario runFall(int scene_max, bool log_class_switch = false) {
+    FallScenario runFall(int scene_max, bool log_class_switch = false, bool log_boxes = false) {
         auto p = baseParams();
         p.scene_max_objects = scene_max;
         p.tracker.log_class_switch = log_class_switch;
+        p.tracker.log_boxes = log_boxes;
         FakeExtractor ex;
         FakeGallery gal;
         gal.by_bucket[4] = graph::ProfileMatch{"profile-dad", 0.99f, true};   // K 의 x=400..499
@@ -570,6 +572,50 @@ namespace {
         std::vector<inference::Detection> d0{det(100, 100, 100, 250)};
         t0.update(d0, kStep);
         CHECK(!t0.classSwitchLogEnabled() && t0.classSwitchStats().frames == 0, "default must be off");
+
+        // d) 박스 로그(TRACKER_LOG_BOXES)도 판정을 바꾸지 않는다 — 같은 시나리오 on/off 이벤트 동일
+        const FallScenario boxes_on = runFall(16, false, true);
+        CHECK(digest(off.all) == digest(boxes_on.all), "events differ with box log on (%zu vs %zu)",
+              off.all.size(), boxes_on.all.size());
+        CHECK(!t0.boxLogEnabled() && t0.boxLogLines() == 0, "box log default must be off");
+
+        // e) 줄 수: 새 트랙 1 + 매칭 2 → 3, 2 s 넘게 안 보이면 prune 1, clear 는 트랙이 있을 때만 1
+        {
+            graph::ObjectTracker::Params bp;
+            bp.log_boxes = true;
+            bp.gate_classes = {kPerson};   // 대상 클래스만 (graph 는 event_classes 를 넣는다)
+            graph::ObjectTracker bt(bp);
+            std::uint64_t bts = kStep;
+            auto bstep = [&](std::vector<inference::Detection> d) { bt.update(d, bts); bts += kStep; };
+            for (int i = 0; i < 3; ++i) bstep({det(100, 100, 100, 250), det(400, 300, 120, 80, 56)});   // + 의자(비대상)
+            CHECK(bt.boxLogLines() == 3, "box lines after 3 frames=%lld (want 3: spawn + 2 matched, chair skipped)",
+                  bt.boxLogLines());
+            bts += 3'000'000'000ULL;   // max_missed_sec(2 s) 를 넘김
+            bstep({det(400, 300, 120, 80, 56)});
+            CHECK(bt.boxLogLines() == 4 && bt.tracks().size() == 1, "prune line: lines=%lld tracks=%zu",
+                  bt.boxLogLines(), bt.tracks().size());
+            bt.clear();   // 의자 트랙만 남아 있었음 → clear 줄 1 (사라지는 트랙 표시는 클래스 무관)
+            bt.clear();   // 빈 상태 → 줄 없음
+            CHECK(bt.boxLogLines() == 5, "clear lines=%lld (want 5)", bt.boxLogLines());
+        }
+        // f) 상한: 2 줄에서 멈춤 (경고 1회), 판정은 계속
+        {
+            graph::ObjectTracker::Params cp;
+            cp.log_boxes = true;
+            cp.log_boxes_max = 2;
+            graph::ObjectTracker ct(cp);
+            std::uint64_t cts = kStep;
+            std::vector<inference::Detection> last;
+            for (int i = 0; i < 5; ++i) {
+                last = {det(100, 100, 100, 250)};
+                ct.update(last, cts);
+                cts += kStep;
+            }
+            CHECK(ct.boxLogLines() == 2 && last[0].track_id == 0 && ct.tracks().count(0) &&
+                      ct.tracks().at(0).hits == 5,
+                  "cap: lines=%lld track=%d hits=%d", ct.boxLogLines(), last[0].track_id,
+                  ct.tracks().count(0) ? ct.tracks().at(0).hits : -1);
+        }
     }
 
     // ================= 11: 클래스 게이트 + 그룹 NMS =================

@@ -29,6 +29,11 @@ namespace edge::graph {
 
             return inter / uni;
         }
+
+        cv::Point2f center(const cv::Rect& r) {
+            return {static_cast<float>(r.x) + 0.5f * static_cast<float>(r.width),
+                    static_cast<float>(r.y) + 0.5f * static_cast<float>(r.height)};
+        }
     }
 
     ObjectTracker::ObjectTracker(Params params) : params_(std::move(params)) {}
@@ -85,11 +90,16 @@ namespace edge::graph {
         // 측정 전용 (log_class_switch): 판정에는 쓰지 않는다
         const bool measure = params_.log_class_switch;
         std::vector<SwitchRec> switches;
+        // 측정 전용 (log_boxes): 매칭 IoU 기록. 판정에는 쓰지 않는다
+        const bool boxes = params_.log_boxes;
+        std::vector<float> match_iou;
+        if (boxes) match_iou.assign(n_tracks, -1.0f);
 
         for (const Pair& c : candidates) {
             if (track_used[c.ti] || det_used[c.di]) continue;  // 이미 점유
             track_used[c.ti] = true;
             det_used[c.di]   = true;
+            if (boxes) match_iou[c.ti] = c.iou;
 
             Track& trk = tracks_.at(track_ids[c.ti]);
             inference::Detection& det = dets[c.di];
@@ -133,6 +143,9 @@ namespace edge::graph {
             tracks_.emplace(trk.track_id, std::move(trk));
         }
 
+        // 측정 전용: prune 전에 쓴다 (새 트랙의 "가장 가까운 미매칭 트랙" 후보에 곧 지워질 트랙도 들어가게)
+        if (boxes) logBoxes(track_ids, track_used, match_iou, dets, first_new_id, ts_ns);
+
         // ---- 4) 미매칭 트랙 → missed++ , 마지막 매칭에서 max_missed_sec 를 넘으면 prune ----
         // track_ids 는 루프 시작 시점 스냅샷이라, 3) 에서 새로 만든 트랙은
         // 여기 포함되지 않음(방금 생성된 트랙을 곧장 missed 처리하지 않음).
@@ -144,6 +157,12 @@ namespace edge::graph {
             Track& trk = tracks_.at(track_ids[ti]);
             trk.missed_frames += 1;
             if (ts_ns > trk.last_seen_ns && ts_ns - trk.last_seen_ns > max_missed_ns) {
+                if (boxes && boxLogged(trk.class_id) && takeBoxLine())
+                    spdlog::info("trkbox: prune ts={} id={} c={} last={},{},{},{} hits={} age={} since={}",
+                                 ts_ns / 1'000'000ULL, trk.track_id, trk.class_id, trk.box.x, trk.box.y,
+                                 trk.box.width, trk.box.height, trk.hits,
+                                 (trk.last_seen_ns - trk.first_seen_ns) / 1'000'000ULL,
+                                 (ts_ns - trk.last_seen_ns) / 1'000'000ULL);
                 tracks_.erase(track_ids[ti]);
             }
         }
@@ -152,6 +171,80 @@ namespace edge::graph {
             ++switch_stats_.frames;
             countCrossClassOverlaps(dets);
             if (!switches.empty()) logClassSwitches(switches, dets, first_new_id, ts_ns);
+        }
+    }
+
+    void ObjectTracker::clear() {
+        if (params_.log_boxes && !tracks_.empty() && takeBoxLine())
+            spdlog::info("trkbox: clear n={}", tracks_.size());   // 관측 단절 — prune 줄 없이 전부 사라짐
+        tracks_.clear();
+    }
+
+    bool ObjectTracker::takeBoxLine() {
+        const long long cap = std::max(0, params_.log_boxes_max);
+        if (box_lines_ < cap) {
+            ++box_lines_;
+            return true;
+        }
+        if (!box_capped_) {
+            box_capped_ = true;
+            spdlog::warn("tracker: box log capped at {} lines (TRACKER_LOG_BOXES_MAX)", cap);
+        }
+        return false;
+    }
+
+    void ObjectTracker::logBoxes(const std::vector<int>& track_ids, const std::vector<bool>& track_used,
+                                 const std::vector<float>& match_iou,
+                                 const std::vector<inference::Detection>& dets, int first_new_id,
+                                 std::uint64_t ts_ns) {
+        const unsigned long long ms = ts_ns / 1'000'000ULL;
+        // 매칭된 기존 트랙 (id 순 — track_ids 가 정렬돼 있음)
+        for (std::size_t ti = 0; ti < track_ids.size(); ++ti) {
+            if (!track_used[ti]) continue;
+            const Track& trk = tracks_.at(track_ids[ti]);
+            if (!boxLogged(trk.class_id) || !takeBoxLine()) continue;
+            spdlog::info("trkbox: ts={} id={} c={} b={},{},{},{} cf={:.2f} h={} iou={:.2f}", ms, trk.track_id,
+                         trk.class_id, trk.box.x, trk.box.y, trk.box.width, trk.box.height, trk.confidence,
+                         trk.hits, match_iou[ti]);
+        }
+        // 이번 프레임에 생긴 트랙: 왜 기존 트랙에 못 붙었나의 단서
+        //  near = 같은 그룹의 미매칭(이번에 못 찾은) 기존 트랙 중 중심 거리 / 그 트랙 박스 높이 가 최소인 것
+        //         (iou = 그 트랙의 멈춘 박스와의 IoU, dt = 그 트랙을 마지막으로 본 뒤 지난 ms)
+        //  dup  = 같은 그룹의 매칭된 기존 트랙 중 IoU 최대 — 같은 사람에게 박스가 하나 더 생긴 경우
+        for (const auto& det : dets) {
+            if (det.track_id < first_new_id || !boxLogged(det.class_id)) continue;
+            const int g = classGroup(det.class_id);
+            const cv::Point2f c = center(det.box);
+            int nb = -1, dup = -1;
+            float near_cd = 0.0f, near_iou = 0.0f, dup_iou = 0.0f;
+            unsigned long long near_dt = 0;
+            for (std::size_t ti = 0; ti < track_ids.size(); ++ti) {
+                const Track& trk = tracks_.at(track_ids[ti]);
+                if (classGroup(trk.class_id) != g) continue;
+                if (track_used[ti]) {
+                    const float v = iou(trk.box, det.box);
+                    if (v > dup_iou) {
+                        dup = trk.track_id;
+                        dup_iou = v;
+                    }
+                    continue;
+                }
+                const cv::Point2f tc = center(trk.box);
+                const float cd = std::hypot(tc.x - c.x, tc.y - c.y) /
+                                 static_cast<float>(std::max(1, trk.box.height));
+                if (nb < 0 || cd < near_cd) {
+                    nb = trk.track_id;
+                    near_cd = cd;
+                    near_iou = iou(trk.box, det.box);
+                    near_dt = ts_ns > trk.last_seen_ns ? (ts_ns - trk.last_seen_ns) / 1'000'000ULL : 0;
+                }
+            }
+            if (!takeBoxLine()) continue;
+            spdlog::info("trkbox: spawn ts={} id={} c={} b={},{},{},{} cf={:.2f} near={} near_iou={:.2f} "
+                         "near_cd={:.2f} near_dt={} dup={} dup_iou={:.2f}",
+                         ms, det.track_id, det.class_id, det.box.x, det.box.y, det.box.width, det.box.height,
+                         det.confidence, nb < 0 ? std::string("-") : std::to_string(nb), near_iou, near_cd,
+                         near_dt, dup < 0 ? std::string("-") : std::to_string(dup), dup_iou);
         }
     }
 

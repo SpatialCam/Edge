@@ -40,6 +40,17 @@ namespace edge::graph {
             bool log_class_switch = false;
             // 줄 단위 로그 상한. 넘으면 줄 로그를 멈추고 1000 건마다 누계 한 줄만 (장시간 실행 보호).
             int log_class_switch_max = 1000;
+
+            // ---- 측정 전용: 박스 로그 (매칭 판정은 바꾸지 않음) ----
+            // 트랙 소실 원인(매칭 실패 / 미검출 / 이탈)을 박스 근거로 가르고, 크기 비례 2D 반경의 계수를
+            // 정하기 위한 측정 (2026-12-02 트랙 소실 분석 후속). 대상 클래스(gate_classes, 비면 전부) 트랙만.
+            //   trkbox: ts=… id=… c=… b=x,y,w,h cf=… h=… iou=…   매칭된 트랙, 매 update
+            //   trkbox: spawn …  near=…  dup=…                    새 트랙 + 가장 가까운 미매칭 트랙 / 가장 많이 겹친 매칭 트랙
+            //   trkbox: prune …                                   트랙 제거 (마지막 박스)
+            // 형식은 tools/frag_stats/track_loss_from_boxes.py 가 읽는다. 기본 꺼짐.
+            bool log_boxes = false;
+            // 줄 상한. 넘으면 1회 warn 후 멈춤 (5.5분 long.mp4 ≈ 3만 줄 [계산]).
+            int log_boxes_max = 200000;
         };
 
         // 클래스 전환 / 교차 클래스 겹침 누계 (log_class_switch 가 켜졌을 때만 쌓임).
@@ -82,12 +93,16 @@ namespace edge::graph {
 
         // 모든 트랙 제거 (입력 끊김 등 관측 단절). IoU 매칭은 시간 연속성을 전제하므로 단절 뒤
         // 첫 프레임을 옛 트랙에 붙이지 않는다. next_id_ 는 유지 → 한 프로세스 안에서 track_id 재사용 없음.
-        void clear() { tracks_.clear(); }
+        // (박스 로그가 켜져 있으면 "trkbox: clear" 한 줄 — prune 줄 없이 사라지는 트랙 표시)
+        void clear();
 
         // 측정용 조회 (log_class_switch). created = 지금까지 만든 트랙 수 (clear 후에도 누계).
         int createdTracks() const { return next_id_; }
         const ClassSwitchStats& classSwitchStats() const { return switch_stats_; }
         bool classSwitchLogEnabled() const { return params_.log_class_switch; }
+        // 박스 로그 (log_boxes). lines = 지금까지 쓴 줄 수 (상한 도달 뒤에는 늘지 않음)
+        bool boxLogEnabled() const { return params_.log_boxes; }
+        long long boxLogLines() const { return box_lines_; }
 
         // 클래스 게이트 그룹 (class_groups 가 비면 모두 같은 그룹). 매칭 허용 = 그룹이 같음.
         int classGroup(int class_id) const;
@@ -109,9 +124,20 @@ namespace edge::graph {
                               const std::vector<inference::Detection>& dets,
                               int first_new_id, std::uint64_t ts_ns);
         void countCrossClassOverlaps(const std::vector<inference::Detection>& dets);
+        // 박스 로그 한 줄을 쓸 수 있으면 true (상한 관리). 측정 전용.
+        bool takeBoxLine();
+        // 매칭된 트랙·새 트랙 줄 (update 의 3) 뒤, prune 전). match_iou[ti] = 매칭 IoU.
+        void logBoxes(const std::vector<int>& track_ids, const std::vector<bool>& track_used,
+                      const std::vector<float>& match_iou, const std::vector<inference::Detection>& dets,
+                      int first_new_id, std::uint64_t ts_ns);
+        bool boxLogged(int class_id) const {
+            return params_.gate_classes.empty() || params_.gate_classes.count(class_id) > 0;
+        }
 
         Params params_{};
         ClassSwitchStats switch_stats_;
+        long long box_lines_ = 0;
+        bool box_capped_ = false;
         std::unordered_map<int, Track> tracks_;
         int next_id_ = 0;
     };

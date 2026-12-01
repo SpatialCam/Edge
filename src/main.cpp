@@ -283,6 +283,8 @@ int main() {
         overridden += override_if_set(graph_params.tracker.max_missed_sec, t.max_missed_sec);
         overridden += override_if_set(graph_params.tracker.log_class_switch, t.log_class_switch);
         overridden += override_if_set(graph_params.tracker.log_class_switch_max, t.log_class_switch_max);
+        overridden += override_if_set(graph_params.tracker.log_boxes, t.log_boxes);
+        overridden += override_if_set(graph_params.tracker.log_boxes_max, t.log_boxes_max);
         overridden += override_if_set(graph_params.tracker.class_groups, t.class_groups);
 
         const auto& g = cfg.graph_tuning;
@@ -440,6 +442,10 @@ int main() {
 
     graph::SpatioTemporalGraph stgraph(
         cfg.width, cfg.height, graph_params, reid_extractor.get(), &gallery);
+    // 박스 로그의 좌표계(분석 스크립트가 경계 판정에 씀)
+    if (stgraph.tracker().boxLogEnabled())
+        spdlog::info("trkbox: on frame={}x{} max_lines={} (measurement only, event classes only)", cfg.width,
+                     cfg.height, graph_params.tracker.log_boxes_max);
 
     // Re-ID 계측 로그 (orchestrator 주기 / 종료 totals 공용).
     // 주기 로그는 orchestrator 스레드 안, totals 는 orchestrator.stop() 후 → 경합 없음.

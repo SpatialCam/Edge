@@ -91,6 +91,8 @@ struct PipelineConfig
         std::optional<float> max_missed_sec;   // TRACKER_MAX_MISSED_SEC (예전 프레임 수 키 TRACKER_MAX_MISSED 는 무시)
         std::optional<bool>  log_class_switch;       // .env 는 0/1. 측정 전용, 기본 꺼짐
         std::optional<int>   log_class_switch_max;   // 줄 로그 상한
+        std::optional<bool>  log_boxes;              // TRACKER_LOG_BOXES 0/1. 측정 전용, 기본 꺼짐
+        std::optional<int>   log_boxes_max;          // TRACKER_LOG_BOXES_MAX 줄 상한
         // 클래스 게이트 그룹. .env "0|15,16" (그룹은 '|', 그룹 안은 ','). 빈 값 = 게이트 끔
         std::optional<std::vector<std::set<int>>> class_groups;
     };

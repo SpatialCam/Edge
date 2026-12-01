@@ -321,6 +321,8 @@ PipelineConfig PipelineConfig::from_env() {
         spdlog::warn("TRACKER_MAX_MISSED={} is ignored: track timeout is now in seconds (TRACKER_MAX_MISSED_SEC)", mm);
     if (const auto lc = get_env_opt_int("TRACKER_LOG_CLASS_SWITCH", 0, 1)) t.log_class_switch = (*lc == 1);
     t.log_class_switch_max = get_env_opt_int("TRACKER_LOG_CLASS_SWITCH_MAX", 0, 1000000);
+    if (const auto lb = get_env_opt_int("TRACKER_LOG_BOXES", 0, 1)) t.log_boxes = (*lb == 1);
+    t.log_boxes_max = get_env_opt_int("TRACKER_LOG_BOXES_MAX", 0, 10000000);
     if (const char* cg = std::getenv("TRACKER_CLASS_GROUPS")) {
         std::vector<std::set<int>> groups;
         std::stringstream gs(cg);
