@@ -13,7 +13,17 @@
 //                                                         보관하고 긴 간격으로 재시도, dead-letter 하지 않음)
 //   PERMISSION_DENIED                      → Permanent   (서버 계약: 본문 camera_id 불일치에만 사용 → 그 레코드만)
 //   UNIMPLEMENTED                          → 클립: Unsupported (서버가 클립 미구현) / 이벤트: Permanent
+//   INTERNAL                               → 클립: Transient (nginx 직접 오류 + RST_STREAM 이 13 으로 보임, 아래)
+//                                            / 이벤트: Permanent
 //   그 외                                  → Permanent
+//
+// 클립 INTERNAL 예외 (2026-12-01 통합 시험 실측, 사용자 결정): nginx 가 grpc-status 없이 직접 내는 오류는 본문을
+// 보내는 중인 스트림을 RST_STREAM(NO_ERROR)으로 끊어, gRPC 1.30 클라이언트에는 HTTP 코드와 무관하게
+// "13: Received RST_STREAM with error code 0" 으로 온다(앱 다운 502·limit 429/503·403·404·400·500·413 전부).
+// 앱은 계약상 INTERNAL 을 내지 않는다 → 클립의 13 은 전송·프록시 신호로 보고 보관한다. 1차 방어는 nginx
+// error_page 가 grpc-status 14/8 을 헤더로 주는 것(Server deploy/nginx), 이것은 2차 방어.
+// 알려진 영향: 같은 클립이 진짜 INTERNAL 을 계속 받으면 그 클립이 backlog 의 가장 오래된 항목인 동안 매번 다시
+// 뽑혀(ClipSpool::next) 뒤의 backlog 클립을 막는다. 새 클립(fresh)은 먼저 나간다.
 
 #include "clip/i_clip_sender.hpp"
 #include "transmit/i_event_sender.hpp"

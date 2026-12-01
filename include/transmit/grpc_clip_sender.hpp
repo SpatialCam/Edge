@@ -18,7 +18,8 @@ namespace edge::transmit {
      *
      * 분류(classifyClipStatus, grpc_status_policy.hpp — 이벤트와 같은 규칙): OK+accepted → Ok /
      *       OK+!accepted → Permanent / UNIMPLEMENTED → Unsupported / UNAUTHENTICATED → Unauthorized /
-     *       UNAVAILABLE·DEADLINE_EXCEEDED·RESOURCE_EXHAUSTED → Transient / 그 외 → Permanent.
+     *       UNAVAILABLE·DEADLINE_EXCEEDED·RESOURCE_EXHAUSTED·INTERNAL → Transient / 그 외 → Permanent.
+     *       (INTERNAL 은 클립만: 프록시 직접 오류 + RST_STREAM 이 13 으로 보이는 경로 — grpc_status_policy.hpp)
      * 스트림 중간 실패(Write false)는 Finish() 의 상태로 판정한다(서버가 abort 한 사유가 거기 있음).
      *
      * 채널은 makeEdgeChannel 로 별도 생성(설정은 GrpcClientAgent 와 동일). 같은 args 라 gRPC 가 하위 연결을

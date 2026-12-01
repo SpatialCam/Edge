@@ -582,7 +582,8 @@ namespace {
             {7, false, SendOutcome::Permanent, ClipOutcome::Permanent, true, "PERMISSION_DENIED (body camera_id)"},
             {12, false, SendOutcome::Permanent, ClipOutcome::Unsupported, false, "UNIMPLEMENTED"},
             {3, false, SendOutcome::Permanent, ClipOutcome::Permanent, true, "INVALID_ARGUMENT"},
-            {13, false, SendOutcome::Permanent, ClipOutcome::Permanent, false, "INTERNAL"},
+            // 클립만 Transient: nginx 직접 오류 + RST_STREAM → 13 (통합 시험 T7·T9 실측). 이벤트는 그대로
+            {13, false, SendOutcome::Permanent, ClipOutcome::Transient, false, "INTERNAL (clip: proxy RST path)"},
             {1, false, SendOutcome::Permanent, ClipOutcome::Permanent, false, "CANCELLED"},
             {2, false, SendOutcome::Permanent, ClipOutcome::Permanent, false, "UNKNOWN (nginx HTTP 500)"},
             {10, false, SendOutcome::Permanent, ClipOutcome::Permanent, false, "ABORTED"},

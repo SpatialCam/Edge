@@ -37,6 +37,12 @@ namespace edge::transmit {
     }
 
     clip::ClipOutcome classifyClipStatus(int code, bool accepted) {
+        // 클립(client-streaming) 전용: INTERNAL → Transient (사용자 결정 2026-12-01, 통합 시험 T7·T9 실측).
+        // nginx 가 grpc-status 없이 직접 낸 오류(502·503·429·403·404·400·500·413)는 본문이 남은 스트림을
+        // RST_STREAM(NO_ERROR)으로 끊고, gRPC 1.30 은 이를 "Received RST_STREAM with error code 0" = 13 으로 보고한다
+        // → HTTP 코드와 무관하게 13. 서버 계약상 앱은 INTERNAL 을 내지 않으므로(내부 오류 = UNAVAILABLE) 13 은
+        // 전송·프록시 쪽 신호다 → 버리지 않고 보관·재시도. 이벤트(unary)는 HTTP 매핑이 정상이라 그대로 둔다.
+        if (static_cast<GrpcStatusCode>(code) == GrpcStatusCode::Internal) return clip::ClipOutcome::Transient;
         switch (kindOf(code, accepted)) {
         case Kind::Ok: return clip::ClipOutcome::Ok;
         case Kind::Transient: return clip::ClipOutcome::Transient;

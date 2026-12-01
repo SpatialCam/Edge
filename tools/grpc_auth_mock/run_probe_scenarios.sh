@@ -125,6 +125,8 @@ case $s in
        UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED) want "SendMetadata +#0 Transient"; want "StreamVideoClip #0 Transient" ;;
        UNAUTHENTICATED) want "SendMetadata +#0 Unauthorized"; want "StreamVideoClip #0 Unauthorized" ;;
        UNIMPLEMENTED) want "SendMetadata +#0 Permanent .*DEAD-LETTER"; want "StreamVideoClip #0 Unsupported" ;;
+       # 클립만 INTERNAL → Transient (프록시 직접 오류 + RST_STREAM 이 13 으로 보이는 경로, 통합 시험 T7·T9)
+       INTERNAL) want "SendMetadata +#0 Permanent .*DEAD-LETTER"; want "StreamVideoClip #0 Transient .*kept" ;;
        *) want "SendMetadata +#0 Permanent .*DEAD-LETTER"; want "StreamVideoClip #0 Permanent .*DEAD-LETTER" ;;
      esac
      stop_mock
