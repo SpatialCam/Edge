@@ -46,6 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -1224,8 +1225,10 @@ namespace {
                   "closed window: a later single failure warns once without an instant summary (keeping=%zu)",
                   cap.count("-> keeping clips"));
         }
-        std::system(("rm -rf '" + g_dir + "/spool13' '" + g_dir + "/spool13b' '" + g_dir + "/spool13c' '" + g_dir +
-                     "/spool13d' '" + g_dir + "/spool13e'").c_str());
+        for (const char* sub : {"spool13", "spool13b", "spool13c", "spool13d", "spool13e"}) {
+            std::error_code ec;   // 셸 없이 정리 (system() 반환값 무시 경고 없음)
+            std::filesystem::remove_all(g_dir + "/" + sub, ec);
+        }
     }
 
     // ------------------------------------------------------------------

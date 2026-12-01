@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <set>
@@ -53,7 +54,7 @@ using identity::InMemoryProfileGallery;
 
 namespace {
 
-    int g_pass = 0, g_fail = 0, g_skip = 0;
+    int g_pass = 0, g_fail = 0;
 
 #define CHECK(cond, ...)                                                        \
     do {                                                                        \
@@ -396,7 +397,12 @@ int main(int argc, char** argv) {
     t10_seqKeys();
     t11_generatorFailures();
 
-    std::printf("\nidentity_check: %d passed, %d failed, %d skipped (root)\n", g_pass, g_fail, g_skip);
-    if (g_fail == 0) std::system(("rm -rf '" + g_dir + "'").c_str());
+    std::printf("\nidentity_check: %d passed, %d failed\n", g_pass, g_fail);
+    // 성공이면 작업 폴더 정리 (실패면 남겨 조사). 셸 없이 지운다 — system() 반환값 무시 경고·경로 따옴표 문제 없음.
+    if (g_fail == 0) {
+        std::error_code ec;
+        std::filesystem::remove_all(g_dir, ec);
+        if (ec) std::printf("note: could not remove %s (%s)\n", g_dir.c_str(), ec.message().c_str());
+    }
     return g_fail == 0 ? 0 : 1;
 }
