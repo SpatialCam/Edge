@@ -236,6 +236,20 @@ namespace edge::graph {
             // 정착 전(이동 중) 구간은 기존대로 즉시 끝낸다 → Transit/이동 판정은 그대로.
             // 0 = 끔(기존 동작).
             float loiter_leave_sec = 1.0f;
+            // F2 — episode 이어 붙이기 (같은 트랙). 떠남이 확정돼도 Ended 를 이 시간 동안 보류하고, 그 안에
+            // 같은 트랙이 원래 자리(2D anchor 에서 2D 반경 ×2 안)에 다시 정착하면 같은 episode_seq 를 이어 간다
+            // (새 Started 없음, Transit 없음). 보류가 끝나거나(시간 초과·다른 자리에 정착·트랙 소멸·관측 단절)
+            // 닫히면 Ended 는 "마지막 반경 내 관측" 시각·박스·장면으로 나간다(떠남 확정 프레임이 아니라).
+            // 영향: Ended 가 최대 이 시간 + loiter_leave 만큼 늦게 도착 → main 이 클립 링 window 를 그만큼 늘린다.
+            // 0 = 끔(기존 동작: 떠남 확정 프레임에 즉시 Ended). 사용자 결정 2026-12-01: 10 s.
+            float loiter_merge_sec = 10.0f;
+            // F1 — 이동 판정에 2D 이동 필수. 3D 판정(평활 Z 포함)이 반경·Transit 거리를 넘어도, 화면상(2D 박스 중심)
+            // 이동이 2D 반경(loiter_radius_ratio)·2D Transit 거리(transit_dist_ratio)를 넘지 않으면 이동이 아니다.
+            // 이유: 상대 깊이 Z 가 정지한 사람에게서도 몇 초 단위로 흘러(실측-MX450 long.mp4: 정지 구간 Z 범위
+            // p50 0.15 > 반경 0.10) "z 만 바뀐 떠남 → 즉시 재정착" 과 제자리 Transit 을 만들었다.
+            // 알려진 한계: 카메라 축 방향으로만 움직이면(다가오기·멀어지기) 떠남·Transit 을 놓칠 수 있다
+            // (박스 높이 변화로 보완하는 안은 1차 범위 밖 — 기록만). false = 기존 동작(3D 단독 판정).
+            bool move_require_2d = true;
 
             // ---- 3D 판정 (k-단위). 기본값은 보수적 placeholder — 타겟(Jetson)
             //      에서 debug 로그(평활 Z, disp, transit 거리)로 보정할 것. ----
@@ -328,6 +342,17 @@ namespace edge::graph {
          */
         std::vector<Event> endObservation();
 
+        // F1·F2 계측 (main 이 종료 시 요약 로그)
+        struct SettleStats {
+            long long merged = 0;              // F2: 보류 중 원래 자리에 재정착 → 같은 episode 로 이음
+            long long ended_elsewhere = 0;     // F2: 보류 중 다른 자리에 정착 → 보류한 Ended 를 그때 냄
+            long long ended_expired = 0;       // F2: 보류 시간 초과 → Ended
+            long long ended_lost = 0;          // F2: 보류 중 트랙 소멸·관측 단절 → Ended
+            long long z_only_moves = 0;        // F1: 3D 로는 반경 밖인데 2D 로는 안이라 이동으로 보지 않은 관측
+            long long transit_2d_rejected = 0; // F1: 3D 거리는 넘었지만 2D 거리 미달로 Transit 아님
+        };
+        const SettleStats& settleStats() const { return settle_stats_; }
+
         const ObjectTracker& tracker() const { return tracker_; }
         const ReIdStats& reidStats() const { return reid_stats_; }
         // 그룹 NMS 로 지운 검출 누계 (측정 요약용)
@@ -374,6 +399,7 @@ namespace edge::graph {
             bool loiter_fired = false;            // 구간당 1회 (Started 발생 = episode 열림)
             std::uint64_t episode_seq = 0;        // loiter_fired 시 부여 → Ended 가 같은 값
             std::uint64_t last_inside_ns = 0;     // 마지막 반경 내 관측 (Ended 의 총 체류 끝)
+            cv::Rect last_inside_box{};           // 그 관측의 박스 (F2 의 보류 Ended 가 쓴다)
             // 정착 구간에서 반경 밖으로 처음 나간 시각. 반경 안으로 돌아오면 해제.
             // 비어 있음 = 반경 안. loiter_leave_sec 이상 지속되면 구간 종료.
             std::optional<std::uint64_t> outside_since_ns;
@@ -386,6 +412,15 @@ namespace edge::graph {
         };
 
         // ---- 이벤트별 상태 (helper 가 자기 상태만 보도록 타입으로 분리) ----
+
+        // F2: 떠남이 확정됐지만 아직 내보내지 않은 Ended (loiter_merge 동안 재정착을 기다림).
+        struct PendingEnd {
+            Event ended;                  // 완성된 Ended (시각·박스·장면·정체성 = 마지막 반경 내 관측)
+            cv::Point2f anchor{};         // 그 episode 구간의 2D 기준점 — 재정착 "같은 자리" 판정
+            std::uint64_t episode_seq = 0;
+            std::uint64_t since_ns = 0;   // episode 시작 (이어 붙이면 새 구간이 물려받는다)
+            std::uint64_t opened_ns = 0;  // 떠남 확정 시각 (보류 시간 기준)
+        };
 
         struct SettleState {                      // Loitering / Transit
             int class_id = -1;                    // 마지막 관측 클래스(소멸 시 판정용)
@@ -403,6 +438,11 @@ namespace edge::graph {
             // 마지막 관측 프레임의 장면(자기 포함, 정렬됨). 소멸 후 판정 이벤트의 present 원천.
             // 프레임당 1개를 트랙들이 공유 → 복사 없이 O(트랙 수) 포인터 대입.
             std::shared_ptr<const std::vector<SceneObject>> last_scene;
+            // 마지막 "반경 내" 관측의 장면·정체성 — F2 의 보류 Ended 가 그 시점 값을 싣는다
+            std::shared_ptr<const std::vector<SceneObject>> inside_scene;
+            std::string inside_profile_id;
+            bool inside_profile_known = false;
+            std::optional<PendingEnd> pending;    // F2 보류 Ended (트랙당 최대 1개)
 
             Loc lastLoc() const;
         };
@@ -426,7 +466,9 @@ namespace edge::graph {
         struct SettleResult {
             std::optional<Event> transit;
             std::optional<Event> loitering;
-            std::optional<Event> loiter_end;
+            std::optional<Event> loiter_end;      // 이번 프레임에 닫힌 Ended (F2 끔) — 정체성·장면은 이번 프레임 값
+            std::optional<Event> flushed_end;     // F2 보류가 닫혀 내보낼 Ended — 이미 완성(정체성·장면 손대지 않음)
+            bool pending_opened = false;          // F2 보류를 새로 열었음 → 호출자가 정체성·장면을 채운다
         };
 
         void resolveIdentities(const cv::Mat& frame, std::uint64_t ts_ns, std::vector<Event>& out);
@@ -442,6 +484,9 @@ namespace edge::graph {
         // non-const: Started 에 episode_seq 를 부여(next_episode_seq_ 증가).
         SettleResult checkSettle(const Track& trk, SettleState& ss, std::uint64_t ts_ns,
                                  const std::optional<spatial::Point3D>& s3);
+        // F2: 새 구간이 정착(또는 Started 직전)했을 때 보류 Ended 를 정리. 같은 자리면 episode 를 이어
+        // 받고 true, 다른 자리면 보류 Ended 를 r.flushed_end 로 내보내고 false. 보류가 없으면 false.
+        bool resolvePending(SettleState& ss, Segment& seg, SettleResult& r);
         std::optional<Event> checkExit(int track_id, const SettleState& ss) const;
         // 열린 episode(loiter_fired) 를 닫는 Ended 이벤트. 열려 있지 않으면 nullopt.
         std::optional<Event> makeLoiterEnd(int track_id, int class_id, const cv::Rect& box,
@@ -475,6 +520,9 @@ namespace edge::graph {
         std::uint64_t loiter_dwell_ns_;
         std::uint64_t settle_ns_;
         std::uint64_t loiter_leave_ns_;
+        std::uint64_t loiter_merge_ns_;
+        bool move_require_2d_;
+        mutable SettleStats settle_stats_;   // makeTransit(const) 도 센다
         std::uint64_t next_episode_seq_ = 1;
         float loiter_radius_rel_;
         float transit_dist_rel_;

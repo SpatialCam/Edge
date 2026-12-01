@@ -18,6 +18,12 @@
 //  10) 측정 로그(TRACKER_LOG_CLASS_SWITCH): 켜도 이벤트 동일, 전환·교차 클래스 겹침 집계, 기본 꺼짐
 //  11) 클래스 게이트: 소파에 앉은 사람 트랙·정체성 유지(게이트 OFF 대조군은 맞바뀜), 사람↔개 차단,
 //      cat↔dog 깜빡임 유지 / 그룹 NMS: 같은 동물 cat+dog 박스 → 1개(confidence 최고), OFF 면 트랙 2개
+//  12) 파편화: F1(떠남·Transit 에 2D 이동 필수) / F2(떠남 Ended 보류·같은 자리 재정착 시 episode 이어 붙이기)
+//      a) 정지 + 평활 Z ±0.15 흐름 60 s → episode 1·Transit 0 (대조군 F1·F2 끔은 쪼개짐, F1 단독도 1)
+//      b) 옆자리(반경 밖, ×2 안) 갔다 돌아옴 → 같은 episode_seq, Ended dwell = 전체
+//      c) 다른 자리 정착 → 그때 Ended(마지막 반경 내 프레임 시각·박스) → Transit → 새 Started 순서
+//      d) 떠나 계속 이동 → 떠남 확정 + 10 s 에 Ended / e) 보류 중 소멸·endObservation → 즉시 Ended(떠남)
+//      f) 3D 로만 먼 Transit(2D 80 px) → Transit 아님, 대조군(F1 끔) Transit
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -32,6 +38,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <map>
 #include <optional>
@@ -721,6 +728,242 @@ namespace {
     }
 #endif
 
+    // ================= 12: 머무름·이동 파편화 (F1 2D 이동 필수 / F2 episode 이어 붙이기) =================
+    inference::Detection detP(int x, int y, int w, int h, float X, float Y, float Z) {
+        inference::Detection d = det(x, y, w, h);
+        d.depth = 1.0f / Z;
+        d.position = spatial::Point3D{X, Y, Z};
+        d.has_position = true;
+        return d;
+    }
+
+    struct FragCount {
+        int started = 0, ended = 0, ended_cut = 0, transits = 0;
+        std::vector<const Event*> ended_evs, started_evs;
+    };
+    FragCount countFrag(const std::vector<Event>& evs) {
+        FragCount c;
+        for (const auto& e : evs) {
+            if (e.type == EventType::Transit) ++c.transits;
+            if (e.type != EventType::Loitering) continue;
+            const auto& l = std::get<graph::LoiteringData>(e.payload);
+            if (l.phase == graph::LoiterPhase::Started) {
+                ++c.started;
+                c.started_evs.push_back(&e);
+            } else {
+                ++c.ended;
+                if (l.observation_cut) ++c.ended_cut;
+                c.ended_evs.push_back(&e);
+            }
+        }
+        return c;
+    }
+
+    // 정지한 사람 + 평활 Z 가 몇 초 주기로 ±0.15 흐름 (실측 long.mp4 정지 구간 Z 범위 p50 0.15 를 흉내).
+    // 박스(2D)는 고정. 60 s, 10 fps.
+    std::vector<Event> runZDrift(bool f1, float merge_sec, graph::SpatioTemporalGraph::SettleStats* st = nullptr) {
+        auto p = baseParams();
+        p.loiter_dwell_sec = 3.0f;
+        p.settle_sec = 1.0f;
+        p.move_require_2d = f1;
+        p.loiter_merge_sec = merge_sec;
+        graph::SpatioTemporalGraph g(kW, kH, p);
+        std::vector<Event> all;
+        for (int i = 0; i < 600; ++i) {
+            const double t = i * 0.1;
+            // 16 s 주기: 7 s 는 0.40, 1 s 전이, 7 s 는 0.70, 1 s 전이 (차 0.30 = ±0.15). 고원이 dwell(3 s)+
+            // leave(1 s)+settle(1 s) 보다 길어야 대조군(F1·F2 끔)에서 실제로 "떠남 → 재정착 → Started" 가 난다.
+            const double ph = std::fmod(t, 16.0);
+            const double z = ph < 7.0 ? 0.40 : ph < 8.0 ? 0.40 + 0.30 * (ph - 7.0) : ph < 15.0 ? 0.70
+                                                                                     : 0.70 - 0.30 * (ph - 15.0);
+            std::vector<inference::Detection> d{detP(500, 200, 120, 300, 0.02f, -0.05f, static_cast<float>(z))};
+            for (auto& e : g.update(d, (i + 1) * kStep)) all.push_back(std::move(e));
+        }
+        for (auto& e : g.endObservation()) all.push_back(std::move(e));
+        if (st) *st = g.settleStats();
+        return all;
+    }
+
+    void testFragmentation() {
+        std::printf("[12] fragmentation: F1 (2D movement required) / F2 (episode merge)\n");
+        // 12a: 정지 + z ±0.15 → episode 1 (관측 단절 Ended 1), Transit 0. 대조군(F1·F2 끔)은 쪼개진다.
+        {
+            graph::SpatioTemporalGraph::SettleStats st;
+            const auto on = countFrag(runZDrift(true, 10.0f, &st));
+            CHECK(on.started == 1 && on.ended == 1 && on.ended_cut == 1 && on.transits == 0,
+                  "12a F1+F2: started=%d ended=%d cut=%d transits=%d (want 1/1/1/0)", on.started, on.ended,
+                  on.ended_cut, on.transits);
+            CHECK(st.z_only_moves > 0, "12a: z-only moves counted (%lld)", st.z_only_moves);
+            const auto off = countFrag(runZDrift(false, 0.0f));
+            CHECK(off.started > 1 && off.transits > 0,
+                  "12a control (F1/F2 off) fragments: started=%d transits=%d", off.started, off.transits);
+            const auto f1only = countFrag(runZDrift(true, 0.0f));
+            CHECK(f1only.started == 1 && f1only.transits == 0, "12a F1 alone: started=%d transits=%d",
+                  f1only.started, f1only.transits);
+            std::printf("  z drift 60 s: F1+F2 started=%d transits=%d | F1 only started=%d | off started=%d "
+                        "transits=%d\n", on.started, on.transits, f1only.started, off.started, off.transits);
+        }
+        // 박스는 20 px/프레임씩만 움직인다 — 한 번에 뛰면 tracker(IoU) 가 새 트랙을 만든다(그건 트랙 교체 시나리오).
+        // 박스 폭 100, 2D 반경 64 px: x=100 기준이면 x=160 까지 반경 안, 180 부터 밖.
+        auto walk = [](int i, int start, int from, int to) {
+            if (i < start) return from;
+            const int step = to > from ? 20 : -20;
+            const int x = from + step * (i - start + 1);
+            return step > 0 ? std::min(x, to) : std::max(x, to);
+        };
+        auto p2d = [] {
+            auto p = baseParams();
+            p.loiter_dwell_sec = 1.0f;   // 10 프레임
+            p.settle_sec = 0.2f;
+            return p;                    // leave 1 s, merge 10 s (기본), 2D 반경 64 px
+        };
+        // 12b: 잠깐 옆으로(100 px: 반경 64 밖, ×2 = 128 안) 갔다가 돌아옴 → 같은 episode, Started 1, Ended 1(총 체류)
+        {
+            graph::SpatioTemporalGraph g(kW, kH, p2d());
+            std::vector<Event> all;
+            int a = -1;
+            for (int i = 0; i < 120; ++i) {
+                // 3 s 부터 옆자리(x=200, 반경 밖·×2 안)로 → 6 s 부터 원래 자리로
+                const int x = i < 60 ? walk(i, 30, 100, 200) : walk(i, 60, 200, 100);
+                std::vector<inference::Detection> d{det(x, 100, 100, 250)};
+                for (auto& e : g.update(d, (i + 1) * kStep)) all.push_back(std::move(e));
+                a = d[0].track_id;
+            }
+            for (auto& e : g.endObservation()) all.push_back(std::move(e));
+            const auto c = countFrag(all);
+            CHECK(c.started == 1 && c.ended == 1 && c.transits == 0, "12b: started=%d ended=%d transits=%d",
+                  c.started, c.ended, c.transits);
+            if (c.started == 1 && c.ended == 1) {
+                const auto& s = std::get<graph::LoiteringData>(c.started_evs[0]->payload);
+                const auto& e = std::get<graph::LoiteringData>(c.ended_evs[0]->payload);
+                CHECK(s.episode_seq == e.episode_seq && e.episode_start_ns == s.episode_start_ns,
+                      "12b: same episode (seq %llu/%llu)", static_cast<unsigned long long>(s.episode_seq),
+                      static_cast<unsigned long long>(e.episode_seq));
+                CHECK(e.dwell_sec > 11.0f, "12b: Ended dwell covers the whole stay (%.1f s)", e.dwell_sec);
+                CHECK(c.ended_evs[0]->track_id == a, "12b: same track");
+            }
+            CHECK(g.settleStats().merged == 2, "12b: merged twice (out and back), got %lld", g.settleStats().merged);
+        }
+        // 12c: 다른 자리(500 px)에 정착 → 보류 Ended 를 그때 내고(마지막 반경 내 프레임 시각), Transit, 새 episode
+        {
+            graph::SpatioTemporalGraph g(kW, kH, p2d());
+            std::vector<std::pair<int, Event>> all;   // (나온 프레임, 이벤트)
+            for (int i = 0; i < 80; ++i) {
+                const int x = walk(i, 30, 100, 600);   // 프레임 32(x=160) 가 마지막 반경 내 관측
+                std::vector<inference::Detection> d{det(x, 100, 100, 250)};
+                for (auto& e : g.update(d, (i + 1) * kStep)) all.emplace_back(i, std::move(e));
+            }
+            int ended_at = -1, transit_at = -1, started2_at = -1, n_started = 0;
+            const Event* ended = nullptr;
+            for (const auto& [i, e] : all) {
+                if (e.type == EventType::Transit && transit_at < 0) transit_at = i;
+                if (e.type != EventType::Loitering) continue;
+                const auto& l = std::get<graph::LoiteringData>(e.payload);
+                if (l.phase == graph::LoiterPhase::Ended && !ended) { ended = &e; ended_at = i; }
+                if (l.phase == graph::LoiterPhase::Started && ++n_started == 2) started2_at = i;
+            }
+            CHECK(ended && frameIndex(ended->timestamp_ns) == 32, "12c: Ended stamped at the last in-radius frame (%d)",
+                  ended ? frameIndex(ended->timestamp_ns) : -1);
+            CHECK(ended && ended->box.x == 160, "12c: Ended box = last in-radius box (x=%d)", ended ? ended->box.x : -1);
+            CHECK(ended_at >= 0 && transit_at >= 0 && ended_at <= transit_at && started2_at > transit_at,
+                  "12c: order Ended(%d) <= Transit(%d) < new Started(%d)", ended_at, transit_at, started2_at);
+            // 떠남 확정(반경 밖 첫 프레임 33 + 1 s = 43) 뒤 다른 자리 정착(0.2 s)에서 나옴 — 보류 10 s 를 기다리지 않는다
+            CHECK(ended_at >= 43 && ended_at < 55, "12c: Ended emitted at the re-settle elsewhere (frame %d)", ended_at);
+            CHECK(g.settleStats().ended_elsewhere == 1, "12c: counted as ended elsewhere");
+        }
+        // 12d: 떠나서 계속 움직임(정착 못 함) → 떠남 확정 + 10 s 에 Ended (시각 = 마지막 반경 내 프레임)
+        {
+            auto p = p2d();
+            p.settle_sec = 0.5f;   // 20 px/프레임 이동 중엔 정착하지 못하게 (5 프레임 = 100 px > 반경)
+            graph::SpatioTemporalGraph g(kW, kH, p);
+            int ended_at = -1;
+            const Event* ended = nullptr;
+            std::vector<Event> keep;
+            for (int i = 0; i < 200; ++i) {
+                // 원(중심 640,300 / 반지름 200)의 θ=0 에 서 있다가 3 s 부터 원을 따라 20 px/프레임(0.1 rad)으로 계속 돈다.
+                // 왕복은 끝점에서 멈칫해 "다른 자리 정착"이 되므로 쓰지 않는다. 반경 밖 첫 프레임 = 33 (현 0.4 rad ≈ 80 px).
+                const double th = i < 30 ? 0.0 : 0.1 * (i - 29);
+                const int x = static_cast<int>(std::lround(640 + 200 * std::cos(th))) - 50;
+                const int y = static_cast<int>(std::lround(300 + 200 * std::sin(th))) - 75;
+                std::vector<inference::Detection> d{det(x, y, 100, 150)};
+                for (auto& e : g.update(d, (i + 1) * kStep)) {
+                    keep.push_back(std::move(e));
+                    const Event& ev = keep.back();
+                    if (ev.type == EventType::Loitering && ended_at < 0 &&
+                        std::get<graph::LoiteringData>(ev.payload).phase == graph::LoiterPhase::Ended) {
+                        ended_at = i;
+                    }
+                }
+            }
+            for (const auto& e : keep)
+                if (e.type == EventType::Loitering &&
+                    std::get<graph::LoiteringData>(e.payload).phase == graph::LoiterPhase::Ended) { ended = &e; break; }
+            CHECK(ended && frameIndex(ended->timestamp_ns) == 32, "12d: Ended stamped at the last in-radius frame (%d)",
+                  ended ? frameIndex(ended->timestamp_ns) : -1);
+            // 떠남 확정 = 프레임 43 (반경 밖 첫 프레임 33 + 1 s), 보류 10 s → 프레임 143
+            CHECK(ended_at >= 142 && ended_at <= 144, "12d: Ended after the 10 s merge window (frame %d, want 143)",
+                  ended_at);
+            CHECK(g.settleStats().ended_expired == 1, "12d: counted as expired (%lld)", g.settleStats().ended_expired);
+        }
+        // 12e: 보류 중 트랙 소멸 → 그때 Ended (기다리지 않음), endObservation 보류도 같음
+        {
+            graph::SpatioTemporalGraph g(kW, kH, p2d());
+            std::vector<std::pair<int, Event>> all;
+            for (int i = 0; i < 70; ++i) {
+                std::vector<inference::Detection> d;
+                if (i < 30) d.push_back(det(100, 100, 100, 250));
+                else if (i < 45) d.push_back(det(walk(i, 30, 100, 1000), 100, 100, 250));   // 떠나 이동 (경계 전)
+                // 45 부터 안 보임 → max_missed 3 뒤 소멸
+                for (auto& e : g.update(d, (i + 1) * kStep)) all.emplace_back(i, std::move(e));
+            }
+            int ended_at = -1, n_ended = 0;
+            for (const auto& [i, e] : all)
+                if (e.type == EventType::Loitering &&
+                    std::get<graph::LoiteringData>(e.payload).phase == graph::LoiterPhase::Ended) {
+                    ++n_ended;
+                    if (ended_at < 0) ended_at = i;
+                    CHECK(frameIndex(e.timestamp_ns) == 32, "12e: Ended at last in-radius frame (%d)",
+                          frameIndex(e.timestamp_ns));
+                }
+            CHECK(n_ended == 1 && ended_at >= 45 && ended_at <= 50, "12e: one Ended at track loss (n=%d frame %d)",
+                  n_ended, ended_at);
+            CHECK(g.settleStats().ended_lost == 1, "12e: counted as lost");
+
+            graph::SpatioTemporalGraph g2(kW, kH, p2d());
+            for (int i = 0; i < 45; ++i) {
+                std::vector<inference::Detection> d{det(walk(i, 30, 100, 1000), 100, 100, 250)};
+                g2.update(d, (i + 1) * kStep);
+            }
+            const auto cut = g2.endObservation();
+            const auto c = countFrag(cut);
+            CHECK(c.ended == 1 && c.ended_cut == 0 && frameIndex(cut[0].timestamp_ns) == 32,
+                  "12e: endObservation flushes the pending Ended as a leave (ended=%d cut=%d)", c.ended, c.ended_cut);
+        }
+        // 12f: F1 Transit — 3D 거리는 넘지만(0.4 ≥ 0.25) 2D 는 80 px(0.06W < 0.15W) → Transit 아님. 대조군(F1 끔)은 Transit.
+        {
+            auto run = [&](bool f1) {
+                auto p = p2d();
+                p.loiter_merge_sec = 0.0f;   // F2 끔: 이어 붙이기가 아니라 Transit 판정만 본다
+                p.move_require_2d = f1;
+                graph::SpatioTemporalGraph g(kW, kH, p);
+                std::vector<Event> all;
+                for (int i = 0; i < 80; ++i) {
+                    const bool second = i >= 30;
+                    std::vector<inference::Detection> d{
+                        detP(walk(i, 30, 100, 180), 100, 100, 250, 0.0f, 0.0f, second ? 0.8f : 0.4f)};
+                    for (auto& e : g.update(d, (i + 1) * kStep)) all.push_back(std::move(e));
+                }
+                return std::make_pair(countFrag(all), g.settleStats());
+            };
+            const auto [on, st_on] = run(true);
+            const auto [off, st_off] = run(false);
+            CHECK(on.transits == 0 && st_on.transit_2d_rejected >= 1,
+                  "12f F1: z+small 2D move -> no Transit (transits=%d rejected=%lld)", on.transits,
+                  st_on.transit_2d_rejected);
+            CHECK(off.transits == 1, "12f control: Transit without F1 (transits=%d)", off.transits);
+        }
+    }
+
 }  // namespace
 
 int main() {
@@ -735,6 +978,7 @@ int main() {
     testSwitchLog();
     testClassGate();
     testGroupNms();
+    testFragmentation();
 #ifdef USE_GRPC
     testMapper();
 #else

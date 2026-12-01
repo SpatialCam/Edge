@@ -321,6 +321,8 @@ PipelineConfig PipelineConfig::from_env() {
     g.loiter_dwell_sec     = get_env_opt_float("GRAPH_LOITER_DWELL_SEC",     0.1f,  600.0f);
     g.settle_sec           = get_env_opt_float("GRAPH_SETTLE_SEC",           0.1f,  600.0f);
     g.loiter_leave_sec     = get_env_opt_float("GRAPH_LOITER_LEAVE_SEC",     0.0f,  60.0f);
+    g.loiter_merge_sec     = get_env_opt_float("GRAPH_LOITER_MERGE_SEC",     0.0f,  60.0f);
+    if (const auto m2 = get_env_opt_int("GRAPH_MOVE_REQUIRE_2D", 0, 1)) g.move_require_2d = (*m2 == 1);
     g.loiter_radius_rel    = get_env_opt_float("GRAPH_LOITER_RADIUS_REL",    0.001f, 10.0f);
     g.transit_dist_rel     = get_env_opt_float("GRAPH_TRANSIT_DIST_REL",     0.001f, 10.0f);
     g.transit_dist_ratio   = get_env_opt_float("GRAPH_TRANSIT_DIST_RATIO",   0.001f, 1.0f);

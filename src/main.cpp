@@ -280,6 +280,8 @@ int main() {
         overridden += override_if_set(graph_params.loiter_dwell_sec,     g.loiter_dwell_sec);
         overridden += override_if_set(graph_params.settle_sec,           g.settle_sec);
         overridden += override_if_set(graph_params.loiter_leave_sec,     g.loiter_leave_sec);
+        overridden += override_if_set(graph_params.loiter_merge_sec,     g.loiter_merge_sec);
+        overridden += override_if_set(graph_params.move_require_2d,      g.move_require_2d);
         overridden += override_if_set(graph_params.loiter_radius_rel,    g.loiter_radius_rel);
         overridden += override_if_set(graph_params.transit_dist_rel,     g.transit_dist_rel);
         overridden += override_if_set(graph_params.transit_dist_ratio,   g.transit_dist_ratio);
@@ -324,10 +326,11 @@ int main() {
     spdlog::info("tuning: {} param(s) overridden from env", overridden);
     spdlog::info("tracker: iou_thresh={}, max_missed={}",
                  graph_params.tracker.iou_thresh, graph_params.tracker.max_missed);
-    spdlog::info("graph settle: radius_ratio={}, dwell={}s, settle={}s, leave={}s, radius_rel={}, "
-                 "transit_rel={}, transit_ratio={}, smooth={}s/{}, exit_margin={}px",
+    spdlog::info("graph settle: radius_ratio={}, dwell={}s, settle={}s, leave={}s, merge={}s, move_2d={}, "
+                 "radius_rel={}, transit_rel={}, transit_ratio={}, smooth={}s/{}, exit_margin={}px",
                  graph_params.loiter_radius_ratio, graph_params.loiter_dwell_sec,
                  graph_params.settle_sec, graph_params.loiter_leave_sec,
+                 graph_params.loiter_merge_sec, graph_params.move_require_2d,
                  graph_params.loiter_radius_rel,
                  graph_params.transit_dist_rel, graph_params.transit_dist_ratio,
                  graph_params.smooth_window_sec, graph_params.smooth_min_samples,
@@ -526,7 +529,10 @@ int main() {
         // 링 window = 클립(PRE + POST) + GOP 1 s + 늦은 이벤트 여유. 트랙 소멸로 닫히는 Loitering ENDED 는
         // 마지막 관측 시각으로 찍혀 max_missed / (tracker 갱신률) 만큼 늦게 도착한다
         // (MX450 Debug 갱신률 ~3 Hz 에서 10.7 s 실측). 갱신률 하한 2 Hz 로 잡아 그만큼을 덮고, 최소 6 s.
-        const double late_sec = std::max(6.0, graph_params.tracker.max_missed / 2.0);
+        // F2: 떠남 Ended 는 보류(merge) + 떠남 확정(leave) 뒤에 마지막 반경 내 시각으로 나온다 → 그만큼(+1 s 여유)도 덮는다.
+        const double merge_late_sec = graph_params.loiter_merge_sec > 0.0f
+            ? static_cast<double>(graph_params.loiter_merge_sec) + graph_params.loiter_leave_sec + 1.0 : 0.0;
+        const double late_sec = std::max({6.0, graph_params.tracker.max_missed / 2.0, merge_late_sec});
         rp.ring.window_ns = rp.pre_ns + rp.post_ns + 1'000'000'000ULL + secToNs(static_cast<float>(late_sec));
         // 바이트 상한 = 설정 비트레이트로 window 를 채우는 양의 2배(키프레임/장면 변화 여유), 최소 16 MiB.
         const double ring_bytes = cfg.clip.bitrate_kbps * 1000.0 / 8.0 * (rp.ring.window_ns / 1e9) * 2.0;
@@ -1073,6 +1079,14 @@ int main() {
     yolo_worker.stop();
     depth_worker.stop();
     orchestrator.stop();
+    {
+        // F1·F2 효과 (파편화 비교용). orchestrator 가 멈춘 뒤라 graph 를 만지는 스레드가 없다.
+        const auto& ss = stgraph.settleStats();
+        spdlog::info("graph settle summary: episodes merged={} ended(elsewhere={} expired={} lost={}) "
+                     "z-only moves ignored={} transits rejected by 2D={}",
+                     ss.merged, ss.ended_elsewhere, ss.ended_expired, ss.ended_lost, ss.z_only_moves,
+                     ss.transit_2d_rejected);
+    }
     // 측정 요약 (TRACKER_LOG_CLASS_SWITCH=1). orchestrator 가 멈춘 뒤라 graph/tracker 를 만지는 스레드가 없다.
     if (stgraph.tracker().classSwitchLogEnabled()) {
         const auto& tr = stgraph.tracker();

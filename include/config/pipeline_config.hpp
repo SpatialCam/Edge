@@ -99,6 +99,8 @@ struct PipelineConfig
         std::optional<float> loiter_dwell_sec;
         std::optional<float> settle_sec;
         std::optional<float> loiter_leave_sec;
+        std::optional<float> loiter_merge_sec;   // F2 (0 = 끔)
+        std::optional<bool>  move_require_2d;    // F1
         std::optional<float> loiter_radius_rel;
         std::optional<float> transit_dist_rel;
         std::optional<float> transit_dist_ratio;
