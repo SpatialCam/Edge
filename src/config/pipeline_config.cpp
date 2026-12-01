@@ -300,7 +300,10 @@ PipelineConfig PipelineConfig::from_env() {
     // 임계 간 관계(transit > loiter 등)는 SpatioTemporalGraph 생성자가 검사한다.
     auto& t = cfg.tracker_tuning;
     t.iou_thresh = get_env_opt_float("TRACKER_IOU_THRESH", 0.01f, 1.0f);
-    t.max_missed = get_env_opt_int  ("TRACKER_MAX_MISSED", 0, 1000);
+    t.max_missed_sec = get_env_opt_float("TRACKER_MAX_MISSED_SEC", 0.1f, 60.0f);
+    // 예전 프레임 수 키: 처리율마다 다른 시간이 되어 시간 기준으로 바뀜. 남아 있는 .env 를 위해 알리고 무시한다.
+    if (const char* mm = std::getenv("TRACKER_MAX_MISSED"); mm && *mm)
+        spdlog::warn("TRACKER_MAX_MISSED={} is ignored: track timeout is now in seconds (TRACKER_MAX_MISSED_SEC)", mm);
     if (const auto lc = get_env_opt_int("TRACKER_LOG_CLASS_SWITCH", 0, 1)) t.log_class_switch = (*lc == 1);
     t.log_class_switch_max = get_env_opt_int("TRACKER_LOG_CLASS_SWITCH_MAX", 0, 1000000);
     if (const char* cg = std::getenv("TRACKER_CLASS_GROUPS")) {

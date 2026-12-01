@@ -63,7 +63,7 @@ namespace edge::clip {
             }
             Session s;
             s.until_ns = req.event_ts_ns + p_.post_ns;
-            // 이벤트가 늦게 도착해(트랙 소멸 ENDED 는 max_missed 만큼 늦음) 링이 이미 POST 를 넘었으면
+            // 이벤트가 늦게 도착해(트랙 소멸 ENDED 는 max_missed_sec 만큼 늦음) 링이 이미 POST 를 넘었으면
             // until 이후 패킷을 잘라내고 즉시 마감 — 다음 패킷을 기다릴 필요가 없다.
             const bool already_past = ring_.newest_ns() > s.until_ns;
             if (already_past) {

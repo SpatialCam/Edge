@@ -24,6 +24,7 @@
 //      c) 다른 자리 정착 → 그때 Ended(마지막 반경 내 프레임 시각·박스) → Transit → 새 Started 순서
 //      d) 떠나 계속 이동 → 떠남 확정 + 10 s 에 Ended / e) 보류 중 소멸·endObservation → 즉시 Ended(떠남)
 //      f) 3D 로만 먼 Transit(2D 80 px) → Transit 아님, 대조군(F1 끔) Transit
+//  16) 트랙 유지 시간(초): 1.5 s 끊김은 같은 트랙, 2.5 s 는 새 트랙 — 10 fps·30 fps 같은 결과
 //  13) F1·F2 reviewer 후속: a) 보류 ENDED 정체성·present = 마지막 반경 내 값(보류 중 Re-ID 해석돼도) b) 가려진 채 시간 초과
 //      c) 같은 프레임 Fall + 보류 ENDED(ENDED 먼저) d) settle ≥ dwell 경로 e) 클래스 흔들림 중 보류 → 체류 클래스
 //      f) 시간 초과 뒤 같은 자리 = 새 episode g) 연쇄 이어 붙이기는 최초 anchor 기준(S2) h) ExitedFrame 2D 면제(S3)
@@ -121,7 +122,7 @@ namespace {
 
     graph::SpatioTemporalGraph::Params baseParams() {
         graph::SpatioTemporalGraph::Params p;
-        p.tracker.max_missed = 3;
+        p.tracker.max_missed_sec = 0.35f;   // 10 fps 에서 4 번째 미검출에 소멸 (예전 max_missed=3 과 같음)
         p.loiter_dwell_sec = 1000.0f;   // 기본은 Loitering 끔 (시나리오별로 켬)
         p.settle_sec = 0.2f;
         p.reid.min_hits = 1;
@@ -1045,7 +1046,7 @@ namespace {
         {
             auto p = p2d();
             p.settle_sec = 0.5f;
-            p.tracker.max_missed = 500;
+            p.tracker.max_missed_sec = 50.0f;
             graph::SpatioTemporalGraph g(kW, kH, p);
             std::vector<std::pair<int, Event>> all;
             for (int i = 0; i < 160; ++i) {
@@ -1607,6 +1608,38 @@ namespace {
         }
     }
 
+    // ================= 16: 트랙 유지 시간 (TRACKER_MAX_MISSED_SEC) — 처리율과 무관 =================
+    // 사람이 서 있다가 일정 시간 미검출 → 다시 같은 자리. 2.0 s 기준: 1.5 s 끊김은 같은 트랙, 2.5 s 는 새 트랙.
+    // 10 fps(100 ms) 와 30 fps(33 ms) 에서 결과가 같아야 한다(예전 프레임 수 기준은 30 fps 에서 1 s 였다).
+    void testTrackTimeout() {
+        std::printf("[16] track timeout in seconds, independent of frame rate\n");
+        auto run = [](std::uint64_t step_ns, double gap_sec) {
+            auto p = baseParams();
+            p.tracker.max_missed_sec = 2.0f;
+            graph::SpatioTemporalGraph g(kW, kH, p);
+            const int before = static_cast<int>(2.0e9 / step_ns);               // 2 s 보임
+            const int gap = static_cast<int>(gap_sec * 1e9 / step_ns);          // 끊김
+            int first = -1, after = -1;
+            for (int i = 0; i < before + gap + 5; ++i) {
+                std::vector<inference::Detection> d;
+                const bool vis = i < before || i >= before + gap;
+                if (vis) d.push_back(det(400, 200, 120, 300));
+                g.update(d, (i + 1) * step_ns);
+                if (vis && i < before) first = d[0].track_id;
+                if (vis && i >= before + gap && after < 0) after = d[0].track_id;
+            }
+            return std::make_pair(first, after);
+        };
+        for (const auto step : {100'000'000ULL, 33'333'333ULL}) {
+            const auto short_gap = run(step, 1.5);
+            const auto long_gap = run(step, 2.5);
+            CHECK(short_gap.first == short_gap.second, "16: %llu ms step, 1.5 s gap keeps the track (%d -> %d)",
+                  static_cast<unsigned long long>(step / 1000000ULL), short_gap.first, short_gap.second);
+            CHECK(long_gap.first != long_gap.second, "16: %llu ms step, 2.5 s gap starts a new track (%d -> %d)",
+                  static_cast<unsigned long long>(step / 1000000ULL), long_gap.first, long_gap.second);
+        }
+    }
+
 }  // namespace
 
 int main() {
@@ -1625,6 +1658,7 @@ int main() {
     testFragmentationReview();
     testPlaces();
     testPlacesReview();
+    testTrackTimeout();
 #ifdef USE_GRPC
     testMapper();
 #else

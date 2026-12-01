@@ -155,7 +155,7 @@ namespace edge::graph {
      * (SRP): ObjectTracker 는 association(기하/연속성)만, 이벤트 상태는 그래프가.
      *
      * 관측 게이트: missed_frames > 0 인 트랙(이번 프레임 미매칭)은 판정하지 않는다.
-     * tracker 는 미매칭 트랙의 box 를 마지막 값으로 고정한 채 max_missed 동안
+     * tracker 는 미매칭 트랙의 box 를 마지막 값으로 고정한 채 max_missed_sec 동안
      * 유지하므로, 고정 box 로 판정하면 사람이 떠난 뒤에도 dwell 이 쌓여
      * loitering 이 오발생한다(ghost loitering, W9 수정).
      *

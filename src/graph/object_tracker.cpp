@@ -133,14 +133,17 @@ namespace edge::graph {
             tracks_.emplace(trk.track_id, std::move(trk));
         }
 
-        // ---- 4) 미매칭 트랙 → missed++ , 임계 초과 prune ----
+        // ---- 4) 미매칭 트랙 → missed++ , 마지막 매칭에서 max_missed_sec 를 넘으면 prune ----
         // track_ids 는 루프 시작 시점 스냅샷이라, 3) 에서 새로 만든 트랙은
         // 여기 포함되지 않음(방금 생성된 트랙을 곧장 missed 처리하지 않음).
+        // 시간 기준: 처리율(프레임 간격)과 무관하게 같은 시간 동안 트랙을 유지한다.
+        const auto max_missed_ns =
+            static_cast<std::uint64_t>(std::max(0.0f, params_.max_missed_sec) * 1e9f);
         for (int ti = 0; ti < n_tracks; ++ti) {
             if (track_used[ti]) continue;
             Track& trk = tracks_.at(track_ids[ti]);
             trk.missed_frames += 1;
-            if (trk.missed_frames > params_.max_missed) {
+            if (ts_ns > trk.last_seen_ns && ts_ns - trk.last_seen_ns > max_missed_ns) {
                 tracks_.erase(track_ids[ti]);
             }
         }

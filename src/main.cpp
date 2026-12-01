@@ -271,7 +271,7 @@ int main() {
     {
         const auto& t = cfg.tracker_tuning;
         overridden += override_if_set(graph_params.tracker.iou_thresh, t.iou_thresh);
-        overridden += override_if_set(graph_params.tracker.max_missed, t.max_missed);
+        overridden += override_if_set(graph_params.tracker.max_missed_sec, t.max_missed_sec);
         overridden += override_if_set(graph_params.tracker.log_class_switch, t.log_class_switch);
         overridden += override_if_set(graph_params.tracker.log_class_switch_max, t.log_class_switch_max);
         overridden += override_if_set(graph_params.tracker.class_groups, t.class_groups);
@@ -347,8 +347,8 @@ int main() {
     // 실효값(기본값 + 오버라이드 결과)을 기록 → 측정 로그만 보고 어떤 임계로
     // 돌렸는지 재현 가능해야 한다(W10-B/C).
     spdlog::info("tuning: {} param(s) overridden from env", overridden);
-    spdlog::info("tracker: iou_thresh={}, max_missed={}",
-                 graph_params.tracker.iou_thresh, graph_params.tracker.max_missed);
+    spdlog::info("tracker: iou_thresh={}, max_missed={}s",
+                 graph_params.tracker.iou_thresh, graph_params.tracker.max_missed_sec);
     spdlog::info("graph settle: radius_ratio={}, dwell={}s, settle={}s, leave={}s, merge={}s, move_2d={}, "
                  "radius_rel={}, transit_rel={}, transit_ratio={}, smooth={}s/{}, exit_margin={}px",
                  graph_params.loiter_radius_ratio, graph_params.loiter_dwell_sec,
@@ -550,12 +550,12 @@ int main() {
         if (ct.pre_sec)  rp.pre_ns  = secToNs(*ct.pre_sec);
         if (ct.post_sec) rp.post_ns = secToNs(*ct.post_sec);
         // 링 window = 클립(PRE + POST) + GOP 1 s + 늦은 이벤트 여유. 트랙 소멸로 닫히는 Loitering ENDED 는
-        // 마지막 관측 시각으로 찍혀 max_missed / (tracker 갱신률) 만큼 늦게 도착한다
-        // (MX450 Debug 갱신률 ~3 Hz 에서 10.7 s 실측). 갱신률 하한 2 Hz 로 잡아 그만큼을 덮고, 최소 6 s.
+        // 마지막 관측 시각으로 찍혀 max_missed_sec(+ 다음 graph 갱신 간격) 만큼 늦게 도착한다 → +1 s 여유, 최소 6 s.
         // F2: 떠남 Ended 는 보류(merge) + 떠남 확정(leave) 뒤에 마지막 반경 내 시각으로 나온다 → 그만큼(+1 s 여유)도 덮는다.
         const double merge_late_sec = graph_params.loiter_merge_sec > 0.0f
             ? static_cast<double>(graph_params.loiter_merge_sec) + graph_params.loiter_leave_sec + 1.0 : 0.0;
-        const double late_sec = std::max({6.0, graph_params.tracker.max_missed / 2.0, merge_late_sec});
+        const double late_sec = std::max({6.0, static_cast<double>(graph_params.tracker.max_missed_sec) + 1.0,
+                                          merge_late_sec});
         rp.ring.window_ns = rp.pre_ns + rp.post_ns + 1'000'000'000ULL + secToNs(static_cast<float>(late_sec));
         // 바이트 상한 = 설정 비트레이트로 window 를 채우는 양의 2배(키프레임/장면 변화 여유), 최소 16 MiB.
         const double ring_bytes = cfg.clip.bitrate_kbps * 1000.0 / 8.0 * (rp.ring.window_ns / 1e9) * 2.0;

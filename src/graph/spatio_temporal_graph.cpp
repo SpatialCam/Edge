@@ -643,7 +643,7 @@ namespace edge::graph {
         }
 
         // ---- 2) 소멸 트랙: ExitedFrame 판정 후 상태 정리 ----
-        // tracker 가 max_missed 초과로 지운 시점에 판정하므로 발생이 그만큼 늦다.
+        // tracker 가 max_missed_sec 초과로 지운 시점에 판정하므로 발생이 그만큼 늦다.
         // timestamp 는 last_seen_ns(마지막 관측)라 데이터상 시각은 정확.
         for (auto it = state_.begin(); it != state_.end();) {
             if (tracks.find(it->first) == tracks.end()) {
@@ -661,7 +661,7 @@ namespace edge::graph {
                                                *ss.seg, ss.last_seen_ns)) {
                         e->profile_id = ss.profile_id;
                         e->profile_known = ss.profile_known;
-                        // 지금(소멸 판정 프레임, 마지막 관측 + max_missed)이 아니라 마지막 관측 시점의 장면
+                        // 지금(소멸 판정 프레임, 마지막 관측 + max_missed_sec)이 아니라 마지막 관측 시점의 장면
                         e->present = companions(ss.last_scene, it->first);
                         out.push_back(std::move(*e));
                     }
