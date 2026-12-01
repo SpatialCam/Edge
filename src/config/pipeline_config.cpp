@@ -365,11 +365,13 @@ PipelineConfig PipelineConfig::from_env() {
                  cfg.reid_gallery_file.empty() ? std::string("(none)") : cfg.reid_gallery_file);
     // 예전 unknown-N 번호 파일 설정: Unknown id 가 64비트 무작위로 바뀌어 쓰지 않는다. 남아 있는 .env 를
     // 위해 값이 있으면 한 번 알리고 무시한다(기존 .seq 파일은 읽지도 지우지도 않음).
+    // 옛 .seq 는 예전 엣지로 롤백할 수 있는 동안 남겨 둔다: 옛 바이너리가 크래시하면 .seq 가 갤러리의
+    // next_unknown 보다 앞서 있고, 롤백 시 그 값이 번호 재사용을 막는다. 운영 데이터가 없으면 지워도 된다.
     for (const char* key : {"REID_UNKNOWN_SEQ_FILE", "REID_UNKNOWN_SEQ_LEASE"}) {
         const char* v = std::getenv(key);
         if (v && *v)
-            spdlog::warn("{}={} is ignored: unknown ids are random 64-bit now (existing .seq files are neither "
-                         "read nor deleted)", key, v);
+            spdlog::warn("{}={} is ignored: unknown ids are random 64-bit now (an existing .seq file is neither "
+                         "read nor deleted; keep it while a rollback to an older edge is possible)", key, v);
     }
 
     // ---- 전송 / 이벤트 버퍼 ----

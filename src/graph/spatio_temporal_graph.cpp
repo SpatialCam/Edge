@@ -405,7 +405,8 @@ namespace edge::graph {
         // ---- 3b) 미매칭: 새 Unknown 프로필 + UnknownDetected 이벤트 ----
         const std::string pid = gallery_->addUnknown(t.reid_embedding, ts_ns);
         if (pid.empty()) {
-            spdlog::warn("graph: reid trk={} gallery rejected embedding (dim mismatch?)", track_id);
+            // 원인(차원 불일치·id 생성 실패 등)은 갤러리가 자기 로그로 남긴다
+            spdlog::warn("graph: reid trk={} gallery did not add an unknown profile (see gallery log)", track_id);
             return;
         }
         tracker_.markResolved(track_id, TrackState::ResolvedUnknown, pid);

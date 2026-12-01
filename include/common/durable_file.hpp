@@ -28,7 +28,4 @@ namespace edge::common {
     DurableWrite commitTmpDurably(const std::string& tmp, const std::string& path,
                                   std::string* error = nullptr);
 
-    // 두 경로가 같은 파일을 가리키는가 (존재하지 않아도 정규화해 비교: ., .., 중복 / , 상대 경로, 심볼릭 링크).
-    bool samePath(const std::string& a, const std::string& b);
-
 }

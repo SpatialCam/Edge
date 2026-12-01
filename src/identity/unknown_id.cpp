@@ -41,7 +41,8 @@ namespace edge::identity {
     }
 
     bool isLegacyUnknownId(std::string_view id) {
-        // 예전 순번은 1억 미만(최대 9자리, 옛 시퀀스·갤러리 파서 상한)이라 16자리 새 형식과 겹치지 않는다.
+        // 예전 순번은 최대 1억(100000000, 9자리 — 옛 시퀀스 상한·옛 갤러리 파서 상한)이라 16자리 새 형식과
+        // 겹치지 않는다.
         // 무작위 16진수가 우연히 숫자로만 이뤄질 수 있으므로(약 5e-4) 길이로 구분해야 한다.
         if (id.size() <= kUnknownIdPrefix.size() || id.size() > kUnknownIdPrefix.size() + 9 ||
             id.substr(0, kUnknownIdPrefix.size()) != kUnknownIdPrefix)

@@ -62,18 +62,31 @@ namespace edge::identity {
 
     std::string InMemoryProfileGallery::addUnknown(const std::vector<float>& unit_vec,
                                                    std::uint64_t ts_ns) {
-        if (!acceptDim(unit_vec)) return {};
+        if (!acceptDim(unit_vec)) {
+            spdlog::warn("gallery: embedding dim {} does not match gallery dim {} -> not adding", unit_vec.size(), dim_);
+            return {};
+        }
         // id: 64비트 무작위. 갤러리 안의 id 와 겹치면 다시 뽑는다(최대 kMaxIdRegenerations 번).
         std::string id;
         for (int attempt = 0; attempt <= kMaxIdRegenerations; ++attempt) {
-            std::string cand = formatUnknownId(id_gen_ ? id_gen_() : randomUnknownBits());
+            std::string cand;
+            try {
+                cand = formatUnknownId(id_gen_ ? id_gen_() : randomUnknownBits());
+            } catch (const std::exception& e) {
+                // getrandom 실패 뒤 std::random_device 도 예외(난수원 없음) → Unknown 을 만들지 않는다
+                spdlog::error("gallery: random source failed ({}) -> not adding an unknown profile", e.what());
+                return {};
+            }
             if (!hasId(cand)) {
                 id = std::move(cand);
                 break;
             }
             ++id_collisions_;
-            spdlog::warn("gallery: generated id {} already exists -> regenerating ({}/{})", cand, attempt + 1,
-                         kMaxIdRegenerations);
+            if (attempt < kMaxIdRegenerations)
+                spdlog::warn("gallery: generated id {} already exists -> regenerating ({}/{})", cand, attempt + 1,
+                             kMaxIdRegenerations);
+            else
+                spdlog::warn("gallery: generated id {} already exists (regenerations used up)", cand);
         }
         if (id.empty()) {   // 계속 겹침 = 난수원 고장 → Unknown 을 만들지 않음 (graph 는 빈 id 를 거부로 처리)
             spdlog::error("gallery: could not generate a unique unknown id after {} regenerations -> not adding",

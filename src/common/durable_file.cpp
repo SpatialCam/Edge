@@ -3,8 +3,6 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <filesystem>
-#include <system_error>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -92,15 +90,6 @@ namespace edge::common {
             return DurableWrite::Failed;
         }
         return renameAndSyncDir(tmp, path, error);
-    }
-
-    bool samePath(const std::string& a, const std::string& b) {
-        namespace fs = std::filesystem;
-        std::error_code ea, eb;
-        const fs::path pa = fs::weakly_canonical(fs::absolute(a, ea), ea);
-        const fs::path pb = fs::weakly_canonical(fs::absolute(b, eb), eb);
-        if (ea || eb) return a == b;   // 정규화 실패 시 문자열 비교로 후퇴
-        return pa == pb;
     }
 
 }

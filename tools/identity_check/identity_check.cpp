@@ -11,26 +11,34 @@
 //   7) 예전 엣지가 쓴 v1 파일(unknown-0, unknown-1, next_unknown 2) 그대로 로드·매칭, 예전 카운터 max 규칙
 //   8) Top-N 축출이 무작위 id 에서도 동작
 //   9) durable 쓰기: saveGallery 뒤 .tmp 없음, 쓰기 지연 측정(평균/최대 ms)
-//  10) samePath (경로 동일성 유틸)
+//  10) 없어진 REID_UNKNOWN_SEQ_FILE / _LEASE: 값이 있으면 키마다 warn 1회, 없으면 조용, .seq 안 만듦
+//  11) 생성기 예외 → Unknown 안 만듦, 재생성 로그 1..3 후 "used up"(4/3 없음), 숫자로만 된 16자리 무작위 id 는
+//      예전 카운터에 안 섞임
+//   (5 의 fork 실패는 kill/waitpid 로 가지 않고 실패 처리 — kill(-1) 은 같은 사용자 프로세스 전부를 죽인다)
 //
 // 실행: ./identity_check [작업 폴더 기준, 기본 /tmp]   (실패 시 exit 1)
 
 #include "common/durable_file.hpp"
+#include "config/pipeline_config.hpp"
 #include "identity/gallery_file.hpp"
 #include "identity/in_memory_profile_gallery.hpp"
 #include "identity/unknown_id.hpp"
 
 #include <spdlog/spdlog.h>
+#include <spdlog/sinks/ostream_sink.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <memory>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -166,8 +174,17 @@ namespace {
                 CHECK(false, "pipe");
                 return;
             }
+            std::fflush(stdout);
             const pid_t pid = ::fork();
+            if (pid < 0) {
+                // fork 실패: kill(-1, …) 은 같은 사용자의 모든 프로세스를 죽인다 → 절대 kill/waitpid 로 가지 않는다
+                ::close(fds[0]);
+                ::close(fds[1]);
+                CHECK(false, "fork failed at %d: %s", it, std::strerror(errno));
+                return;
+            }
             if (pid == 0) {
+                ::alarm(10);   // 부모가 먼저 죽어도 자식이 남지 않게
                 ::close(fds[0]);
                 spdlog::set_level(spdlog::level::off);
                 InMemoryProfileGallery g;
@@ -181,7 +198,7 @@ namespace {
             char buf[32] = {0};
             const ssize_t n = ::read(fds[0], buf, sizeof(buf));
             ::close(fds[0]);
-            ::kill(pid, SIGKILL);
+            ::kill(pid, SIGKILL);   // pid > 0 보장 (위에서 실패 처리)
             ::waitpid(pid, nullptr, 0);
             const std::string id(buf);
             if (n != static_cast<ssize_t>(sizeof(buf)) || !identity::isRandomUnknownId(id)) ++bad;
@@ -275,15 +292,81 @@ namespace {
         std::printf("  durable small-file write x%d: avg %.2f ms, max %.2f ms (dir %s)\n", n, sum / n, mx, g_dir.c_str());
     }
 
-    void t10_samePath() {
-        std::printf("[10] samePath\n");
-        const std::string g = path("t10.yaml");
-        CHECK(common::samePath(g, g_dir + "/./sub/../t10.yaml"), "dot segments");
-        CHECK(common::samePath(g, g_dir + "//t10.yaml"), "double slash");
-        CHECK(!common::samePath(g, g + ".seq"), "different file");
-        ::mkdir(path("t10link").c_str(), 0755);
-        ::symlink(g_dir.c_str(), path("t10link/up").c_str());
-        CHECK(common::samePath(g, path("t10link/up/t10.yaml")), "through a symlink");
+    // spdlog 출력을 문자열로 잡는다
+    struct LogCapture {
+        std::ostringstream os;
+        std::shared_ptr<spdlog::logger> prev;
+        explicit LogCapture(spdlog::level::level_enum lvl = spdlog::level::warn) {
+            prev = spdlog::default_logger();
+            auto lg = std::make_shared<spdlog::logger>("capture",
+                                                       std::make_shared<spdlog::sinks::ostream_sink_mt>(os));
+            lg->set_level(lvl);
+            lg->set_pattern("%l %v");
+            spdlog::set_default_logger(lg);
+        }
+        ~LogCapture() { spdlog::set_default_logger(prev); }
+        std::size_t count(const std::string& needle) const {
+            const std::string s = os.str();
+            std::size_t n = 0;
+            for (auto p = s.find(needle); p != std::string::npos; p = s.find(needle, p + 1)) ++n;
+            return n;
+        }
+    };
+
+    void t10_seqKeys() {
+        std::printf("[10] removed REID_UNKNOWN_SEQ_* keys warn and are ignored\n");
+        ::setenv("REID_UNKNOWN_SEQ_FILE", "/tmp/old.seq", 1);
+        ::setenv("REID_UNKNOWN_SEQ_LEASE", "16", 1);
+        {
+            LogCapture cap;
+            (void)config::PipelineConfig::from_env();
+            CHECK(cap.count("REID_UNKNOWN_SEQ_FILE=/tmp/old.seq is ignored") == 1 &&
+                      cap.count("REID_UNKNOWN_SEQ_LEASE=16 is ignored") == 1,
+                  "one warn per key");
+        }
+        ::unsetenv("REID_UNKNOWN_SEQ_FILE");
+        ::unsetenv("REID_UNKNOWN_SEQ_LEASE");
+        {
+            LogCapture cap;
+            (void)config::PipelineConfig::from_env();
+            CHECK(cap.count("REID_UNKNOWN_SEQ") == 0, "no warn when unset");
+        }
+        CHECK(!exists("/tmp/old.seq"), "no seq file created");
+    }
+
+    void t11_generatorFailures() {
+        std::printf("[11] generator throws / regeneration log count\n");
+        {
+            InMemoryProfileGallery g;
+            g.setIdGenerator([]() -> std::uint64_t { throw std::runtime_error("no entropy"); });
+            LogCapture cap(spdlog::level::err);
+            const auto id = g.addUnknown(vec(0), 1);
+            CHECK(id.empty() && g.size() == 0 && cap.count("random source failed (no entropy)") == 1,
+                  "throwing source -> no Unknown, error logged");
+        }
+        {
+            InMemoryProfileGallery g;
+            g.setIdGenerator([] { return std::uint64_t{7}; });
+            CHECK(!g.addUnknown(vec(0), 1).empty(), "first id");
+            LogCapture cap;
+            CHECK(g.addUnknown(vec(1), 2).empty(), "always colliding -> none");
+            const int max = InMemoryProfileGallery::kMaxIdRegenerations;
+            CHECK(cap.count("regenerating (") == static_cast<std::size_t>(max) &&
+                      cap.count("(" + std::to_string(max + 1) + "/") == 0 && cap.count("regenerations used up") == 1,
+                  "logs regenerating 1..%d then used up (never %d/%d)", max, max + 1, max);
+        }
+        {
+            // 숫자로만 된 16자리 무작위 id 는 옛 번호로 읽지 않는다 (예전 카운터에 영향 없음)
+            const std::string y =
+                "%YAML:1.0\n---\nformat: spatialcam-gallery\nversion: 1\ndim: 8\nnext_unknown: 3\nprofiles:\n"
+                "   - { id: unknown-0123456789012345, known: 0, label: \"\", observations: 1, "
+                "sum: [ 1., 0., 0., 0., 0., 0., 0., 0. ] }\n";
+            writeRaw(path("t11.yaml"), y);
+            InMemoryProfileGallery g;
+            const auto lr = identity::loadGallery(path("t11.yaml"), g);
+            CHECK(lr.ok && g.legacyNextUnknown() == 3, "all-digit random id ignored by legacy counter (next=%d)",
+                  g.legacyNextUnknown());
+        }
     }
 
 }  // namespace
@@ -310,7 +393,8 @@ int main(int argc, char** argv) {
     t7_oldFile();
     t8_evict();
     t9_durable();
-    t10_samePath();
+    t10_seqKeys();
+    t11_generatorFailures();
 
     std::printf("\nidentity_check: %d passed, %d failed, %d skipped (root)\n", g_pass, g_fail, g_skip);
     if (g_fail == 0) std::system(("rm -rf '" + g_dir + "'").c_str());

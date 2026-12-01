@@ -246,6 +246,7 @@ add_executable(identity_check
     src/identity/gallery_file.cpp
     src/identity/unknown_id.cpp
     src/common/durable_file.cpp
+    src/config/pipeline_config.cpp
 )
 target_include_directories(identity_check PRIVATE include ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(identity_check PRIVATE ${OpenCV_LIBS} spdlog::spdlog)

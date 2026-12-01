@@ -93,7 +93,14 @@ namespace edge::clip {
                 spdlog::info("clip upload: server reachable again (spool pending={})", spool_.stats().pending);
                 server_down_ = false;
             }
-            if (item->name == last_failed_name_) last_failed_name_.clear();
+            if (item->name == last_failed_name_) {
+                last_failed_name_.clear();      // 막혀 있던 클립도 나갔다 → 실패 이력 정리
+                other_ok_since_fail_ = false;
+            } else if (!last_failed_name_.empty()) {
+                other_ok_since_fail_ = true;    // 실패한 클립이 아닌 다른 클립이 실제로 성공
+            }
+            // 서버 정상 + 막힌 클립 없음 → 실패 집계 창을 닫는다(몇 시간 전 실패까지 다음 요약에 섞이지 않게)
+            if (last_failed_name_.empty()) fail_window_count_ = 0;
             // info: 클립은 이벤트당 1개(분당 수 건)라 로그 부담이 없고, lag = 이벤트 발생 → 서버 저장 ack
             // (실시간 경로의 T_clip 실측값. backlog 재전송분은 단절 시간만큼 크게 나온다).
             spdlog::info("clip upload: {} ok ({} KB, lag {:.2f}s)", item->event_id, item->payload.size() / 1024,
@@ -107,6 +114,7 @@ namespace edge::clip {
             ++unauthorized_;
             const auto now = Clock::now();
             server_down_ = false;   // 서버에는 닿았다
+            other_ok_since_fail_ = false;   // 서버 상태가 바뀜 → 다음 Transient 는 다시 첫 warn 대상
             delay_ = p_.backoff_base;
             const auto info = gate_->reject(now);
             const double next_s = info.next_in.count() / 1000.0;
@@ -141,6 +149,7 @@ namespace edge::clip {
             spdlog::warn("clip upload: server does not implement clips ({}) -> keeping clips, retry in {}s",
                          r.detail, p_.unsupported_retry.count() / 1000);
             server_down_ = true;
+            other_ok_since_fail_ = false;
             waitFor(p_.unsupported_retry);
             break;
         case ClipOutcome::Permanent:
@@ -155,15 +164,23 @@ namespace edge::clip {
 
     void ClipUploader::onTransient(const ClipSpool::Item& item, const std::string& detail) {
         const auto now = std::chrono::steady_clock::now();
-        // 같은 클립이 다시 실패했는데 그 사이 다른 클립은 성공했다(server_down_ 해제) = 그 클립만의 문제.
+        // 같은 클립이 다시 실패했고, 그 클립이 실패한 뒤 다른 클립이 실제로 성공했다 = 그 클립만의 문제.
         // 끊김으로 보지 않는다 → "keeping clips"/"reachable again" 이 클립마다 번갈아 찍히지 않게 (N4).
-        const bool same_clip_again = !server_down_ && item.name == last_failed_name_;
+        // 다른 클립이 실패하거나 인증 거부·Unsupported 를 거치면 플래그가 지워져 첫 warn 이 다시 나온다.
+        // 한계: 막힌 클립만 계속 시도되는 동안 온 진짜 단절은 다음 새 클립이 실패할 때 warn 이 나온다
+        // (그 전에는 debug + 주기 요약).
+        const bool same_clip_again = item.name == last_failed_name_ && other_ok_since_fail_;
+        if (item.name != last_failed_name_) other_ok_since_fail_ = false;   // 다른 클립 실패 = 단절 신호
         last_failed_name_ = item.name;
 
-        if (fail_window_count_ == 0) {   // 새 집계 창: 첫 실패는 위/아래 warn 으로 이미 보이므로 요약은 한 주기 뒤
+        // 집계 창: 닫혀 있거나(성공으로 닫힘) 마지막 실패에서 한 주기 넘게 지났으면 새 창.
+        // 첫 실패는 아래 warn/debug 로 이미 보이므로 요약은 한 주기 뒤.
+        if (fail_window_count_ == 0 || now - last_fail_at_ >= p_.transient_log_every) {
+            fail_window_count_ = 0;
             fail_window_since_ = now;
             summary_due_ = now + p_.transient_log_every;
         }
+        last_fail_at_ = now;
         ++fail_window_count_;
         fail_window_detail_ = detail;
         fail_window_name_ = item.name;

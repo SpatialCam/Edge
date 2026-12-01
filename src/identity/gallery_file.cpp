@@ -1,5 +1,6 @@
 #include "identity/gallery_file.hpp"
 #include "identity/in_memory_profile_gallery.hpp"
+#include "identity/unknown_id.hpp"
 #include "common/durable_file.hpp"
 
 #include <opencv2/core/persistence.hpp>
@@ -14,7 +15,6 @@ namespace edge::identity {
     namespace {
         constexpr const char* kFormat = "spatialcam-gallery";
         constexpr int kVersion = 1;
-        constexpr const char* kUnknownPrefix = "unknown-";
 
         bool fileExists(const std::string& path) {
             if (FILE* f = std::fopen(path.c_str(), "rb")) {
@@ -26,15 +26,12 @@ namespace edge::identity {
 
         // 예전 형식 "unknown-12" -> 12, 아니면 -1 (새 무작위 id·이름 붙인 프로필은 -1).
         // 예전 카운터(next_unknown)를 보존하는 데만 쓴다 — 새 id 발급에는 쓰지 않음.
+        // 형식 판별은 isLegacyUnknownId 한 곳(십진수 1~9자리)에 맡긴다 → 숫자로만 된 16자리 무작위 id 를
+        // 옛 번호로 읽지 않는다. 9자리까지라 int 로 넘치지 않는다.
         int unknownSeq(const std::string& id) {
-            const std::string pre(kUnknownPrefix);
-            if (id.size() <= pre.size() || id.compare(0, pre.size(), pre) != 0) return -1;
+            if (!isLegacyUnknownId(id)) return -1;
             int n = 0;
-            for (std::size_t i = pre.size(); i < id.size(); ++i) {
-                if (id[i] < '0' || id[i] > '9') return -1;
-                n = n * 10 + (id[i] - '0');
-                if (n > 100000000) return -1;
-            }
+            for (std::size_t i = kUnknownIdPrefix.size(); i < id.size(); ++i) n = n * 10 + (id[i] - '0');
             return n;
         }
     }

@@ -23,7 +23,8 @@
 //   9) ClipUploader + 가짜 sender (메모리 스풀): Unauthorized 면 보관, 보류 시각 전 step 은 전송 안 함, 간격 ×2,
 //      성공 후 배출, dead 0 / 종료 중 도착한 Unauthorized = cancelled / 스레드 모드 + notify
 //  13) ClipUploader Transient 로그: 한 클립만 계속 실패하고 다른 클립은 나가면 keeping/reachable 이 번갈아
-//      찍히지 않음, 실패가 이어지면 주기 요약 warn(건수·마지막 사유) 1회, 진짜 단절은 warn 1회 + 복구 1회
+//      찍히지 않음, 실패가 이어지면 주기 요약 warn(건수·마지막 사유) 1회, 진짜 단절은 warn 1회 + 복구 1회,
+//      막힌 클립 뒤의 진짜 단절·인증 거부 뒤 재실패는 첫 warn 이 다시 나옴, 집계 창은 성공·주기 넘는 공백으로 닫힘
 //
 // 실행: ./transmit_auth_check   (실패 시 exit 1)
 
@@ -1051,13 +1052,21 @@ namespace {
     // 13) Transient 로그: 한 클립만 계속 실패(다른 클립은 나감) → keeping/reachable 이 번갈아 찍히지 않음,
     //     실패가 이어지면 주기 요약 warn
     struct PerClipSender : clip::IClipSender {
-        std::string bad;   // 이 event_id 는 항상 INTERNAL(Transient)
+        std::string bad;    // 이 event_id 는 항상 INTERNAL(Transient)
+        bool all_bad = false;   // 진짜 단절: 모든 클립 Transient
+        std::deque<clip::ClipOutcome> forced;   // 있으면 클립과 무관하게 먼저 소비 (Unauthorized 끼워 넣기)
         std::atomic<int> calls{0};
         std::string encodeMeta(const clip::ClipMeta& m) const override { return m.event_id; }
         clip::ClipSendResult sendOnce(const std::string& meta, const std::string&) override {
             ++calls;
             clip::ClipSendResult r;
-            if (meta == bad) {
+            if (!forced.empty()) {
+                r.outcome = forced.front();
+                forced.pop_front();
+                r.detail = "grpc 16: invalid device credentials";
+                return r;
+            }
+            if (all_bad || meta == bad) {
                 r.outcome = clip::ClipOutcome::Transient;
                 r.detail = "grpc 13: Received RST_STREAM with error code 0";
             } else {
@@ -1100,9 +1109,13 @@ namespace {
                   "no flapping: keeping=%zu reachable=%zu", cap.count("-> keeping clips, retry with backoff"),
                   cap.count("server reachable again"));
             CHECK(cap.count("transient failure(s) in the last") == 0, "no summary before the period");
-            std::this_thread::sleep_for(std::chrono::milliseconds(320));
-            CHECK(u.step() && u.stats().transient == 6, "bad clip fails again after the period");
-            CHECK(cap.count("warning clip upload: 6 transient failure(s) in the last") == 1 &&
+            // 실패 간격은 주기보다 짧게(창 유지), 창 시작부터는 주기를 넘게
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            CHECK(u.step() && u.stats().transient == 6, "bad clip fails again (within the window)");
+            CHECK(cap.count("transient failure(s) in the last") == 0, "still no summary at 150 ms");
+            std::this_thread::sleep_for(std::chrono::milliseconds(170));
+            CHECK(u.step() && u.stats().transient == 7, "bad clip fails again after the period");
+            CHECK(cap.count("warning clip upload: 7 transient failure(s) in the last") == 1 &&
                       cap.count("(last: grpc 13: Received RST_STREAM") == 1,
                   "one summary warn with count and last reason");
             u.step();   // 바로 다음 실패는 요약하지 않음 (다음 주기까지)
@@ -1135,7 +1148,84 @@ namespace {
                   "outage: keeping=%zu reachable=%zu sent=%llu", cap.count("-> keeping clips, retry with backoff"),
                   cap.count("server reachable again"), static_cast<unsigned long long>(u.stats().sent));
         }
-        std::system(("rm -rf '" + g_dir + "/spool13' '" + g_dir + "/spool13b'").c_str());
+        // 공통: 디스크 스풀 + 짧은 backoff 업로더
+        auto mkSpool = [&](const std::string& sub) {
+            clip::ClipSpool::Params sp;
+            sp.root = g_dir + "/" + sub;
+            sp.fsync = false;
+            return sp;
+        };
+        clip::ClipUploader::Params fast;
+        fast.backoff_base = std::chrono::milliseconds(1);
+        fast.backoff_max = std::chrono::milliseconds(2);
+        fast.auth_retry_base = std::chrono::milliseconds(300);
+        fast.auth_retry_max = std::chrono::milliseconds(300);
+        fast.transient_log_every = std::chrono::milliseconds(300);
+        {
+            // 막힌 클립이 맨 앞인 채 진짜 단절: 새 클립이 실패하는 순간 첫 warn 이 다시 나온다
+            LogCapture cap;
+            clip::ClipSpool spool(mkSpool("spool13c"));
+            PerClipSender s;
+            s.bad = "ev-bad";
+            clip::ClipUploader u(fast, spool, s);
+            spool.put("ev-bad", 1000, ".mp4", "ev-bad", std::string(1024, 'x'));
+            u.step();   // bad 실패 → warn 1
+            spool.put("ev-1", 2000, ".mp4", "ev-1", std::string(1024, 'y'));
+            u.step();   // ev-1 성공 → reachable 1
+            u.step();   // bad 재실패 → debug
+            u.step();   // bad 재실패 → debug (다른 클립 성공 이력 유지)
+            CHECK(cap.count("-> keeping clips, retry with backoff") == 1, "stuck clip alone: one warn");
+            s.all_bad = true;   // 서버 단절
+            spool.put("ev-2", 3000, ".mp4", "ev-2", std::string(1024, 'z'));
+            u.step();   // 새 클립 실패 → 단절 신호 → warn 2
+            u.step();   // bad (다른 클립 실패 뒤라 이력 없음) → 이미 down → debug
+            CHECK(cap.count("-> keeping clips, retry with backoff") == 2,
+                  "outage behind a stuck clip still warns when a new clip fails (keeping=%zu)",
+                  cap.count("-> keeping clips, retry with backoff"));
+        }
+        {
+            // 인증 거부를 거친 뒤 막힌 클립이 다시 Transient → 첫 warn 이 가려지지 않는다
+            LogCapture cap;
+            clip::ClipSpool spool(mkSpool("spool13d"));
+            PerClipSender s;
+            s.bad = "ev-bad";
+            clip::ClipUploader u(fast, spool, s);
+            spool.put("ev-bad", 1000, ".mp4", "ev-bad", std::string(1024, 'x'));
+            u.step();   // warn 1
+            spool.put("ev-1", 2000, ".mp4", "ev-1", std::string(1024, 'y'));
+            u.step();   // ev-1 성공 → reachable
+            s.forced = {clip::ClipOutcome::Unauthorized};
+            CHECK(u.step() && u.stats().unauthorized == 1, "bad clip gets Unauthorized");
+            std::this_thread::sleep_for(std::chrono::milliseconds(320));   // 인증 보류(300 ms) 끝
+            CHECK(u.step() && u.stats().transient == 2, "bad clip transient again after the hold");
+            CHECK(cap.count("-> keeping clips, retry with backoff") == 2,
+                  "transient after Unauthorized warns again (keeping=%zu)",
+                  cap.count("-> keeping clips, retry with backoff"));
+        }
+        {
+            // 집계 창: 오래된 실패가 다음 요약에 섞이지 않는다 (성공으로 닫힘 / 주기 넘는 공백 = 새 창)
+            LogCapture cap;
+            clip::ClipSpool spool(mkSpool("spool13e"));
+            PerClipSender s;
+            s.bad = "ev-a";
+            clip::ClipUploader u(fast, spool, s);
+            spool.put("ev-a", 1000, ".mp4", "ev-a", std::string(1024, 'x'));
+            u.step();   // 실패 1 (창 열림)
+            std::this_thread::sleep_for(std::chrono::milliseconds(320));
+            u.step();   // 공백 > 주기 → 새 창, 바로 요약하지 않음
+            CHECK(cap.count("transient failure(s) in the last") == 0, "gap longer than the period opens a new window");
+            s.bad.clear();
+            u.step();   // ev-a 성공 → 창 닫힘
+            std::this_thread::sleep_for(std::chrono::milliseconds(320));
+            s.bad = "ev-b";
+            spool.put("ev-b", 2000, ".mp4", "ev-b", std::string(1024, 'y'));
+            u.step();   // 새 실패 1건
+            CHECK(cap.count("transient failure(s) in the last") == 0 && cap.count("-> keeping clips") == 2,
+                  "closed window: a later single failure warns once without an instant summary (keeping=%zu)",
+                  cap.count("-> keeping clips"));
+        }
+        std::system(("rm -rf '" + g_dir + "/spool13' '" + g_dir + "/spool13b' '" + g_dir + "/spool13c' '" + g_dir +
+                     "/spool13d' '" + g_dir + "/spool13e'").c_str());
     }
 
     // ------------------------------------------------------------------
