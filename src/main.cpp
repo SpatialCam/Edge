@@ -800,6 +800,14 @@ int main() {
             // 트랙 식별 + Re-ID + 시간축 이벤트 (depth 유무 무관, 2D box 기반)
             // best->frame: 원본 BGR (박스 좌표계와 같음). display 의 drawDetections 는
             // detection_queue push 이후라, Re-ID crop 은 그리기 전 원본을 본다.
+            // graph 의 2D 반경·Transit 거리·경계 판정은 cfg.width/height 기준. 실제 프레임 크기가 다르면 (소스 해상도
+            // 설정 불일치) 비율이 어긋나므로 처음 한 번 알린다.
+            if (static bool size_checked = false; !size_checked && !best->frame.empty()) {
+                size_checked = true;
+                if (best->frame.cols != cfg.width || best->frame.rows != cfg.height)
+                    spdlog::warn("graph: frame is {}x{} but configured {}x{} -> 2D radius/transit/border use the "
+                                 "configured size", best->frame.cols, best->frame.rows, cfg.width, cfg.height);
+            }
             auto events = stgraph.update(best->detections, best->timestamp_ns, best->frame);
             // 클립 대상 이벤트에만 대표 프레임(클립 해상도로 축소, 별도 버퍼)을 싣는다. 이벤트는 희소해
             // 축소 비용(수 ms)이 depth 페이스에 영향 없고, event_queue 에 원본 해상도 프레임을 쌓지 않는다.

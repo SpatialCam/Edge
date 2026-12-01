@@ -33,6 +33,8 @@ from datetime import datetime
 TS = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+)\]")
 G = re.compile(r"graph: trk=(\d+) (3D|2D) disp=([\d.]+) r=([\d.]+) Z=(-?[\d.]+) dwell=([\d.]+)s")
 TR = re.compile(r"graph: transit cand (3D|2D) dist=([\d.]+)W? \(thr ([\d.]+)W?\)")
+# F1 빌드: 3D 거리는 넘었지만 2D 미달로 기각된 후보는 바로 다음 줄에 이렇게 남는다 → 3D 발생 수에서 뺀다
+TR_REJ = re.compile(r"graph: transit cand rejected: 2D dist=")
 SETTLE = re.compile(r"graph settle: .*dwell=([\d.]+)s")
 SWITCH = re.compile(r"tracker summary|class switch|switch", re.I)
 
@@ -75,6 +77,8 @@ def main():
                 transits[k][0] += 1
                 if float(m.group(2)) >= float(m.group(3)):
                     transits[k][1] += 1
+            elif TR_REJ.search(line):
+                transits["3D"][1] -= 1   # 직전 3D 후보가 F1(2D 미달)로 기각됨
             elif dwell_thr is None and (m := SETTLE.search(line)):
                 dwell_thr = float(m.group(1))
             elif "tracker summary" in line or "class switch" in line:

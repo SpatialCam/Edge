@@ -24,6 +24,9 @@
 //      c) 다른 자리 정착 → 그때 Ended(마지막 반경 내 프레임 시각·박스) → Transit → 새 Started 순서
 //      d) 떠나 계속 이동 → 떠남 확정 + 10 s 에 Ended / e) 보류 중 소멸·endObservation → 즉시 Ended(떠남)
 //      f) 3D 로만 먼 Transit(2D 80 px) → Transit 아님, 대조군(F1 끔) Transit
+//  13) F1·F2 reviewer 후속: a) 보류 ENDED 정체성·present = 마지막 반경 내 값(보류 중 Re-ID 해석돼도) b) 가려진 채 시간 초과
+//      c) 같은 프레임 Fall + 보류 ENDED(ENDED 먼저) d) settle ≥ dwell 경로 e) 클래스 흔들림 중 보류 → 체류 클래스
+//      f) 시간 초과 뒤 같은 자리 = 새 episode g) 연쇄 이어 붙이기는 최초 anchor 기준(S2) h) ExitedFrame 2D 면제(S3)
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -964,6 +967,220 @@ namespace {
         }
     }
 
+    // ================= 13: F1·F2 reviewer 후속 (보류 ENDED 의 값·경로, S2 최초 anchor, S3 ExitedFrame) =================
+    int walkX(int i, int start, int from, int to) {   // 20 px/프레임 (tracker IoU 유지)
+        if (i < start) return from;
+        const int step = to > from ? 20 : -20;
+        const int x = from + step * (i - start + 1);
+        return step > 0 ? std::min(x, to) : std::max(x, to);
+    }
+    // 원(중심 640,300 / 반지름 200)을 20 px/프레임으로 계속 도는 박스 — 정착하지 못한다 (12d 와 같음)
+    cv::Rect circleBox(int i, int start) {
+        const double th = i < start ? 0.0 : 0.1 * (i - start + 1);
+        return cv::Rect(static_cast<int>(std::lround(640 + 200 * std::cos(th))) - 50,
+                        static_cast<int>(std::lround(300 + 200 * std::sin(th))) - 75, 100, 150);
+    }
+    const Event* firstLoiter(const std::vector<std::pair<int, Event>>& all, graph::LoiterPhase ph, int* at = nullptr,
+                             int nth = 1) {
+        for (const auto& [i, e] : all)
+            if (e.type == EventType::Loitering && std::get<graph::LoiteringData>(e.payload).phase == ph && --nth == 0) {
+                if (at) *at = i;
+                return &e;
+            }
+        return nullptr;
+    }
+
+    void testFragmentationReview() {
+        std::printf("[13] F1/F2 review follow-ups (held ENDED values and paths, first anchor, ExitedFrame)\n");
+        auto p2d = [] {
+            auto p = baseParams();
+            p.loiter_dwell_sec = 1.0f;
+            p.settle_sec = 0.2f;
+            return p;
+        };
+        const cv::Mat frame(kH, kW, CV_8UC3, cv::Scalar(0, 0, 0));
+        // 13a: 보류 ENDED 의 정체성·장면 = 마지막 반경 내 관측. 그 뒤(보류 중) Re-ID 가 해석돼도 ENDED 는 빈 값,
+        //      마지막 반경 내 프레임에만 있던 동반자 C 가 present 에 실린다.
+        {
+            auto p = p2d();
+            p.settle_sec = 0.5f;          // 원을 도는 동안 정착 못 함 → 시간 초과로 닫힘
+            p.reid.min_hits = 40;         // A 는 프레임 39(보류 직전·마지막 반경 내 32 뒤)에 해석된다
+            FakeExtractor ex;
+            FakeGallery gal;
+            graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
+            std::vector<std::pair<int, Event>> all;
+            int a = -1, c = -1;
+            for (int i = 0; i < 160; ++i) {
+                std::vector<inference::Detection> d;
+                const cv::Rect r = circleBox(i, 30);
+                d.push_back(det(r.x, r.y, r.width, r.height));
+                if (i <= 32) d.push_back(det(50, 550, 100, 150));   // C: 마지막 반경 내 프레임(32)까지만
+                for (auto& e : g.update(d, (i + 1) * kStep, frame)) all.emplace_back(i, std::move(e));
+                a = d[0].track_id;
+                if (i <= 32) c = d[1].track_id;
+            }
+            int at = -1;
+            const Event* en = nullptr;   // A 의 ENDED (C 도 서 있어서 자기 episode 가 있다 — C 소멸 때 그 ENDED)
+            for (const auto& [i, e] : all)
+                if (e.type == EventType::Loitering && e.track_id == a && !en &&
+                    std::get<graph::LoiteringData>(e.payload).phase == graph::LoiterPhase::Ended) {
+                    en = &e;
+                    at = i;
+                }
+            bool a_resolved = false;
+            for (const auto& [i, e] : all)
+                if (e.type == EventType::UnknownDetected && e.track_id == a && i > 32) a_resolved = true;
+            CHECK(en && at >= 142 && at <= 144 && frameIndex(en->timestamp_ns) == 32, "13a: expired ENDED (frame %d)", at);
+            CHECK(a_resolved, "13a: A resolved by Re-ID during the hold");
+            if (en) {
+                CHECK(en->profile_id.empty(), "13a: ENDED keeps the last in-radius identity (empty), got '%s'",
+                      en->profile_id.c_str());
+                CHECK(ids(en->present) == std::vector<int>{c}, "13a: present = last in-radius scene %s (want [%d])",
+                      str(ids(en->present)).c_str(), c);
+            }
+        }
+        // 13b: 보류 중 가려짐(검출 없음, 트랙은 missed 로 유지) → 관측이 없어도 시간 초과에 ENDED
+        {
+            auto p = p2d();
+            p.settle_sec = 0.5f;
+            p.tracker.max_missed = 500;
+            graph::SpatioTemporalGraph g(kW, kH, p);
+            std::vector<std::pair<int, Event>> all;
+            for (int i = 0; i < 160; ++i) {
+                std::vector<inference::Detection> d;
+                if (i <= 44) {
+                    const cv::Rect r = circleBox(i, 30);
+                    d.push_back(det(r.x, r.y, r.width, r.height));
+                }
+                for (auto& e : g.update(d, (i + 1) * kStep)) all.emplace_back(i, std::move(e));
+            }
+            int at = -1;
+            const Event* en = firstLoiter(all, graph::LoiterPhase::Ended, &at);
+            CHECK(en && at >= 142 && at <= 144 && g.settleStats().ended_expired == 1 && g.settleStats().ended_lost == 0,
+                  "13b: occluded track's held ENDED expires on time (frame %d, expired=%lld lost=%lld)", at,
+                  g.settleStats().ended_expired, g.settleStats().ended_lost);
+        }
+        // 13c: 같은 프레임에 Fall 과 보류 ENDED(다른 자리 정착) → 둘 다 나가고 ENDED 가 먼저 (Transit 은 Fall 에 밀림)
+        {
+            auto run = [&](int fall_at, std::vector<std::pair<int, Event>>& all) {
+                auto p = p2d();
+                p.loiter_radius_ratio = 0.10f;   // 128 px: 넘어지는 박스 중심 이동(65 px)이 반경 안
+                p.settle_sec = 1.0f;             // 이동 중(7 프레임 구간)엔 정착 못 함
+                p.loiter_dwell_sec = 2.0f;
+                graph::SpatioTemporalGraph g(kW, kH, p);
+                for (int i = 0; i < 110; ++i) {
+                    std::vector<inference::Detection> d;
+                    if (fall_at >= 0 && i >= fall_at) d.push_back(det(550, 230, 200, 120));   // 넘어짐 (IoU 0.32)
+                    else d.push_back(det(walkX(i, 40, 100, 600), 100, 100, 250));
+                    for (auto& e : g.update(d, (i + 1) * kStep)) all.emplace_back(i, std::move(e));
+                }
+            };
+            std::vector<std::pair<int, Event>> dry;
+            run(-1, dry);
+            int f = -1;
+            firstLoiter(dry, graph::LoiterPhase::Ended, &f);
+            std::vector<std::pair<int, Event>> all;
+            if (f >= 64) run(f, all);
+            int fall_at = -1, end_at = -1, fall_pos = -1, end_pos = -1, tr_at_f = 0;
+            for (std::size_t k = 0; k < all.size(); ++k) {
+                const auto& [i, e] = all[k];
+                if (e.type == EventType::Fall && fall_at < 0) { fall_at = i; fall_pos = static_cast<int>(k); }
+                if (e.type == EventType::Loitering && end_at < 0 &&
+                    std::get<graph::LoiteringData>(e.payload).phase == graph::LoiterPhase::Ended) {
+                    end_at = i;
+                    end_pos = static_cast<int>(k);
+                }
+                if (e.type == EventType::Transit && i == f) ++tr_at_f;
+            }
+            CHECK(f >= 64 && fall_at == f && end_at == f && end_pos < fall_pos && tr_at_f == 0,
+                  "13c: same frame %d: ENDED(%d, #%d) before Fall(%d, #%d), Transit suppressed (%d)", f, end_at, end_pos,
+                  fall_at, fall_pos, tr_at_f);
+        }
+        // 13d: settle_sec ≥ loiter_dwell_sec — Started 시점이 정착보다 먼저 와도 보류부터 정리해 이어 붙인다
+        {
+            auto p = p2d();
+            p.settle_sec = 1.5f;
+            p.loiter_dwell_sec = 1.0f;
+            spdlog::set_level(spdlog::level::err);   // 의도된 설정 경고 숨김
+            graph::SpatioTemporalGraph g(kW, kH, p);
+            spdlog::set_level(spdlog::level::warn);
+            std::vector<Event> all;
+            for (int i = 0; i < 120; ++i) {
+                const int x = i < 60 ? walkX(i, 30, 100, 200) : walkX(i, 60, 200, 100);
+                std::vector<inference::Detection> d{det(x, 100, 100, 250)};
+                for (auto& e : g.update(d, (i + 1) * kStep)) all.push_back(std::move(e));
+            }
+            const auto c = countFrag(all);
+            CHECK(c.started == 1 && g.settleStats().merged == 2,
+                  "13d: settle >= dwell still merges (started=%d merged=%lld)", c.started, g.settleStats().merged);
+        }
+        // 13e: 떠나는 동안 YOLO 가 dog → cat 으로 흔들림 → 보류 ENDED 의 클래스는 체류 중 클래스(dog)
+        {
+            graph::SpatioTemporalGraph g(kW, kH, p2d());
+            std::vector<std::pair<int, Event>> all;
+            for (int i = 0; i < 60; ++i) {
+                std::vector<inference::Detection> d;
+                if (i < 45) d.push_back(det(walkX(i, 30, 100, 1000), 100, 100, 250, i >= 33 ? 15 : kDog));
+                for (auto& e : g.update(d, (i + 1) * kStep)) all.emplace_back(i, std::move(e));
+            }
+            const Event* en = firstLoiter(all, graph::LoiterPhase::Ended);
+            CHECK(en && en->class_id == kDog, "13e: held ENDED class = class while staying (%d, want %d)",
+                  en ? en->class_id : -1, kDog);
+        }
+        // 13f: 보류가 시간 초과로 닫힌 뒤 같은 자리에 다시 정착 → 새 episode (이어 붙이지 않음)
+        {
+            auto p = p2d();
+            p.settle_sec = 0.5f;
+            graph::SpatioTemporalGraph g(kW, kH, p);
+            std::vector<std::pair<int, Event>> all;
+            for (int i = 0; i < 200; ++i) {
+                // 원을 두 바퀴(θ≈4π, 프레임 155) 돈 뒤 출발점(θ=0)에 멈춘다
+                const cv::Rect r = i < 156 ? circleBox(i, 30) : circleBox(0, 30);
+                std::vector<inference::Detection> d{det(r.x, r.y, r.width, r.height)};
+                for (auto& e : g.update(d, (i + 1) * kStep)) all.emplace_back(i, std::move(e));
+            }
+            const Event* s1 = firstLoiter(all, graph::LoiterPhase::Started, nullptr, 1);
+            const Event* s2 = firstLoiter(all, graph::LoiterPhase::Started, nullptr, 2);
+            CHECK(s1 && s2 && std::get<graph::LoiteringData>(s1->payload).episode_seq !=
+                                  std::get<graph::LoiteringData>(s2->payload).episode_seq &&
+                      g.settleStats().ended_expired == 1 && g.settleStats().merged == 0,
+                  "13f: after expiry the same spot starts a new episode (expired=%lld merged=%lld)",
+                  g.settleStats().ended_expired, g.settleStats().merged);
+        }
+        // 13g (S2): 조금씩 옮겨 가는 연쇄 — 1차(최초 자리에서 100 px)는 이어 붙이고, 2차(최초 자리에서 200 px,
+        //            직전 자리에서는 100 px)는 다른 자리 → ENDED + 새 Started. 직전 자리 기준이면 또 이어 붙었다.
+        {
+            graph::SpatioTemporalGraph g(kW, kH, p2d());
+            std::vector<Event> all;
+            for (int i = 0; i < 140; ++i) {
+                const int x = i < 80 ? walkX(i, 30, 100, 200) : walkX(i, 80, 200, 300);
+                std::vector<inference::Detection> d{det(x, 100, 100, 250)};
+                for (auto& e : g.update(d, (i + 1) * kStep)) all.push_back(std::move(e));
+            }
+            const auto c = countFrag(all);
+            const auto& st = g.settleStats();
+            CHECK(st.merged == 1 && st.ended_elsewhere == 1 && c.started == 2,
+                  "13g: chain stops at 2x radius from the first anchor (merged=%lld elsewhere=%lld started=%d)",
+                  st.merged, st.ended_elsewhere, c.started);
+        }
+        // 13h (S3): 3D 모드에서 정착 자리 가까운 경계로 나감 — 2D 거리 0.117W < 0.15W 여도 ExitedFrame Transit
+        {
+            graph::SpatioTemporalGraph g(kW, kH, p2d());   // F1 켬(기본)
+            int exited = 0;
+            for (int i = 0; i < 50; ++i) {
+                std::vector<inference::Detection> d;
+                if (i <= 37) {
+                    const int x = walkX(i, 30, 150, 0);
+                    d.push_back(detP(x, 100, 100, 250, -0.3f * (150 - x) / 150.0f, 0.0f, 0.4f));
+                }
+                for (auto& e : g.update(d, (i + 1) * kStep))
+                    if (e.type == EventType::Transit &&
+                        std::get<graph::TransitData>(e.payload).end == graph::TransitEnd::ExitedFrame) ++exited;
+            }
+            CHECK(exited == 1, "13h: ExitedFrame exempt from the 2D distance rule (exited=%d)", exited);
+        }
+    }
+
 }  // namespace
 
 int main() {
@@ -979,6 +1196,7 @@ int main() {
     testClassGate();
     testGroupNms();
     testFragmentation();
+    testFragmentationReview();
 #ifdef USE_GRPC
     testMapper();
 #else

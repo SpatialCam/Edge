@@ -445,6 +445,7 @@ namespace edge::graph {
             std::shared_ptr<const std::vector<SceneObject>> last_scene;
             // 마지막 "반경 내" 관측의 장면·정체성 — F2 의 보류 Ended 가 그 시점 값을 싣는다
             std::shared_ptr<const std::vector<SceneObject>> inside_scene;
+            int inside_class_id = -1;
             std::string inside_profile_id;
             bool inside_profile_known = false;
             std::optional<PendingEnd> pending;    // F2 보류 Ended (트랙당 최대 1개)

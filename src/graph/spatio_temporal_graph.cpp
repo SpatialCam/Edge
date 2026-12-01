@@ -260,7 +260,11 @@ namespace edge::graph {
         }
         // 시간순(마지막 관측) — unordered_map 순회 순서를 서버에 흘리지 않는다
         std::sort(out.begin(), out.end(),
-                  [](const Event& a, const Event& b) { return a.timestamp_ns < b.timestamp_ns; });
+                  [](const Event& a, const Event& b) {
+                          // 같은 시각이면 track_id 로 — unordered_map 순회 순서를 서버에 흘리지 않는다
+                          return a.timestamp_ns != b.timestamp_ns ? a.timestamp_ns < b.timestamp_ns
+                                                                  : a.track_id < b.track_id;
+                      });
         state_.clear();
         tracker_.clear();
         return out;
@@ -508,7 +512,11 @@ namespace edge::graph {
                 }
             }
             std::sort(expired.begin(), expired.end(),
-                      [](const Event& a, const Event& b) { return a.timestamp_ns < b.timestamp_ns; });
+                      [](const Event& a, const Event& b) {
+                          // 같은 시각이면 track_id 로 — unordered_map 순회 순서를 서버에 흘리지 않는다
+                          return a.timestamp_ns != b.timestamp_ns ? a.timestamp_ns < b.timestamp_ns
+                                                                  : a.track_id < b.track_id;
+                      });
             for (auto& e : expired) out.push_back(std::move(e));
         }
 
@@ -550,6 +558,8 @@ namespace edge::graph {
                     // 보류 Ended 에는 마지막 반경 내 관측 시점의 정체성·장면 (시각·박스와 같은 프레임)
                     ss.pending->ended.profile_id = ss.inside_profile_id;
                     ss.pending->ended.profile_known = ss.inside_profile_known;
+                    // 클래스도 같은 시점 값 (떠나는 동안 YOLO 가 cat↔dog 로 흔들려도 체류 중 클래스로)
+                    if (ss.inside_class_id >= 0) ss.pending->ended.class_id = ss.inside_class_id;
                     ss.pending->ended.present = companions(ss.inside_scene, id);
                 }
             }
@@ -581,6 +591,7 @@ namespace edge::graph {
             // 이번 관측이 구간 반경 안이었다면 "마지막 반경 내 관측" 의 장면·정체성 갱신 (F2 보류 Ended 용)
             if (ss.seg && ss.seg->last_inside_ns == ts_ns) {
                 ss.inside_scene = scene;
+                ss.inside_class_id = trk.class_id;
                 ss.inside_profile_id = ident.profile_id;
                 ss.inside_profile_known = ident.known;
             }

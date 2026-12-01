@@ -30,6 +30,7 @@ stub 은 시작할 때 <repo>/proto/edge_event.proto 에서 임시 폴더로 생
 import argparse
 import atexit
 import collections
+import csv
 import datetime as dt
 import importlib
 import pathlib
@@ -176,9 +177,10 @@ class Service(pb_grpc.EdgeEventServiceServicer):
             return ["", "", ""] if p is None else [f"{p.x:.4f}", f"{p.y:.4f}", f"{p.z:.4f}"]
         row = [r.event_id, str(r.wall_time_unix_ms), pb.EventType.Name(r.type).replace("EVENT_TYPE_", ""), phase,
                episode, dwell, str(r.track_id), str(r.class_id), r.profile_id, tend, *xyz(f), *xyz(t), *xyz(a),
-               str(m3), r.semantic_tag.replace('"', "'")]
+               str(m3), r.semantic_tag]
         with lock:
-            self.events_csv.write(",".join(f'"{c}"' for c in row) + "\n")
+            # csv 모듈이 쉼표·따옴표·줄바꿈을 표준 방식으로 감싼다 (태그 안의 " 도 그대로 보존)
+            csv.writer(self.events_csv, lineterminator="\n").writerow(row)
             self.events_csv.flush()
 
     def StreamVideoClip(self, request_iterator, context):
