@@ -25,4 +25,10 @@ namespace edge::transmit {
         return grpc::CreateCustomChannel(server_address, grpc::SslCredentials(ssl), args);
     }
 
+    void applyDeviceAuth(grpc::ClientContext& ctx, const DeviceCredential& credential) {
+        if (!credential.enabled()) return;
+        ctx.AddMetadata(kCameraIdMetadataKey, credential.camera_id);
+        ctx.AddMetadata(kDeviceSecretMetadataKey, credential.secret);
+    }
+
 }

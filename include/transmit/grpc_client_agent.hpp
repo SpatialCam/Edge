@@ -41,6 +41,8 @@ namespace edge::transmit {
             std::chrono::milliseconds reconnect_backoff_max{1000};
             // 채널 보안(TLS/평문, CA). 값은 main 이 prepareTransmitSecurity 결과로 채운다.
             ChannelSecurity security;
+            // 기기 인증 metadata. 꺼져 있으면(비밀번호 없음) 붙이지 않는다 — 평문 목 서버용.
+            DeviceCredential credential;
         };
 
         explicit GrpcClientAgent(Params params);

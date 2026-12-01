@@ -86,6 +86,7 @@ namespace edge::transmit {
 
         grpc::ClientContext ctx;
         ctx.set_deadline(std::chrono::system_clock::now() + impl_->params.stream_timeout);
+        applyDeviceAuth(ctx, impl_->params.credential);
         {
             std::lock_guard<std::mutex> lk(impl_->cm);
             if (impl_->cancelled) {

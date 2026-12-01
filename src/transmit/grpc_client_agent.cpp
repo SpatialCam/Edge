@@ -61,6 +61,7 @@ namespace edge::transmit {
         grpc::ClientContext ctx;
         // deadline: 서버가 응답 없이 매달릴 때 워커가 무한 대기하지 않게.
         ctx.set_deadline(std::chrono::system_clock::now() + impl_->params.rpc_timeout);
+        applyDeviceAuth(ctx, impl_->params.credential);
 
         pb::Ack ack;
         const grpc::Status status = impl_->stub->SendMetadata(&ctx, dto, &ack);

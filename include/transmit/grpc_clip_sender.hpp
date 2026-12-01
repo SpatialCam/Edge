@@ -33,6 +33,7 @@ namespace edge::transmit {
             std::chrono::milliseconds reconnect_backoff_max{1000};
             std::size_t chunk_bytes = 64 * 1024;
             ChannelSecurity security;     // GrpcClientAgent 와 같은 값
+            DeviceCredential credential;  // 〃
         };
 
         explicit GrpcClipSender(Params p);

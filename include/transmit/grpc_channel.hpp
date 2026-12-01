@@ -3,6 +3,7 @@
 #include "transmit/transmit_security.hpp"
 
 #include <grpcpp/channel.h>
+#include <grpcpp/client_context.h>
 
 #include <chrono>
 #include <memory>
@@ -25,5 +26,13 @@ namespace edge::transmit {
     std::shared_ptr<grpc::Channel> makeEdgeChannel(const std::string& server_address,
                                                    std::chrono::milliseconds reconnect_backoff_max,
                                                    const ChannelSecurity& security);
+
+    /**
+     * 기기 인증 metadata 를 호출에 붙인다 (x-camera-id, x-device-secret). credential 이 꺼져 있으면 아무것도 안 함.
+     * 모든 엣지 RPC 는 stub 호출 전에 이 함수를 거친다 — 붙이는 곳을 한 군데로 두어 빠뜨림을 막는다
+     * (빠뜨리면 서버 interceptor 가 UNAUTHENTICATED 로 거부하므로 시험에서 바로 드러난다).
+     * 값 검증(0x21–0x7E)은 시작 시 prepareTransmitSecurity 가 끝냈다.
+     */
+    void applyDeviceAuth(grpc::ClientContext& ctx, const DeviceCredential& credential);
 
 }
