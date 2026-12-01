@@ -10,6 +10,7 @@
 #include "inference/inference_pipeline.hpp"
 #include "inference/depth_inference_pipeline.hpp"
 #include "inference/detection.hpp"
+#include "spatial/depth_map_query.hpp"
 #include "spatial/depth_sampler.hpp"
 #include "graph/spatio_temporal_graph.hpp"
 #include "identity/gallery_file.hpp"
@@ -282,6 +283,20 @@ int main() {
         overridden += override_if_set(graph_params.loiter_leave_sec,     g.loiter_leave_sec);
         overridden += override_if_set(graph_params.loiter_merge_sec,     g.loiter_merge_sec);
         overridden += override_if_set(graph_params.move_require_2d,      g.move_require_2d);
+        overridden += override_if_set(graph_params.place.enabled,        g.place_enabled);
+        overridden += override_if_set(graph_params.place.tau_front,      g.place_tau_front);
+        overridden += override_if_set(graph_params.place.tau_behind,     g.place_tau_behind);
+        overridden += override_if_set(graph_params.place.min_conf,       g.place_min_conf);
+        overridden += override_if_set(graph_params.place.persist_sec,    g.place_persist_sec);
+        if (g.place_classes) {   // 목록만 바꾼다: 기본 표에 있는 id 는 그 허용 관계, 없는 id 는 위·앞 둘 다
+            const auto defaults = graph_params.place.classes;
+            graph_params.place.classes.clear();
+            for (const int c : *g.place_classes) {
+                const auto it = defaults.find(c);
+                graph_params.place.classes[c] = it != defaults.end() ? it->second : 3;
+            }
+            ++overridden;
+        }
         overridden += override_if_set(graph_params.loiter_radius_rel,    g.loiter_radius_rel);
         overridden += override_if_set(graph_params.transit_dist_rel,     g.transit_dist_rel);
         overridden += override_if_set(graph_params.transit_dist_ratio,   g.transit_dist_ratio);
@@ -808,7 +823,13 @@ int main() {
                     spdlog::warn("graph: frame is {}x{} but configured {}x{} -> 2D radius/transit/border use the "
                                  "configured size", best->frame.cols, best->frame.rows, cfg.width, cfg.height);
             }
-            auto events = stgraph.update(best->detections, best->timestamp_ns, best->frame);
+            // 가구 기준 위치의 같은 프레임 깊이 비교용 질의. depth 와 짝지어진 프레임만(stale 이면 없음 → 앞 판정 보류).
+            std::optional<spatial::DepthMapQuery> depth_query;
+            if (!best->depth_map.empty())
+                depth_query.emplace(best->depth_map, best->depth_scale, best->depth_pad_x, best->depth_pad_y,
+                                    depth_params);
+            auto events = stgraph.update(best->detections, best->timestamp_ns, best->frame,
+                                         depth_query ? &*depth_query : nullptr);
             // 클립 대상 이벤트에만 대표 프레임(클립 해상도로 축소, 별도 버퍼)을 싣는다. 이벤트는 희소해
             // 축소 비용(수 ms)이 depth 페이스에 영향 없고, event_queue 에 원본 해상도 프레임을 쌓지 않는다.
             const bool clip_frames = clip_recorder && clip_live.load();

@@ -2,7 +2,9 @@
 
 #include "graph/i_profile_gallery.hpp"
 #include "graph/i_reid_extractor.hpp"
+#include "graph/i_depth_query.hpp"
 #include "graph/object_tracker.hpp"
+#include "graph/place.hpp"
 #include "inference/detection.hpp"
 
 #include <opencv2/core/types.hpp>
@@ -108,6 +110,11 @@ namespace edge::graph {
         // 0 = 모름: 프레임 없이 닫힌 이벤트(endObservation 의 관측 단절 Ended).
         int frame_width = 0;
         int frame_height = 0;
+
+        // 주체의 가구 기준 위치 (EventDTO.places, 0~max_per_event 개). 타입별 시점(Proto 주석과 같음):
+        //  Loitering STARTED = 정착 판정 시점 1 s 다수결 / ENDED = 체류 구간 다수결(마지막 반경 내까지) /
+        //  Fall = 넘어지기 직전 1 s 다수결 / Transit Settled = 도착 정착점 1 s 다수결 / ExitedFrame·Unknown = 비움.
+        std::vector<PlaceObject> places;
 
         // 장면 동반 대상 (주체 제외, REQ-03 "누구와 함께 있을 때"). graph 가 채운다:
         //  - 관측 중 판정(Fall / Transit Settled / Loitering Started·떠남 Ended) = 판정 프레임 스냅샷
@@ -309,6 +316,8 @@ namespace edge::graph {
             float group_nms_iou = 0.7f;
 
             ReIdPolicy reid{};
+            // 가구 기준 위치 (EventDTO.places). place.hpp 의 PlaceParams — 대상 클래스·판정 임계·안정화.
+            PlaceParams place{};
         };
 
         /**
@@ -331,7 +340,8 @@ namespace edge::graph {
          */
         std::vector<Event> update(std::vector<inference::Detection>& dets,
                                   std::uint64_t ts_ns,
-                                  const cv::Mat& frame = cv::Mat());
+                                  const cv::Mat& frame = cv::Mat(),
+                                  const IDepthQuery* depth = nullptr);
 
         /**
          * 관측 단절: 입력이 끊겼거나(재시작 전) 종료할 때. update() 가 더 오지 않으면 트랙이 소멸하지
@@ -408,6 +418,7 @@ namespace edge::graph {
             // 정착 구간에서 반경 밖으로 처음 나간 시각. 반경 안으로 돌아오면 해제.
             // 비어 있음 = 반경 안. loiter_leave_sec 이상 지속되면 구간 종료.
             std::optional<std::uint64_t> outside_since_ns;
+            PlaceTally place_tally;               // 반경 내 관측마다 가구 관계 누계 → Ended 의 체류 구간 다수결
 
             static Segment begin(const cv::Point2f& c, std::uint64_t ts_ns);
             void add(const std::optional<spatial::Point3D>& s3);
@@ -425,6 +436,7 @@ namespace edge::graph {
             std::uint64_t episode_seq = 0;
             std::uint64_t since_ns = 0;   // episode 시작 (이어 붙이면 새 구간이 물려받는다)
             std::uint64_t opened_ns = 0;  // 떠남 확정 시각 (보류 시간 기준)
+            PlaceTally place_tally;       // 이어 붙이면 새 구간이 물려받는다
         };
 
         struct SettleState {                      // Loitering / Transit
@@ -463,6 +475,7 @@ namespace edge::graph {
         struct EventState {
             SettleState settle;
             FallState fall;
+            PlaceHistory place;                   // 최근 가구 관계 판정 (시점별 1 s 다수결)
         };
 
         // checkSettle 결과: 같은 프레임에 두 후보가 날 수 있어 둘 다 반환
@@ -529,6 +542,14 @@ namespace edge::graph {
         std::uint64_t loiter_merge_ns_;
         bool move_require_2d_;
         mutable SettleStats settle_stats_;   // makeTransit(const) 도 센다
+        // 가구 기준 위치
+        PlaceCache place_cache_;
+        const IDepthQuery* depth_query_ = nullptr;   // update() 동안만 유효
+        std::uint64_t place_majority_ns_;
+        // 이번 프레임 주체 1개의 관계 판정 (debug 로그 포함)
+        std::vector<PlaceVote> judgeSubject(const Track& trk, std::uint64_t ts_ns);
+        std::vector<PlaceObject> placesAt(const PlaceHistory& h, std::uint64_t ts_ns, bool include_now) const;
+        std::vector<PlaceObject> placesOf(const PlaceTally& t) const;
         std::uint64_t next_episode_seq_ = 1;
         float loiter_radius_rel_;
         float transit_dist_rel_;

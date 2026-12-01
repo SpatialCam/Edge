@@ -112,6 +112,7 @@ list(APPEND EDGE_SOURCES
 list(APPEND EDGE_SOURCES
     src/graph/object_tracker.cpp
     src/graph/spatio_temporal_graph.cpp
+    src/graph/place.cpp
     # identity 모듈 (정체성 갤러리 — CUDA 무관)
     src/identity/in_memory_profile_gallery.cpp
     src/identity/gallery_file.cpp
@@ -165,6 +166,7 @@ if(USE_CUDA)
          src/inference/trt_depth_engine.cpp
          src/inference/depth_inference_pipeline.cpp
          src/spatial/depth_sampler.cpp
+         src/spatial/depth_map_query.cpp
          src/spatial/pinhole_projector.cpp
          # Re-ID (REQ-02): crop 전처리 + TRT 엔진 + graph 용 Adapter
          src/preprocess/cuda/cuda_crop_preprocessor.cpp
@@ -229,6 +231,7 @@ add_executable(scene_check
     tools/scene_check/scene_check.cpp
     src/graph/object_tracker.cpp
     src/graph/spatio_temporal_graph.cpp
+    src/graph/place.cpp
 )
 target_include_directories(scene_check PRIVATE include ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(scene_check PRIVATE ${OpenCV_LIBS} spdlog::spdlog)
@@ -263,6 +266,7 @@ add_executable(transmit_auth_check
     src/clip/clip_uploader.cpp
     src/graph/object_tracker.cpp
     src/graph/spatio_temporal_graph.cpp
+    src/graph/place.cpp
 )
 target_include_directories(transmit_auth_check PRIVATE include ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(transmit_auth_check PRIVATE ${OpenCV_LIBS} spdlog::spdlog ${EDGE_CRYPTO_LIBS} pthread)

@@ -153,6 +153,19 @@ namespace edge::transmit {
             p->set_profile_known(o.profile_known);
         }
 
+        // 가구 기준 위치 (주체 기준, graph 가 타입별 시점·상한 적용). 비면 필드 없음 = 구 엣지와 같은 wire.
+        for (const auto& pl : ev.places) {
+            auto* p = out.add_places();
+            p->set_class_id(pl.class_id);
+            auto* b = p->mutable_box();
+            b->set_x(pl.box.x);
+            b->set_y(pl.box.y);
+            b->set_width(pl.box.width);
+            b->set_height(pl.box.height);
+            p->set_relation(pl.relation == graph::PlaceRelation::On ? edge::event::v1::PLACE_RELATION_ON
+                                                                   : edge::event::v1::PLACE_RELATION_IN_FRONT);
+        }
+
         std::visit(PayloadVisitor{out, ev, stamp}, ev.payload);
     }
 
