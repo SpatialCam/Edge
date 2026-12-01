@@ -49,6 +49,8 @@ namespace edge::transmit {
     }
 
     bool statusImpliesAuthenticated(int code) {
+        // PERMISSION_DENIED 는 서버 계약상 "인증 뒤 본문 camera_id 불일치" 전용이지만, nginx HTTP 403(deny·WAF)도
+        // 같은 코드로 매핑된다 → 그 경우엔 인증 전인데도 true. 정책은 유지하고 한계로 기록한다(헤더 주석 참고).
         switch (static_cast<GrpcStatusCode>(code)) {
         case GrpcStatusCode::Ok:
         case GrpcStatusCode::PermissionDenied:

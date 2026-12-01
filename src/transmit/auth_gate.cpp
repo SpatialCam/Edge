@@ -42,6 +42,9 @@ namespace edge::transmit {
         return r;
     }
 
+    // 알려진 한계(기록만): 결과는 RPC 가 끝난 순서로 들어온다. 보류 전에 출발한 요청의 늦은 accept 가 방금 걸린
+    // 보류를 풀 수 있고(반대로 늦은 reject 가 막 풀린 게이트를 다시 걸 수도 있다). 둘 다 다음 회차 결과로 바로잡히므로
+    // 요청 시작 시각 비교(세대 번호)까지는 두지 않는다.
     AuthGate::AcceptInfo AuthGate::accept(Clock::time_point now) {
         std::lock_guard<std::mutex> lk(m_);
         AcceptInfo a;

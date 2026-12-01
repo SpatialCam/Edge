@@ -76,7 +76,10 @@ namespace edge::transmit {
         bool parseCertificateBlock(const std::string& block) {
             BIO* bio = BIO_new_mem_buf(block.data(), static_cast<int>(block.size()));
             if (!bio) return false;
-            X509* x = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+            // 암호 콜백을 막는다: 암호화 표시(Proc-Type: 4,ENCRYPTED)가 붙은 블록이면 OpenSSL 기본 콜백이 터미널에서
+            // 암호를 묻느라 시작이 멈출 수 있다 → 암호 없음(0)을 돌려 그 블록을 파싱 실패로 처리.
+            pem_password_cb* no_password = [](char*, int, int, void*) -> int { return 0; };
+            X509* x = PEM_read_bio_X509(bio, nullptr, no_password, nullptr);
             const bool ok = x != nullptr;
             if (x) X509_free(x);
             BIO_free(bio);
@@ -169,7 +172,9 @@ namespace edge::transmit {
     SecretLoadResult loadDeviceSecret(const std::string& path) {
         SecretLoadResult r;
         // open → fstat(같은 fd): 검사한 파일과 읽는 파일이 같다(stat 후 교체되는 경합 없음).
-        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        // O_NONBLOCK: 경로가 FIFO 면 쓰는 쪽을 기다리며 시작이 멈추지 않게(열고 나서 fstat 이 일반 파일 아님으로 거부).
+        // O_NOCTTY: 터미널 장치 경로여도 제어 터미널로 잡지 않게. 일반 파일 읽기에는 영향 없음.
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
         if (fd < 0) {
             r.error = "device secret file " + path + ": " + errnoText(errno);
             return r;

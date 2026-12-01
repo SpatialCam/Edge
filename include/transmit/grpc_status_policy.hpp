@@ -50,6 +50,9 @@ namespace edge::transmit {
     // 이 상태가 서버 인증(interceptor)을 통과한 뒤에만 나올 수 있는가: OK, PERMISSION_DENIED(본문 camera_id 불일치),
     // INVALID_ARGUMENT(형식 위반). 인증 보류 해제는 이 경우에만 — UNKNOWN/INTERNAL/UNIMPLEMENTED 는 nginx 가
     // 인증 전에 만들 수 있다(HTTP 500/400/404 매핑).
+    // 알려진 한계(정책 유지, 기록): nginx 의 HTTP 403(deny 규칙·WAF)도 gRPC 매핑상 PERMISSION_DENIED 가 되므로,
+    // 그런 프록시 거부는 인증 전인데도 보류를 풀 수 있다. 영향은 보류가 일찍 끝나 거부될 요청이 몇 번 더 나가는 정도
+    // (레코드 처리는 어차피 Permanent). 배포 전 시스템 테스트(run_probe_scenarios S8)에서 403 경로를 확인한다.
     bool statusImpliesAuthenticated(int code);
 
     // 서버 오류 메시지를 로그에 넣기 전에 다듬는다: 제어문자(개행 등)는 '?' 로, 길이는 max_len 바이트로 자르고 "..."

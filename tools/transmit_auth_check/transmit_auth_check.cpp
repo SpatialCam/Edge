@@ -51,7 +51,11 @@
 #include <thread>
 #include <vector>
 
+#include <csignal>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace edge;
@@ -86,6 +90,73 @@ namespace {
     }
 
     bool contains(const std::string& s, const std::string& needle) { return s.find(needle) != std::string::npos; }
+
+    // fn 을 자식 프로세스에서 돌린다: fn 이 true → 0, false → 1, limit 안에 안 끝나면 kill 후 -1.
+    // "멈추지 않아야 하는" 동작(FIFO open, 암호 프롬프트)이 회귀하면 시험이 매달리지 않고 실패하게.
+    template <class Fn>
+    int runInChild(Fn fn, std::chrono::milliseconds limit) {
+        std::fflush(stdout);
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            // 자기 프로세스 그룹으로: 자식이 터미널을 읽으려다 받는 SIGTTIN/SIGTTOU 는 프로세스 그룹 전체를 세운다
+            // — 같은 그룹이면 부모(이 시험)까지 멈춘다. 떼어 두면 자식만 멈추고 부모가 시간 초과로 실패를 보고한다.
+            ::setpgid(0, 0);
+            ::alarm(static_cast<unsigned>(limit.count() / 1000 + 5));   // 부모가 못 죽여도 끝나게
+            ::_exit(fn() ? 0 : 1);
+        }
+        if (pid < 0) return -2;
+        const auto end = std::chrono::steady_clock::now() + limit;
+        int st = 0;
+        while (std::chrono::steady_clock::now() < end) {
+            const pid_t w = ::waitpid(pid, &st, WNOHANG);
+            if (w == pid) return WIFEXITED(st) ? WEXITSTATUS(st) : -3;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, &st, 0);
+        return -1;
+    }
+
+    // runInChild 와 같지만 자식을 제어 터미널 없는 새 세션(setsid)에서 돌리고 stderr 를 err 로 모은다.
+    // OpenSSL 기본 암호 콜백은 터미널이 없으면 "Enter PEM pass phrase:" 를 stderr 에 찍고 실패한다 → 그 문구가
+    // 보이면 콜백이 불린 것(= 터미널이 있는 운영 환경이었다면 시작이 멈췄을 것)으로 판정할 수 있다.
+    template <class Fn>
+    int runInChildCaptureStderr(Fn fn, std::chrono::milliseconds limit, std::string& err) {
+        int pfd[2];
+        if (::pipe(pfd) != 0) return -2;
+        std::fflush(stdout);
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            ::close(pfd[0]);
+            ::setsid();
+            ::dup2(pfd[1], STDERR_FILENO);
+            ::alarm(static_cast<unsigned>(limit.count() / 1000 + 5));
+            ::_exit(fn() ? 0 : 1);
+        }
+        ::close(pfd[1]);
+        if (pid < 0) { ::close(pfd[0]); return -2; }
+        ::fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+        err.clear();
+        char buf[256];
+        const auto end = std::chrono::steady_clock::now() + limit;
+        int st = 0, rc = -1;
+        for (;;) {
+            ssize_t n;
+            while ((n = ::read(pfd[0], buf, sizeof(buf))) > 0) err.append(buf, static_cast<std::size_t>(n));
+            const pid_t w = ::waitpid(pid, &st, WNOHANG);
+            if (w == pid) { rc = WIFEXITED(st) ? WEXITSTATUS(st) : -3; break; }
+            if (std::chrono::steady_clock::now() >= end) {
+                ::kill(pid, SIGKILL);
+                ::waitpid(pid, &st, 0);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        ssize_t n;
+        while ((n = ::read(pfd[0], buf, sizeof(buf))) > 0) err.append(buf, static_cast<std::size_t>(n));
+        ::close(pfd[0]);
+        return rc;
+    }
 
     // 실제로 파싱되는 자체 서명 인증서 2개 (EC P-256, 시험 전용 — 유효기간은 파싱과 무관)
     const std::string kPem1 =
@@ -224,6 +295,17 @@ namespace {
         ::unlink(link.c_str());
         ::unlink(p.c_str());
 
+        // FIFO 경로: 쓰는 쪽이 없어도 open 에서 멈추지 않고(O_NONBLOCK) 일반 파일 아님으로 거부
+        const std::string fifo = path("secret_fifo");
+        ::unlink(fifo.c_str());
+        CHECK(::mkfifo(fifo.c_str(), 0600) == 0, "fifo created");
+        const int frc = runInChild([&] {
+            const auto fr = transmit::loadDeviceSecret(fifo);
+            return !fr.ok && contains(fr.error, "regular");
+        }, std::chrono::milliseconds(3000));
+        CHECK(frc == 0, "FIFO secret path -> refused without blocking (child rc=%d, -1 = hung)", frc);
+        ::unlink(fifo.c_str());
+
         // 소유자 규칙 (fstat 결과를 합성 — 다른 uid 파일은 root 없이 만들 수 없으므로)
         struct stat st {};
         st.st_mode = S_IFREG | 0600;
@@ -296,6 +378,29 @@ namespace {
               "broken + valid -> ok with warning (warn=%s)", r.warning.c_str());
         // gRPC 1.30 은 깨진 블록이 섞이면 묶음 전체를 거부한다(S10 실측) → 좋은 블록만 넘긴다
         CHECK(r.pem == kPem1, "only the parsable block is handed to gRPC");
+
+        // 암호화 표시가 붙은 블록: 암호 콜백이 막혀 있어 터미널 프롬프트 없이 파싱 실패 → 거부 (자식 + 시간 제한)
+        {
+            const std::string body = kPem1.substr(28, kPem1.size() - 28 - 26);   // BEGIN/END 줄 사이
+            const std::string enc = "-----BEGIN CERTIFICATE-----\nProc-Type: 4,ENCRYPTED\n"
+                                    "DEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n\n" +
+                                    body + "-----END CERTIFICATE-----\n";
+            writeFile(p, enc, 0644);
+            std::string err;
+            const int erc = runInChildCaptureStderr([&] {
+                const auto er = transmit::loadCaBundle(p);
+                return !er.ok && er.markers == 1 && er.certs == 0;
+            }, std::chrono::milliseconds(3000), err);
+            CHECK(erc == 0 && !contains(err, "pass phrase"),
+                  "encrypted PEM block -> not parsed, password callback never asks (rc=%d stderr='%s')", erc, err.c_str());
+            writeFile(p, enc + kPem2, 0644);
+            const int erc2 = runInChildCaptureStderr([&] {
+                const auto er = transmit::loadCaBundle(p);
+                return er.ok && er.certs == 1 && er.pem == kPem2;
+            }, std::chrono::milliseconds(3000), err);
+            CHECK(erc2 == 0 && !contains(err, "pass phrase"),
+                  "encrypted block skipped, the next one kept (rc=%d stderr='%s')", erc2, err.c_str());
+        }
 
         // 깨진 블록이 뒤에 섞임
         writeFile(p, kPem1 + kPemBroken + kPem2, 0644);
@@ -1003,7 +1108,10 @@ namespace {
                   es.calls.size());
             const bool ok = runUntil(f, [&] { return f.stats().sent == 1; }, std::chrono::milliseconds(1000));
             CHECK(ok && es.calls.size() == 1 && !gate.blocked(), "event worker sends after the hold and releases the gate");
-            CHECK(!u.step() || cs.calls == 2, "clip worker is free again");
+            // 스풀에 ev-1 이 남아 있으니 게이트가 풀렸다면 반드시 바로 보낸다 ("클립만 계속 보류" 회귀를 잡는다)
+            CHECK(u.step() && cs.calls == 2 && u.stats().sent == 1,
+                  "clip worker sends the held clip once the event side released the gate (calls=%d sent=%llu)",
+                  cs.calls.load(), static_cast<unsigned long long>(u.stats().sent));
             drain(f, q);
             spdlog::default_logger()->set_level(spdlog::level::warn);
         }
