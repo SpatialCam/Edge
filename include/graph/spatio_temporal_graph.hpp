@@ -237,7 +237,8 @@ namespace edge::graph {
             // 0 = 끔(기존 동작).
             float loiter_leave_sec = 1.0f;
             // F2 — episode 이어 붙이기 (같은 트랙). 떠남이 확정돼도 Ended 를 이 시간 동안 보류하고, 그 안에
-            // 같은 트랙이 원래 자리(2D anchor 에서 2D 반경 ×2 안)에 다시 정착하면 같은 episode_seq 를 이어 간다
+            // 같은 트랙이 원래 자리(episode 가 처음 열린 구간의 2D anchor 에서 2D 반경 ×2 안 — 이어 붙인 뒤에도
+            // 최초 자리 기준)에 다시 정착하면 같은 episode_seq 를 이어 간다
             // (새 Started 없음, Transit 없음). 보류가 끝나거나(시간 초과·다른 자리에 정착·트랙 소멸·관측 단절)
             // 닫히면 Ended 는 "마지막 반경 내 관측" 시각·박스·장면으로 나간다(떠남 확정 프레임이 아니라).
             // 영향: Ended 가 최대 이 시간 + loiter_leave 만큼 늦게 도착 → main 이 클립 링 window 를 그만큼 늘린다.
@@ -245,6 +246,7 @@ namespace edge::graph {
             float loiter_merge_sec = 10.0f;
             // F1 — 이동 판정에 2D 이동 필수. 3D 판정(평활 Z 포함)이 반경·Transit 거리를 넘어도, 화면상(2D 박스 중심)
             // 이동이 2D 반경(loiter_radius_ratio)·2D Transit 거리(transit_dist_ratio)를 넘지 않으면 이동이 아니다.
+            // 예외: Transit ExitedFrame(프레임 이탈)은 2D 거리 조건 면제 — 경계 접촉 + 소멸이 이동의 증거.
             // 이유: 상대 깊이 Z 가 정지한 사람에게서도 몇 초 단위로 흘러(실측-MX450 long.mp4: 정지 구간 Z 범위
             // p50 0.15 > 반경 0.10) "z 만 바뀐 떠남 → 즉시 재정착" 과 제자리 Transit 을 만들었다.
             // 알려진 한계: 카메라 축 방향으로만 움직이면(다가오기·멀어지기) 떠남·Transit 을 놓칠 수 있다
@@ -398,6 +400,9 @@ namespace edge::graph {
             bool settled = false;                 // dwell ≥ settle_sec 도달
             bool loiter_fired = false;            // 구간당 1회 (Started 발생 = episode 열림)
             std::uint64_t episode_seq = 0;        // loiter_fired 시 부여 → Ended 가 같은 값
+            // F2: episode 가 처음 열린 구간의 2D 기준점. 이어 붙인 구간도 물려받는다 → "원래 자리" 판정은 항상
+            // 최초 자리와 비교 (조금씩 옮겨 가며 이어 붙여 화면을 가로지르는 연쇄 merge 방지)
+            cv::Point2f episode_anchor{};
             std::uint64_t last_inside_ns = 0;     // 마지막 반경 내 관측 (Ended 의 총 체류 끝)
             cv::Rect last_inside_box{};           // 그 관측의 박스 (F2 의 보류 Ended 가 쓴다)
             // 정착 구간에서 반경 밖으로 처음 나간 시각. 반경 안으로 돌아오면 해제.
@@ -416,7 +421,7 @@ namespace edge::graph {
         // F2: 떠남이 확정됐지만 아직 내보내지 않은 Ended (loiter_merge 동안 재정착을 기다림).
         struct PendingEnd {
             Event ended;                  // 완성된 Ended (시각·박스·장면·정체성 = 마지막 반경 내 관측)
-            cv::Point2f anchor{};         // 그 episode 구간의 2D 기준점 — 재정착 "같은 자리" 판정
+            cv::Point2f anchor{};         // 그 episode 의 최초 2D 기준점(episode_anchor) — 재정착 "같은 자리" 판정
             std::uint64_t episode_seq = 0;
             std::uint64_t since_ns = 0;   // episode 시작 (이어 붙이면 새 구간이 물려받는다)
             std::uint64_t opened_ns = 0;  // 떠남 확정 시각 (보류 시간 기준)

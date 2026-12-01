@@ -651,8 +651,10 @@ namespace edge::graph {
                           dist, transit_dist_rel_);
             if (dist < transit_dist_rel_) return std::nullopt;
             // F1: 화면상 이동도 2D Transit 거리를 넘어야 한다 (z 만 흘러서 생긴 제자리 Transit 차단).
-            // 보고 좌표(from/to)는 그대로 3D.
-            if (move_require_2d_) {
+            // 보고 좌표(from/to)는 그대로 3D. 프레임 이탈(ExitedFrame)은 면제: 화면 경계에 닿고 트랙이 사라진 것
+            // 자체가 실제 이동의 증거이고, 정착 자리에서 가까운 경계로 나가면 2D 거리가 짧아도 진짜 이탈이다
+            // (F1 이전 3D 판정과 같게 — 회귀 방지).
+            if (move_require_2d_ && end != TransitEnd::ExitedFrame) {
                 const float ratio2d = dist2(a.px, b.px) / static_cast<float>(frame_width_);
                 if (ratio2d < transit_dist_ratio_) {
                     ++settle_stats_.transit_2d_rejected;
@@ -732,7 +734,7 @@ namespace edge::graph {
                 }
                 if (auto e = makeLoiterEnd(trk.track_id, trk.class_id, seg.last_inside_box, seg,
                                            seg.last_inside_ns)) {
-                    ss.pending = PendingEnd{std::move(*e), seg.anchor, seg.episode_seq, seg.since_ns, ts_ns};
+                    ss.pending = PendingEnd{std::move(*e), seg.episode_anchor, seg.episode_seq, seg.since_ns, ts_ns};
                     r.pending_opened = true;
                 }
             }
@@ -780,6 +782,7 @@ namespace edge::graph {
             // episode 는 arbitration 에 밀려 Started 가 안 나가도 열린다 → Ended 는 나간다.
             // 서버는 Started 없는 Ended 를 받을 수 있음(드묾: 같은 프레임 Fall/Transit).
             seg.episode_seq = next_episode_seq_++;
+            seg.episode_anchor = seg.anchor;
             LoiteringData d;
             d.phase = LoiterPhase::Started;
             d.episode_seq = seg.episode_seq;
@@ -809,6 +812,7 @@ namespace edge::graph {
             seg.loiter_fired = true;
             seg.episode_seq = p.episode_seq;
             seg.since_ns = p.since_ns;
+            seg.episode_anchor = p.anchor;   // 다음 떠남·재정착도 최초 자리와 비교
             spdlog::debug("graph: episode {} continues (re-settled {:.1f}px from its anchor, limit {:.1f}px)",
                           p.episode_seq, d, 2.0f * loiter_radius_px_);
             ss.pending.reset();

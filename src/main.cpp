@@ -809,7 +809,11 @@ int main() {
                 // 의 orig_width/height), 대표 프레임도 이 Mat 을 축소한 것 → 서버 crop 비율의 분모.
                 ev.frame_width = best->frame.cols;
                 ev.frame_height = best->frame.rows;
-                if (clip_frames && clipWanted(cfg.clip_event_types, ev.type))
+                // 대표 프레임은 이벤트 시각의 프레임일 때만. 늦게 판정된 이벤트(트랙 소멸 뒤 ENDED·ExitedFrame,
+                // F2 보류 ENDED)는 시각·박스가 지난 관측이라 지금 프레임은 주체가 없는 엉뚱한 그림 → 싣지 않는다
+                // (endObservation 과 같음). 서버는 keyframe 이 없으면 person crop·frame 벡터를 건너뛰고,
+                // 클립 자체는 이벤트 시각 기준 [ts-PRE, ts+POST] 로 정상 잘린다.
+                if (clip_frames && clipWanted(cfg.clip_event_types, ev.type) && ev.timestamp_ns == best->timestamp_ns)
                     ev.keyframe = clipKeyframe(best->frame, cfg.clip.width, cfg.clip.height);
                 event_queue.push(std::move(ev));
             }
