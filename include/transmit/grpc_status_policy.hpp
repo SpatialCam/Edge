@@ -24,6 +24,10 @@
 // error_page 가 grpc-status 14/8 을 헤더로 주는 것(Server deploy/nginx), 이것은 2차 방어.
 // 알려진 영향: 같은 클립이 진짜 INTERNAL 을 계속 받으면 그 클립이 backlog 의 가장 오래된 항목인 동안 매번 다시
 // 뽑혀(ClipSpool::next) 뒤의 backlog 클립을 막는다. 새 클립(fresh)은 먼저 나간다.
+// 메모리 항목(디스크 장애 중 받은 클립)이면 더 넓다: retry 뒤에도 memory 맨 앞에 남고 memory 는 디스크 backlog
+// 보다 먼저 뽑히므로, 그 클립 하나가 뒤의 메모리 클립과 디스크 backlog 전부를 막는다(fresh 만 나감). 디스크가
+// 되돌아와도 메모리 항목은 그대로 메모리에 있다. 범위는 memory_cap(16)·디스크 장애 + 진짜 INTERNAL 이 겹칠
+// 때뿐이라 정책은 유지하고, ClipUploader 의 Transient 요약 warn(transient_log_every)으로 드러나게 한다.
 
 #include "clip/i_clip_sender.hpp"
 #include "transmit/i_event_sender.hpp"

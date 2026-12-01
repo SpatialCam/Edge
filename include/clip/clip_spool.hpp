@@ -27,6 +27,10 @@ namespace edge::clip {
      * 전송 순서(next): 이번 실행에서 들어와 아직 실패한 적 없는 것(fresh) 중 **최신** → 메모리(디스크 장애 중
      * 받은 것) 오래된 순 → 디스크 backlog **오래된 순**. 장기 단절 복구 직후에도 새 이벤트 클립이 수백 MB
      * backlog 뒤에서 기다리지 않게(5 s 예산). 서버는 event_id 로 결합하므로 순서와 무관.
+     * 앞을 막는 경우(head-of-line): retry 된 항목은 자리를 지킨다 — 디스크 항목은 backlog 맨 앞(가장 오래된
+     * 것인 동안), 메모리 항목은 memory 맨 앞. 계속 Transient 인 클립 하나가 그 뒤를 막는다(메모리면 디스크
+     * backlog 까지). fresh 는 언제나 먼저 나간다. 클립 INTERNAL 을 Transient 로 보는 근거·영향은
+     * transmit/grpc_status_policy.hpp.
      *
      * 용량: pending 합 ≤ max_bytes, 그리고 파일시스템 여유 ≥ min_free_bytes. 넘으면 backlog 의 가장 오래된 것부터
      * 삭제(전송 중인 것은 제외). 클립은 best-effort — SRS 1시간 요구는 메타데이터(Redis) 대상.
