@@ -31,7 +31,8 @@ import statistics
 from datetime import datetime
 
 TS = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+)\]")
-G = re.compile(r"graph: trk=(\d+) (3D|2D) disp=([\d.]+) r=([\d.]+) Z=(-?[\d.]+) dwell=([\d.]+)s")
+G = re.compile(r"graph: trk=(\d+) (3D|2D) disp=([\d.]+) r=([\d.]+) Z=(-?[\d.]+) dwell=([\d.]+)s"
+               r"(?: d2=([\d.]+)/([\d.]+)px)?")
 TR = re.compile(r"graph: transit cand (3D|2D) dist=([\d.]+)W? \(thr ([\d.]+)W?\)")
 # F1 빌드: 3D 거리는 넘었지만 2D 미달로 기각된 후보는 바로 다음 줄에 이렇게 남는다 → 3D 발생 수에서 뺀다
 TR_REJ = re.compile(r"graph: transit cand rejected: 2D dist=")
@@ -69,7 +70,9 @@ def main():
                 continue
             if (m := G.search(line)):
                 rows[int(m.group(1))].append((t, m.group(2), float(m.group(3)), float(m.group(4)),
-                                              float(m.group(5)), float(m.group(6))))
+                                              float(m.group(5)), float(m.group(6)),
+                                              float(m.group(7)) if m.group(7) else None,
+                                              float(m.group(8)) if m.group(8) else None))
                 t_first = t_first or t
                 t_last = t
             elif (m := TR.search(line)):
@@ -93,23 +96,40 @@ def main():
     per_track_eps = {}
     dz_step, z_range, z_series = [], [], []   # z_series: 정지 구간별 [(t, z)]
     gaps = []   # 같은 트랙 연속 줄 간격 (graph 갱신 주기)
+    merges = 0
+    ended_by = collections.Counter()   # leave / track_lost / run_end
     for trk, rs in rows.items():
         n_eps = 0
         prev_dwell = None
+        prev_t = None
         fired = False
         last_inside_dwell = None
         seg = []
-        for i, (t, mode, disp, r, z, dwell) in enumerate(rs):
+        held = None   # 방금 닫힌 episode (F2 빌드: 이어 붙이면 되살림) — (ended_dwell 인덱스, 닫힌 시각)
+        for i, (t, mode, disp, r, z, dwell, d2, r2) in enumerate(rs):
             if i:
                 gaps.append((t - rs[i - 1][0]).total_seconds())
+            dt = (t - prev_t).total_seconds() if prev_t else 0.0
             new_seg = prev_dwell is not None and dwell < prev_dwell - 1e-6
+            # F2 이어 붙이기: 새 구간이 이전 episode 의 시작 시각을 물려받아 dwell 이 경과 시간보다 크게 뛴다
+            merged = (prev_dwell is not None and not new_seg and dwell > prev_dwell + dt + 0.5 and held is not None)
+            if merged:
+                ended_dwell.pop(held[0])
+                ended_by["leave"] -= 1
+                fired, held = True, None
+                merges += 1
             if new_seg:
                 if fired:
                     ended_dwell.append(last_inside_dwell)
+                    ended_by["leave"] += 1
+                    held = (len(ended_dwell) - 1, t)
                     if len(seg) >= 3:
                         z_series.append(seg)
+                else:
+                    held = held if held and (t - held[1]).total_seconds() < 15 else None
                 fired, last_inside_dwell, seg = False, None, []
-            inside = disp <= r
+            # 반경 안: F1 빌드는 3D 가 반경 밖이어도 2D 가 반경 안이면 안 (z 만 흐른 것)
+            inside = disp <= r or (mode == "3D" and d2 is not None and d2 <= r2)
             if inside:
                 last_inside_dwell = dwell
             if not fired and inside and dwell >= dwell_thr:
@@ -118,9 +138,11 @@ def main():
                 n_eps += 1
             if fired and mode == "3D" and inside:
                 seg.append((t, z))
-            prev_dwell = dwell
+            prev_dwell, prev_t = dwell, t
         if fired:
             ended_dwell.append(last_inside_dwell)
+            # 로그 끝 2 s 안에서 끝난 트랙 = 종료(endObservation), 아니면 트랙 소멸로 닫힘
+            ended_by["run_end" if (t_last - rs[-1][0]).total_seconds() < 2.0 else "track_lost"] += 1
             if len(seg) >= 3:
                 z_series.append(seg)
         per_track_eps[trk] = n_eps
@@ -144,7 +166,10 @@ def main():
     print(f"== {a.log}")
     print(f"  span {minutes:.2f} min (graph debug lines), tracks with lines: {len(rows)}, dwell threshold {dwell_thr}s")
     print(f"  graph update interval per track: p50 {q(gaps, .5)*1000:.0f} ms, p90 {q(gaps, .9)*1000:.0f} ms")
-    print(f"  loitering episodes: {episodes} ({episodes / minutes:.1f}/min)")
+    print(f"  loitering episodes: {episodes} ({episodes / minutes:.1f}/min), F2 merges detected: {merges}")
+    closed = sum(ended_by.values())
+    print(f"  episodes closed by: leave {ended_by['leave']}, track lost {ended_by['track_lost']} "
+          f"({100.0 * ended_by['track_lost'] / closed if closed else 0:.0f}%), run end {ended_by['run_end']}")
     top = sorted(per_track_eps.items(), key=lambda kv: -kv[1])[:5]
     print("  episodes per track (top): " + ", ".join(f"trk {k}={v}" for k, v in top))
     print(f"  ENDED dwell s: n={len(ended_dwell)} p10 {q(ended_dwell, .1):.1f} p50 {q(ended_dwell, .5):.1f} "

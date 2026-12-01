@@ -153,6 +153,11 @@ class Service(pb_grpc.EdgeEventServiceServicer):
             self.seen.add(request.event_id)
         count("SendMetadata:OK" + (":DUP" if dup else ""))
         log(f"SendMetadata     OK{' DUP' if dup else ''} id={request.event_id} camera={request.camera_id}")
+        if len(request.places):
+            rel = {1: "ON", 2: "IN_FRONT"}
+            log("                 places: " + ", ".join(
+                f"{p.class_id}:{rel.get(p.relation, p.relation)}@{p.box.x},{p.box.y},{p.box.width}x{p.box.height}"
+                for p in request.places))
         if self.events_csv and not dup:
             self.write_event(request)
         return pb.Ack(accepted=True)
