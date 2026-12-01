@@ -30,7 +30,8 @@
 //  14) 가구 기준 위치(EventDTO.places) / 15) 가구 위치 reviewer 후속
 //  16) 트랙 유지 시간(초): 1.5 s 끊김은 같은 트랙, 2.5 s 는 새 트랙 — 10 fps·30 fps 같은 결과
 //  17) 가구 위치 3·4차: 착석·앞 구간 분리(경계 0.9 포함), 반려동물 의자 좌석·식탁 윗면/뒤, PlaceCache key 재사용
-//      (부분 검출·해제 후 재검출·같은 트랙 재검출), 깊이 없는 프레임의 착석 기권, 의자 덮음 착석(깊이 없음·겹침 낮음)
+//      (부분 검출·해제 후 재검출·같은 트랙 재검출), 깊이 없는 프레임의 착석 기권, 의자 덮음 착석(깊이 없음·겹침 낮음),
+//      사람 ON 은 앉거나 눕는 가구만(식탁 뒤 사람 → 없음, 변기 → ON, 개는 식탁 위 ON)
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -1750,6 +1751,20 @@ namespace {
             CHECK(key0 > 0 && released && st.size() == 1 && st[0]->key == key0,
                   "17h: released, same track seen again -> re-confirmed, same key (released=%d n=%zu)", released,
                   st.size());
+        }
+        // 17i: 사람 ON 은 앉거나 눕는 가구만 — 식탁 뒤에 서서 아랫몸이 가려진 사람(겹침 0.5, 발끝이 식탁 아래끝보다 위,
+        //      깊이비 1.2)은 일반 ON 규칙에 걸리지만 식탁은 사람 ON 금지 → 관계 없음. 변기에 앉음 → ON. 개는 식탁 위 그대로 ON
+        {
+            FakeDepth dq;   // 깊이비 1.2
+            const auto table = det(300, 200, 400, 300, 60);   // 아래끝 500
+            const std::string behind = stayPlaces({table}, det(420, 50, 150, 300), &dq);   // 아래끝 350
+            CHECK(behind == "-", "17i: person behind the table (lower body hidden) -> not ON (%s)", behind.c_str());
+            const std::string toilet = stayPlaces({det(400, 300, 150, 200, 61)}, det(400, 200, 150, 280), &dq);
+            CHECK(toilet == "61:ON", "17i: person seated on the toilet -> ON (%s)", toilet.c_str());
+            FakeDepth one;
+            one.furn = [](const cv::Rect&) { return 1.0f; };
+            const std::string dog = stayPlaces({table}, det(420, 150, 100, 90, kDog), &one);
+            CHECK(dog == "60:ON", "17i: dog on the table is still ON (%s)", dog.c_str());
         }
         // 17f (nit 1): 의자를 치워 인정 해제 → 같은 자리에 다시 놓음(새 트랙) → 옛 key 를 잇고 1.5 s 뒤 다시 인정
         {

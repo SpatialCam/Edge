@@ -79,6 +79,12 @@ namespace edge::graph {
         //  반려동물(pet_classes)에만 적용한다 — 사람이 의자·벤치에 앉으면 발이 바닥이라 이 규칙으론 절대 ON 이 아니다.
         std::set<int> open_below_classes{60, 56, 13};
         std::set<int> pet_classes{15, 16};
+        // 사람(반려동물이 아닌 주체)에게 ON 을 낼 수 있는 가구 — 앉거나 눕는 가구만. 식탁·냉장고·오븐·싱크는 사람이
+        // "위" 에 있을 일이 없는데, 그 뒤에 서서 아랫몸이 가려지면 일반 ON 규칙(겹침·발끝·깊이비)에 걸려 "식탁 위" 로
+        // 나가는 경로가 있었다 → 그 가구는 사람에게 ON 금지(같은 프레임의 IN_FRONT 판정은 그대로). 반려동물은 무관.
+        // PLACE_CLASSES 와의 관계: PLACE_CLASSES 는 판정할 가구와 그 허용 관계(classes 표)를 정하고, 이 표는 그 위에서
+        // 사람 주체의 ON 만 한 번 더 거른다 — PLACE_CLASSES 로 새 class 를 넣어도 여기 없으면 사람에게는 앞만 나온다.
+        std::set<int> person_on_classes{57, 56, 59, 13, 61};
         float on_max_bottom_frac = 0.5f;                                   // 식탁 등 기본
         std::map<int, float> on_max_bottom_frac_by_class{{56, 0.75f}, {13, 0.75f}};   // 의자·벤치 좌석은 높이 50~65 %
         float pet_top_rise = 0.1f;        // 아래끝이 가구 윗변보다 가구 높이의 이만큼 위여도 됨 (식탁 윗변 = 먼 쪽 모서리)

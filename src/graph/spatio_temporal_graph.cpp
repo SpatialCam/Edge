@@ -181,6 +181,10 @@ namespace edge::graph {
                          "min_conf={} persist={}s majority={}s/{}",
                          pp.enabled, cls, pp.tau_front, pp.tau_behind, pp.min_conf, pp.persist_sec, pp.majority_sec,
                          pp.majority_ratio);
+            std::string pon;
+            for (const int c : pp.person_on_classes)
+                if (pp.classes.count(c) && (pp.classes.at(c) & 1)) pon += (pon.empty() ? "" : ",") + std::to_string(c);
+            spdlog::info("graph place: person ON only on [{}] (pets: any ON-allowed class)", pon);
             // 설정 sanity — 동작은 시키되 드러낸다
             if (pp.tau_front >= pp.tau_behind)
                 spdlog::warn("graph place: tau_front({}) >= tau_behind({}) -> IN_FRONT and behind overlap", pp.tau_front,

@@ -289,6 +289,10 @@ namespace edge::graph {
                 if (!on && cover_cand && j.foot_gap >= p.seat_cover_gap_min && (!has_z || j.zr >= p.tau_front))
                     on = true;
             }
+            if (!pet && !p.person_on_classes.count(cls)) {   // 사람에게 ON 을 내지 않는 가구 (식탁·가전 등)
+                on = false;
+                abstain = false;
+            }
             if (abstain && !on && abstain_on) abstain_on->push_back(e->key);
             // 판정 공백대(의도): 아래 어느 절에도 안 걸리면 관계 없음으로 둔다.
             //  - 발끝이 가구 아래끝 바로 위(0 < gap < foot_gap_on) + 깊이비 [tau_front, seat_zr_min): ON 의 발 조건도,
