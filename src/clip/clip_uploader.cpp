@@ -93,6 +93,7 @@ namespace edge::clip {
                 spdlog::info("clip upload: server reachable again (spool pending={})", spool_.stats().pending);
                 server_down_ = false;
             }
+            if (item->name == last_failed_name_) last_failed_name_.clear();
             // info: 클립은 이벤트당 1개(분당 수 건)라 로그 부담이 없고, lag = 이벤트 발생 → 서버 저장 ack
             // (실시간 경로의 T_clip 실측값. backlog 재전송분은 단절 시간만큼 크게 나온다).
             spdlog::info("clip upload: {} ok ({} KB, lag {:.2f}s)", item->event_id, item->payload.size() / 1024,
@@ -130,11 +131,7 @@ namespace edge::clip {
         case ClipOutcome::Transient:
             spool_.retry(*item);
             ++transient_;
-            if (!server_down_) {
-                spdlog::warn("clip upload: {} -> keeping clips, retry with backoff {}..{}ms",
-                             r.detail, p_.backoff_base.count(), p_.backoff_max.count());
-                server_down_ = true;
-            }
+            onTransient(*item, r.detail);
             waitFor(delay_);
             delay_ = std::min(delay_ * 2, p_.backoff_max);
             break;
@@ -154,6 +151,43 @@ namespace edge::clip {
             break;
         }
         return true;
+    }
+
+    void ClipUploader::onTransient(const ClipSpool::Item& item, const std::string& detail) {
+        const auto now = std::chrono::steady_clock::now();
+        // 같은 클립이 다시 실패했는데 그 사이 다른 클립은 성공했다(server_down_ 해제) = 그 클립만의 문제.
+        // 끊김으로 보지 않는다 → "keeping clips"/"reachable again" 이 클립마다 번갈아 찍히지 않게 (N4).
+        const bool same_clip_again = !server_down_ && item.name == last_failed_name_;
+        last_failed_name_ = item.name;
+
+        if (fail_window_count_ == 0) {   // 새 집계 창: 첫 실패는 위/아래 warn 으로 이미 보이므로 요약은 한 주기 뒤
+            fail_window_since_ = now;
+            summary_due_ = now + p_.transient_log_every;
+        }
+        ++fail_window_count_;
+        fail_window_detail_ = detail;
+        fail_window_name_ = item.name;
+
+        if (same_clip_again) {
+            spdlog::debug("clip upload: {} failed again ({}) -> kept, other clips still go", item.name, detail);
+        } else if (!server_down_) {
+            spdlog::warn("clip upload: {} -> keeping clips, retry with backoff {}..{}ms", detail,
+                         p_.backoff_base.count(), p_.backoff_max.count());
+            server_down_ = true;
+        } else {
+            spdlog::debug("clip upload: retry failed ({}), next in {}ms", detail, delay_.count());
+        }
+
+        // 요약: 실패가 이어지는 동안 transient_log_every 마다 한 번 (S2 — 침묵하는 무한 재시도 방지)
+        if (now >= summary_due_) {
+            spdlog::warn("clip upload: {} transient failure(s) in the last {}s (last: {}, clip {}) -> keeping clips "
+                         "(spool pending={}). Check the server / proxy if this persists",
+                         fail_window_count_,
+                         std::chrono::duration_cast<std::chrono::seconds>(now - fail_window_since_).count(),
+                         fail_window_detail_, fail_window_name_, spool_.stats().pending);
+            fail_window_count_ = 0;
+            summary_due_ = now + p_.transient_log_every;
+        }
     }
 
     void ClipUploader::run() {

@@ -21,6 +21,11 @@ namespace edge::clip {
      * 정책 (EventForwarder 와 같은 형태):
      *   Ok          → spool.done, backoff 리셋
      *   Transient   → spool.retry(보관), backoff 200 ms → ×2 → 10 s 상한
+     *                 (INTERNAL 포함 — 프록시 직접 오류 + RST_STREAM 경로, grpc_status_policy.hpp)
+     *                 로그: 끊김 첫 건 warn, 복구 info. 실패가 이어지면 transient_log_every 마다 warn 요약
+     *                 (건수·마지막 사유·클립) — 끊김 뒤 침묵하면 nginx 설정 실수가 조용한 무한 재시도가 된다.
+     *                 같은 클립만 실패하고 다른 클립은 나가는 경우(그 클립만 문제)는 끊김으로 보지 않는다:
+     *                 "keeping clips" ↔ "reachable again" 이 번갈아 찍히지 않게 그 클립의 재실패는 debug + 요약에만.
      *   Unsupported → spool.retry(보관), unsupported_retry(60 s) 간격 — 서버가 클립을 구현하면 자동 재개
      *   Permanent   → spool.dead
      *   Unauthorized → spool.retry(보관), auth 간격(30 s → ×2 → 10 min) 동안 전송 보류. 새 클립 notify 로
@@ -45,6 +50,8 @@ namespace edge::clip {
             std::chrono::milliseconds auth_retry_base{30000};   // auth_gate 가 없을 때만. 하한 AuthGate::kMinBase
             std::chrono::milliseconds auth_retry_max{600000};
             std::chrono::milliseconds auth_log_every{600000};
+            // Transient 실패가 이어질 때 warn 요약 주기 (건수·마지막 사유·클립)
+            std::chrono::milliseconds transient_log_every{600000};
         };
 
         struct Stats {
@@ -82,6 +89,12 @@ namespace edge::clip {
         bool woken_ = false;
         std::chrono::milliseconds delay_;
         bool server_down_ = false;   // 상태 전이 로그용
+        void onTransient(const ClipSpool::Item& item, const std::string& detail);
+        // Transient 로그 상태 (업로더 스레드 전용)
+        std::string last_failed_name_;        // 마지막으로 Transient 였던 클립 (그 클립이 성공하면 비움)
+        std::uint64_t fail_window_count_ = 0;  // 마지막 요약 이후 Transient 수
+        std::string fail_window_detail_, fail_window_name_;
+        std::chrono::steady_clock::time_point fail_window_since_{}, summary_due_{};
         // UNAUTHENTICATED 보류 상태 (이벤트 전송 워커와 공유 가능)
         using Clock = transmit::AuthGate::Clock;
         std::unique_ptr<transmit::AuthGate> own_gate_;
