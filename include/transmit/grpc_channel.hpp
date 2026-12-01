@@ -1,5 +1,7 @@
 #pragma once
 
+#include "transmit/transmit_security.hpp"
+
 #include <grpcpp/channel.h>
 
 #include <chrono>
@@ -15,9 +17,13 @@ namespace edge::transmit {
      * 시도 없이 즉시 UNAVAILABLE 이 되고, 서버가 돌아와도 채널이 다음 재연결 시각까지 모른다
      * (실측: 3 s 단절 → 복구 7 s 늦게 감지). 재시도 간격은 상위(EventForwarder/ClipUploader)가 정한다.
      *
-     * InsecureChannelCredentials: 1차는 평문(로컬 목 서버/사내망). 실배포 시 TLS 로 교체(보안 NFR).
+     * 보안: security.tls 면 SslCredentials(서버 인증서를 security.root_certs_pem 으로 검증, mTLS 아님).
+     * 운영은 서버 앞 nginx 가 TLS 를 종료한다. tls=false 는 로컬 목 서버/노트북 서버 전용 평문.
+     * 기기 인증은 채널이 아니라 호출마다 metadata 로 붙인다(applyDeviceAuth) — 평문 개발 모드에서도
+     * 같은 metadata 가 나가 서버 interceptor 를 시험할 수 있고, 비밀번호가 저장 레코드에 섞이지 않는다.
      */
     std::shared_ptr<grpc::Channel> makeEdgeChannel(const std::string& server_address,
-                                                   std::chrono::milliseconds reconnect_backoff_max);
+                                                   std::chrono::milliseconds reconnect_backoff_max,
+                                                   const ChannelSecurity& security);
 
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "transmit/i_event_sender.hpp"
+#include "transmit/transmit_security.hpp"
 
 #include <chrono>
 #include <memory>
@@ -38,6 +39,8 @@ namespace edge::transmit {
             // 채널이 다음 재연결 시각까지 모른다(실측: 3s 단절 → 복구 7s 늦게 감지).
             // 재시도 간격은 EventForwarder 가 정하므로 채널 쪽은 짧게 묶는다.
             std::chrono::milliseconds reconnect_backoff_max{1000};
+            // 채널 보안(TLS/평문, CA). 값은 main 이 prepareTransmitSecurity 결과로 채운다.
+            ChannelSecurity security;
         };
 
         explicit GrpcClientAgent(Params params);

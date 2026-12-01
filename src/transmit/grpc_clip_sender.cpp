@@ -35,15 +35,15 @@ namespace edge::transmit {
         bool cancelled = false;
 
         explicit Impl(Params p) : params(std::move(p)) {
-            channel = makeEdgeChannel(params.server_address, params.reconnect_backoff_max);
+            channel = makeEdgeChannel(params.server_address, params.reconnect_backoff_max, params.security);
             stub = pb::EdgeEventService::NewStub(channel);
         }
     };
 
     GrpcClipSender::GrpcClipSender(Params p) : impl_(std::make_unique<Impl>(std::move(p))) {
-        spdlog::info("GrpcClipSender ready (server={}, stream_timeout={}ms, chunk={}KB)",
-                     impl_->params.server_address, impl_->params.stream_timeout.count(),
-                     impl_->params.chunk_bytes / 1024);
+        spdlog::info("GrpcClipSender ready (server={}, tls={}, stream_timeout={}ms, chunk={}KB)",
+                     impl_->params.server_address, impl_->params.security.tls ? "on" : "OFF",
+                     impl_->params.stream_timeout.count(), impl_->params.chunk_bytes / 1024);
     }
 
     GrpcClipSender::~GrpcClipSender() = default;

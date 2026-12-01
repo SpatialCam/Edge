@@ -1,6 +1,7 @@
 #pragma once
 
 #include "clip/i_clip_sender.hpp"
+#include "transmit/transmit_security.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -31,6 +32,7 @@ namespace edge::transmit {
             std::chrono::milliseconds stream_timeout{10000};
             std::chrono::milliseconds reconnect_backoff_max{1000};
             std::size_t chunk_bytes = 64 * 1024;
+            ChannelSecurity security;     // GrpcClientAgent 와 같은 값
         };
 
         explicit GrpcClipSender(Params p);

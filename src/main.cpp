@@ -463,6 +463,7 @@ int main() {
     transmit::GrpcClientAgent::Params gp;
     if (!cfg.grpc_server_address.empty()) gp.server_address = cfg.grpc_server_address;
     if (xt.rpc_timeout_ms) gp.rpc_timeout = std::chrono::milliseconds(*xt.rpc_timeout_ms);
+    gp.security = sec.channel;
     transmit::GrpcClientAgent grpc_agent(std::move(gp));
 
     // 영속 저장소. nullptr = 메모리 보관만(프로세스 종료 시 소실).
@@ -517,6 +518,7 @@ int main() {
         transmit::GrpcClipSender::Params csp;
         if (!cfg.grpc_server_address.empty()) csp.server_address = cfg.grpc_server_address;
         if (ct.rpc_timeout_ms) csp.stream_timeout = std::chrono::milliseconds(*ct.rpc_timeout_ms);
+        csp.security = sec.channel;
         clip_sender = std::make_unique<transmit::GrpcClipSender>(std::move(csp));
 #else
         clip_sender = std::make_unique<clip::LoggingClipSender>();

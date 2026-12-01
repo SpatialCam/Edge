@@ -31,17 +31,17 @@ namespace edge::transmit {
         pb::EventDTO dto;
 
         explicit Impl(Params p) : params(std::move(p)) {
-            // 채널 설정(재연결 backoff, 평문 credentials)은 클립 sender 와 공용 helper 에서
-            channel = makeEdgeChannel(params.server_address, params.reconnect_backoff_max);
+            // 채널 설정(재연결 backoff, TLS/평문 credentials)은 클립 sender 와 공용 helper 에서
+            channel = makeEdgeChannel(params.server_address, params.reconnect_backoff_max, params.security);
             stub = pb::EdgeEventService::NewStub(channel);
         }
     };
 
     GrpcClientAgent::GrpcClientAgent(Params params)
         : impl_(std::make_unique<Impl>(std::move(params))) {
-        spdlog::info("GrpcClientAgent ready (server={}, timeout={}ms, reconnect_max={}ms)",
-                     impl_->params.server_address, impl_->params.rpc_timeout.count(),
-                     impl_->params.reconnect_backoff_max.count());
+        spdlog::info("GrpcClientAgent ready (server={}, tls={}, timeout={}ms, reconnect_max={}ms)",
+                     impl_->params.server_address, impl_->params.security.tls ? "on" : "OFF",
+                     impl_->params.rpc_timeout.count(), impl_->params.reconnect_backoff_max.count());
     }
 
     GrpcClientAgent::~GrpcClientAgent() = default;
