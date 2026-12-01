@@ -68,7 +68,7 @@ namespace edge::transmit {
 
     struct CaLoadResult {
         bool ok = false;
-        std::string pem;
+        std::string pem;      // 파싱되는 블록만 이어 붙인 것 (gRPC 1.30 은 깨진 블록이 섞이면 묶음 전체를 거부)
         int markers = 0;      // "-----BEGIN CERTIFICATE-----" 개수
         int certs = 0;        // OpenSSL(PEM_read_bio_X509)로 실제 파싱된 인증서 수 (0 이면 거부)
         std::string error;

@@ -84,13 +84,21 @@ namespace edge::transmit {
             return ok;
         }
 
-        // 파싱되는 PEM 인증서 수. 블록 단위로 잘라 각각 검사 — 깨진 블록이 뒤의 정상 블록을 막지 않게.
-        int countParsableCertificates(const std::string& pem) {
+        // 파싱되는 PEM 인증서 블록만 모은다. 블록 단위로 잘라 각각 검사 — 깨진 블록이 뒤의 정상 블록을 막지 않게.
+        // 걸러 내는 이유(실측, gRPC 1.30): 깨진 블록이 하나라도 섞인 묶음을 넘기면 gRPC 가 루트 인증서를 하나도
+        // 못 읽고("Could not load any root certificate") 모든 RPC 가 UNAVAILABLE "Empty update" 가 된다
+        // — 엣지는 단절로 보고 영원히 재시도한다. 좋은 블록만 넘기면 정상 연결된다.
+        int collectParsableCertificates(const std::string& pem, std::string& good) {
             int ok = 0;
+            good.clear();
             for (auto b = pem.find(kBegin); b != std::string::npos; b = pem.find(kBegin, b + kBegin.size())) {
                 const auto e = pem.find(kEnd, b);
                 if (e == std::string::npos) break;
-                if (parseCertificateBlock(pem.substr(b, e + kEnd.size() - b) + "\n")) ++ok;
+                std::string block = pem.substr(b, e + kEnd.size() - b) + "\n";
+                if (parseCertificateBlock(block)) {
+                    ++ok;
+                    good += block;
+                }
             }
             return ok;
         }
@@ -229,7 +237,8 @@ namespace edge::transmit {
             return r;
         }
         r.markers = static_cast<int>(countOccurrences(data, "-----BEGIN CERTIFICATE-----"));
-        r.certs = countParsableCertificates(data);
+        std::string good;
+        r.certs = collectParsableCertificates(data, good);
         if (r.certs == 0) {
             r.error = "CA bundle " + path + " contains no parsable PEM certificate (" + std::to_string(r.markers) +
                       " BEGIN marker(s))";
@@ -237,9 +246,10 @@ namespace edge::transmit {
         }
         if (r.certs != r.markers)
             r.warning = "CA bundle " + path + ": " + std::to_string(r.markers - r.certs) + " of " +
-                        std::to_string(r.markers) + " PEM block(s) do not parse";
+                        std::to_string(r.markers) + " PEM block(s) do not parse -> using the " +
+                        std::to_string(r.certs) + " that do";
         r.ok = true;
-        r.pem = std::move(data);
+        r.pem = std::move(good);   // 좋은 블록만 (gRPC 는 깨진 블록이 섞이면 묶음 전체를 못 쓴다)
         return r;
     }
 

@@ -294,11 +294,14 @@ namespace {
         r = transmit::loadCaBundle(p);
         CHECK(r.ok && r.markers == 2 && r.certs == 1 && contains(r.warning, "1 of 2"),
               "broken + valid -> ok with warning (warn=%s)", r.warning.c_str());
+        // gRPC 1.30 은 깨진 블록이 섞이면 묶음 전체를 거부한다(S10 실측) → 좋은 블록만 넘긴다
+        CHECK(r.pem == kPem1, "only the parsable block is handed to gRPC");
 
         // 깨진 블록이 뒤에 섞임
         writeFile(p, kPem1 + kPemBroken + kPem2, 0644);
         r = transmit::loadCaBundle(p);
-        CHECK(r.ok && r.markers == 3 && r.certs == 2, "valid + broken + valid -> 2 parsed (certs=%d)", r.certs);
+        CHECK(r.ok && r.markers == 3 && r.certs == 2 && r.pem == kPem1 + kPem2,
+              "valid + broken + valid -> 2 parsed, broken one left out (certs=%d)", r.certs);
 
         r = transmit::loadCaBundle(path("missing.pem"));
         CHECK(!r.ok, "missing -> refused");
@@ -422,8 +425,9 @@ namespace {
         // k) CA 묶음에 깨진 블록 섞임 → 시작은 하되 경고
         writeFile(ca, kPemBroken + kPem1, 0644);
         s = transmit::prepareTransmitSecurity(in);
-        CHECK(s.ok && s.ca_certs == 1 && s.warnings.size() == 1 && contains(s.warnings[0], "do not parse"),
-              "partly broken CA bundle -> warning");
+        CHECK(s.ok && s.ca_certs == 1 && s.warnings.size() == 1 && contains(s.warnings[0], "do not parse") &&
+                  s.channel.root_certs_pem == kPem1,
+              "partly broken CA bundle -> warning, channel gets only the good block");
         // l) 마커만 있는 CA → 거부
         writeFile(ca, kPemBroken, 0644);
         s = transmit::prepareTransmitSecurity(in);
