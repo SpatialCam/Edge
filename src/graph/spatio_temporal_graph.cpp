@@ -188,6 +188,15 @@ namespace edge::graph {
             if (pp.tau_front > 1.0f)
                 spdlog::warn("graph place: tau_front({}) > 1 -> a subject farther than the furniture counts as IN_FRONT",
                              pp.tau_front);
+            if (pp.seat_zr_min < pp.tau_front)
+                spdlog::warn("graph place: seat_zr_min({}) < tau_front({}) -> seated ON overlaps clearly-nearer IN_FRONT",
+                             pp.seat_zr_min, pp.tau_front);
+            if (pp.front_floor_zr_max > pp.seat_zr_min)
+                spdlog::warn("graph place: front_floor_zr_max({}) > seat_zr_min({}) -> the feet-below band is judged ON "
+                             "before IN_FRONT", pp.front_floor_zr_max, pp.seat_zr_min);
+            if (pp.pet_top_zr_max > pp.tau_behind)
+                spdlog::warn("graph place: pet_top_zr_max({}) > tau_behind({}) -> no effect above tau_behind",
+                             pp.pet_top_zr_max, pp.tau_behind);
         }
         if (fall_aspect_fallen_ >= fall_aspect_standing_)
             spdlog::warn("graph: fall_aspect_fallen({}) >= fall_aspect_standing({}) "
@@ -570,10 +579,12 @@ namespace edge::graph {
             ss.class_id = trk.class_id;
             const auto s3 = smoothPosition(trk, ss.pos_hist, ts_ns);
             // 가구 기준 위치: 이번 프레임 판정 → 기록 (이벤트별 시점의 다수결은 이 기록에서)
-            std::vector<PlaceVote> place_votes = judgeSubject(trk, ts_ns);
+            std::vector<int> place_abstain;   // 깊이가 없어 ON 을 못 정한 가구 (착석 완충 자리)
+            std::vector<PlaceVote> place_votes = judgeSubject(trk, ts_ns, &place_abstain);
             const bool place_has_depth = depth_query_ != nullptr;   // 깊이 없는 프레임은 IN_FRONT 다수결에서 기권
             // 기록은 다수결 창 + 낙하 전이(fall_window) 만큼 — Fall 창은 낙하 시작 전 1 s
-            st.place.push(ts_ns, place_votes, place_has_depth, place_majority_ns_ + fall_window_ns_ + 1'000'000'000ULL);
+            st.place.push(ts_ns, place_votes, place_has_depth, place_abstain,
+                          place_majority_ns_ + fall_window_ns_ + 1'000'000'000ULL);
 
             // Arbitration: Fall > Transit > Loitering. 낮은 쪽도 평가는 한다 —
             // 상태 갱신은 매 관측마다 필요하고, 밀린 후보는 내부 fired 로 소비된다.
@@ -634,7 +645,7 @@ namespace edge::graph {
                                          : std::nullopt;
             // 이번 관측이 구간 반경 안이었다면 "마지막 반경 내 관측" 의 장면·정체성 갱신 (F2 보류 Ended 용)
             if (ss.seg && ss.seg->last_inside_ns == ts_ns) {
-                ss.seg->place_tally.add(place_votes, place_has_depth);   // Ended 의 체류 구간 다수결
+                ss.seg->place_tally.add(place_votes, place_has_depth, place_abstain);   // Ended 의 체류 구간 다수결
                 ss.inside_scene = scene;
                 ss.inside_class_id = trk.class_id;
                 ss.inside_profile_id = ident.profile_id;
@@ -859,14 +870,15 @@ namespace edge::graph {
         return r;
     }
 
-    std::vector<PlaceVote> SpatioTemporalGraph::judgeSubject(const Track& trk, std::uint64_t ts_ns) {
+    std::vector<PlaceVote> SpatioTemporalGraph::judgeSubject(const Track& trk, std::uint64_t ts_ns,
+                                                             std::vector<int>* abstain_on) {
         if (!place_cache_.params().enabled) return {};
         const auto furniture = place_cache_.stable();   // 가려진 가구는 캐시가 유지 (update 의 가려짐 규칙)
         if (furniture.empty()) return {};
         const bool dbg = spdlog::should_log(spdlog::level::debug);
         std::vector<PlaceJudge> diag;   // 계측용으로 항상 모은다 (겹친 쌍만 들어가 작다)
         const auto t0 = std::chrono::steady_clock::now();
-        auto votes = judgePlaces(trk.box, trk.class_id, furniture, depth_query_, place_cache_, &diag);
+        auto votes = judgePlaces(trk.box, trk.class_id, furniture, depth_query_, place_cache_, &diag, abstain_on);
         const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
         ++place_stats_.judged;
         place_stats_.total_us += us;
@@ -880,9 +892,10 @@ namespace edge::graph {
             else if (j.relation == 3) ++place_stats_.screen;
             if (!dbg) continue;
             const auto* e = place_cache_.find(j.key);
-            spdlog::debug("graph: place trk={} furn={}({}) ov={:.2f} gap={:.2f} zr={:.2f} -> {}", trk.track_id, j.key,
-                          e ? cocoName(e->classId()) : "?", j.overlap, j.foot_gap, j.zr,
-                          j.relation >= 0 ? kRel[j.relation] : "none");
+            // 앞부분(… -> REL)은 tools/frag_stats/place_stats.py·tools/place_check 가 읽는 형식 — 뒤에만 덧붙일 것
+            spdlog::debug("graph: place trk={} furn={}({}) ov={:.2f} gap={:.2f} zr={:.2f} -> {} cv={:.2f} fc={:.2f}",
+                          trk.track_id, j.key, e ? cocoName(e->classId()) : "?", j.overlap, j.foot_gap, j.zr,
+                          j.relation >= 0 ? kRel[j.relation] : "none", j.cover, e ? e->conf : 0.0f);
         }
         return votes;
     }

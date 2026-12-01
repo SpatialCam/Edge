@@ -77,6 +77,16 @@ namespace edge::graph {
             obs.push_back(&t);
         }
         std::sort(obs.begin(), obs.end(), [](const Track* a, const Track* b) { return a->track_id < b->track_id; });
+        // 주체가 이 가구를 가리고 있나: 주체 박스의 overlap_front 이상, 또는 가구 넓이의 occluded_furniture_frac 이상
+        auto covered = [&](const cv::Rect& r) {
+            for (const auto& sb : subjects) {
+                const float inter = static_cast<float>((sb & r).area());
+                if ((sb.area() > 0 && inter / static_cast<float>(sb.area()) >= p_.overlap_front) ||
+                    (r.area() > 0 && inter / static_cast<float>(r.area()) >= p_.occluded_furniture_frac))
+                    return true;
+            }
+            return false;
+        };
 
         std::set<int> touched;   // 이번 프레임 관측된 key (한 key 에 이중 라벨이면 한 번만 센다)
         for (const Track* tp : obs) {
@@ -86,18 +96,20 @@ namespace edge::graph {
             if (auto tk = track_key_.find(t.track_id); tk != track_key_.end() && entries_.count(tk->second))
                 key = tk->second;
             if (key < 0) {
-                // 같은 물체로 이을 항목: 같은 종류(클래스·그룹)이고 IoU ≥ same_object_iou,
-                // 또는 인정된 항목이면 포함률(교집합 / 작은 쪽) ≥ same_object_contain (앉은 사람이 가려 일부만 검출)
+                // 같은 물체로 이을 항목 (같은 종류 — 클래스·그룹):
+                //  IoU ≥ same_object_iou (인정 전·인정·풀린 항목 모두 — 풀린 항목은 옛 key 를 이어받아 다시 인정받는다)
+                //  인정된 항목은 포함률(교집합 / 새 박스) ≥ same_object_contain 도 — 새 박스가 작을 때만(앉은 사람이 가려
+                //  일부만 검출). 큰 새 검출이 작은 항목을 먹지 않게 방향을 정한다.
                 float best = 0.0f;
                 for (const auto& kv : entries_) {
                     const Entry& e = kv.second;
                     if (!sameKind(p_, e.classId(), t.class_id)) continue;
+                    if (!e.ever_stable && !e.released && since(ts_ns, e.last_ns) > toNs(p_.keep_sec)) continue;
                     const float iou = rectIoU(e.box, b);
                     float score = iou >= p_.same_object_iou ? iou : 0.0f;
-                    if (e.ever_stable) {
-                        const float inter = (e.box & b).area();
-                        const float small = std::min(e.box.area(), b.area());
-                        if (small > 0.0f && inter / small >= p_.same_object_contain) score = std::max(score, inter / small);
+                    if (e.ever_stable && b.area() > 0.0f && b.area() <= e.box.area()) {
+                        const float contain = (e.box & b).area() / b.area();
+                        if (contain >= p_.same_object_contain) score = std::max(score, contain);
                     }
                     if (score > best) {
                         best = score;
@@ -112,15 +124,23 @@ namespace edge::graph {
                     e.first_ns = ts_ns;
                     entries_.emplace(key, e);
                 }
+                Entry& m = entries_.at(key);
+                if (m.released) {   // 옛 자리에서 다시 나타남 — key 는 잇되 지속·관측률로 다시 인정
+                    m.released = false;
+                    m.first_ns = ts_ns;
+                    m.seen = m.total = 0;
+                    m.box = b;
+                }
                 track_key_[t.track_id] = key;
             }
             Entry& e = entries_.at(key);
-            // 인정된 가구가 훨씬 작게, 원래 박스 안쪽으로만 잡히면 가려진 일부 검출 → 박스는 그대로 둔다
-            // (앉은 사람이 소파를 가림. 평균에 넣으면 박스가 줄어 주체와의 겹침이 사라진다)
+            // 인정된 가구가 훨씬 작게, 원래 박스 안쪽으로만 잡히고 주체가 그 가구를 가리고 있으면 = 가려진 일부 검출
+            // → 박스는 그대로 둔다(평균에 넣으면 박스가 줄어 주체와의 겹침이 사라진다). 가리는 주체가 없으면 실제 변화로
+            // 보고 받아들인다.
             bool partial = false;
-            if (e.ever_stable && e.seen > 0) {
+            if (e.ever_stable && e.seen > 0 && b.area() > 0.0f) {
                 const float inter = (e.box & b).area();
-                partial = b.area() < 0.7f * e.box.area() && b.area() > 0.0f && inter / b.area() >= p_.same_object_contain;
+                partial = b.area() < 0.7f * e.box.area() && inter / b.area() >= p_.same_object_contain && covered(e.rect());
             }
             if (!touched.count(key)) {   // 이중 라벨이면 프레임당 한 번만 반영
                 if (!partial) {
@@ -134,6 +154,7 @@ namespace edge::graph {
                 touched.insert(key);
             }
             ++e.class_votes[t.class_id];
+            e.conf = t.confidence;
             e.last_ns = ts_ns;
         }
         // 프레임 누계·인정·가려짐·정리
@@ -142,23 +163,21 @@ namespace edge::graph {
             Entry& e = it->second;
             const bool seen_now = touched.count(e.key) > 0;
             if (since(ts_ns, e.last_ns) <= toNs(p_.keep_sec)) ++e.total;
-            if (!e.ever_stable && seen_now && since(ts_ns, e.first_ns) >= toNs(p_.persist_sec) && e.total > 0 &&
-                static_cast<float>(e.seen) / static_cast<float>(e.total) >= p_.persist_ratio)
+            if (!e.ever_stable && !e.released && seen_now && since(ts_ns, e.first_ns) >= toNs(p_.persist_sec) &&
+                e.total > 0 && static_cast<float>(e.seen) / static_cast<float>(e.total) >= p_.persist_ratio)
                 e.ever_stable = true;
             if (e.ever_stable && !seen_now) {
-                // 안 보이는 인정 항목: 관측된 주체가 겹쳐 있으면 가려진 것 — 유지
-                const cv::Rect r = e.rect();
-                for (const auto& s : subjects) {
-                    if (s.area() > 0 && static_cast<float>((s & r).area()) / static_cast<float>(s.area()) >= p_.overlap_front) {
-                        e.last_occluded_ns = ts_ns;
-                        break;
-                    }
-                }
+                if (covered(e.rect())) e.last_occluded_ns = ts_ns;   // 가려짐 — 유지
                 const std::uint64_t last_evidence = std::max(e.last_ns, e.last_occluded_ns);
-                if (since(ts_ns, last_evidence) > toNs(p_.unseen_release_sec)) e.ever_stable = false;   // 없어짐
+                if (since(ts_ns, last_evidence) > toNs(p_.unseen_release_sec)) {   // 없어짐 → 인정 해제 (key 는 남김)
+                    e.ever_stable = false;
+                    e.released = true;
+                }
             }
-            // 인정 안 된(또는 풀린) 항목은 keep_sec 넘게 안 보이면 지운다
-            if (!e.ever_stable && since(ts_ns, e.last_ns) > toNs(p_.keep_sec)) {
+            // 정리: 인정 전 항목은 keep_sec, 풀린 항목은 released_forget_sec 넘게 안 보이면 지운다
+            const bool drop = e.released ? since(ts_ns, e.last_ns) > toNs(p_.released_forget_sec)
+                                         : (!e.ever_stable && since(ts_ns, e.last_ns) > toNs(p_.keep_sec));
+            if (drop) {
                 erased.insert(it->first);
                 it = entries_.erase(it);
             } else {
@@ -195,11 +214,12 @@ namespace edge::graph {
     std::vector<PlaceVote> judgePlaces(const cv::Rect& subject, int subject_class,
                                        const std::vector<const PlaceCache::Entry*>& furniture,
                                        const IDepthQuery* depth, const PlaceCache& cache,
-                                       std::vector<PlaceJudge>* diag) {
+                                       std::vector<PlaceJudge>* diag, std::vector<int>* abstain_on) {
         std::vector<PlaceVote> out;
         const PlaceParams& p = cache.params();
         const float s_area = static_cast<float>(subject.area());
         if (s_area <= 0.0f) return out;
+        const bool pet = p.pet_classes.count(subject_class) > 0;
         std::optional<float> inv_s;
         bool inv_s_done = false;
         for (const PlaceCache::Entry* e : furniture) {
@@ -210,8 +230,22 @@ namespace edge::graph {
             PlaceJudge j;
             j.key = e->key;
             j.overlap = inter / s_area;
+            j.cover = inter / static_cast<float>(f.area());
             j.foot_gap = static_cast<float>((f.y + f.height) - (subject.y + subject.height)) / static_cast<float>(f.height);
-            if (j.overlap < p.overlap_front) continue;   // 겹치지 않음 → 관계 없음 (진단도 생략)
+            // 반려동물 + 아래가 빈 가구: 윗면에 올라선 고양이는 몸 대부분이 가구 박스 위로 나와 면적 겹침이 낮다
+            //  → 겹침 문턱 전에 "윗면" 후보로 본다 (아래끝이 윗변 근처 ~ 클래스별 좌석 높이, 몸 폭 절반 이상이 가구 위)
+            bool pet_top = false;
+            if (pet && p.open_below_classes.count(cls)) {
+                const auto fr = p.on_max_bottom_frac_by_class.find(cls);
+                const float frac = fr != p.on_max_bottom_frac_by_class.end() ? fr->second : p.on_max_bottom_frac;
+                const int s_bottom = subject.y + subject.height;
+                const float x_frac = static_cast<float>(std::max(
+                                         0, std::min(subject.x + subject.width, f.x + f.width) - std::max(subject.x, f.x))) /
+                                     static_cast<float>(std::max(1, subject.width));
+                pet_top = s_bottom >= f.y - p.pet_top_rise * f.height && s_bottom <= f.y + frac * f.height &&
+                          x_frac >= 0.5f;
+            }
+            if (j.overlap < p.overlap_front && !pet_top) continue;   // 겹치지 않음 → 관계 없음 (진단도 생략)
 
             // 화면 속 사람·창 너머 사람: tv 안에 거의 다 들어가고 tv 보다 충분히 작다
             if (p.screen_classes.count(cls) && j.overlap >= p.screen_contained &&
@@ -230,31 +264,30 @@ namespace edge::graph {
                 if (inv_s && inv_f && *inv_s > 0.0f && *inv_f > 0.0f) j.zr = *inv_f / *inv_s;   // z_s/z_f
             }
             const bool has_z = j.zr > 0.0f;
-            // ON 판정 — 가구·주체에 따라:
-            //  반려동물 + 아래가 빈 가구(식탁·의자·벤치) = "윗면에 올라섬": 아래끝이 가구 위쪽(on_max_bottom_frac) 안이고
-            //   몸 폭의 절반 이상이 가구 위. 면적 겹침은 낮아도 된다(식탁 위 고양이는 몸이 박스 위로 나옴). 밑에 들어간
-            //   반려동물(아래끝이 아래쪽)은 제외.
-            //  그 밖 = 면적 겹침 ≥ overlap_on 이고 발끝이 가구 안쪽(foot_gap ≥ foot_gap_on),
-            //   또는 앉는 가구에서 착석 완충(발을 바닥에 댐: foot_gap ≥ seat_gap_min, 깊이가 가구와 비슷).
-            bool on2d;
-            const bool pet = p.pet_classes.count(subject_class) > 0;
+            // ON
+            bool on = false;
             if (pet && p.open_below_classes.count(cls)) {
-                const int s_bottom = subject.y + subject.height;
-                const float x_frac = static_cast<float>(std::max(
-                                         0, std::min(subject.x + subject.width, f.x + f.width) - std::max(subject.x, f.x))) /
-                                     static_cast<float>(std::max(1, subject.width));
-                on2d = s_bottom >= f.y && s_bottom <= f.y + p.on_max_bottom_frac * f.height && x_frac >= 0.5f;
+                // 윗면 규칙만 (밑에 들어감·뒤에서 아랫몸이 가려짐 제외 — 깊이가 있으면 너무 멀면 뒤)
+                on = pet_top && (!has_z || (j.zr >= p.tau_front && j.zr <= p.pet_top_zr_max));
             } else {
-                on2d = j.overlap >= p.overlap_on && j.foot_gap >= p.foot_gap_on;
-                if (!on2d && !pet && p.seat_classes.count(cls) && has_z && j.overlap >= p.overlap_on &&
-                    j.foot_gap >= p.seat_gap_min && j.zr >= p.tau_front)
-                    on2d = true;   // 착석 완충 (깊이로 "앞에 섬" 과 구분)
+                on = j.overlap >= p.overlap_on && j.foot_gap >= p.foot_gap_on && (!has_z || j.zr >= p.tau_front);
+                // 착석 완충: 앉는 가구에서 발을 바닥에 댐(아래끝이 가구 아래끝 근처~조금 아래). 깊이가 가구와 같거나
+                // 멀면(seat_zr_min 이상) 앉음 = ON, 가까우면 아래 "앞" 절. 깊이가 없으면 ON 을 정할 수 없어 기권.
+                if (!on && !pet && p.seat_classes.count(cls) && j.overlap >= p.overlap_on &&
+                    j.foot_gap >= p.seat_gap_min && j.foot_gap < p.foot_gap_on) {
+                    if (has_z) on = j.zr >= p.seat_zr_min;
+                    else if (abstain_on) abstain_on->push_back(e->key);
+                }
+                // 의자·벤치 덮음 기준 착석 (깊이 없이도 — 의자를 다 가리면 가구 깊이를 못 잰다)
+                if (!on && !pet && p.seat_cover_classes.count(cls) && j.cover >= p.seat_cover_min &&
+                    j.foot_gap >= p.seat_cover_gap_min && (!has_z || j.zr >= p.tau_front))
+                    on = true;
             }
             if (has_z && j.zr > p.tau_behind) {
                 j.relation = 2;   // 뒤 — 보고하지 않음
-            } else if (cache.allowed(cls, PlaceRelation::On) && on2d && (!has_z || j.zr >= p.tau_front)) {
+            } else if (cache.allowed(cls, PlaceRelation::On) && on) {
                 j.relation = 0;
-            } else if (cache.allowed(cls, PlaceRelation::InFront) && has_z &&
+            } else if (cache.allowed(cls, PlaceRelation::InFront) && has_z && j.overlap >= p.overlap_front &&
                        ((j.zr < p.tau_front) || (j.foot_gap <= 0.0f && j.zr < p.front_floor_zr_max))) {
                 j.relation = 1;   // 깊이 없으면 앞 판정 보류
             }
@@ -263,18 +296,24 @@ namespace edge::graph {
             else if (j.relation == 1) out.push_back(PlaceVote{e->key, PlaceRelation::InFront});
         }
         std::sort(out.begin(), out.end());
+        if (abstain_on) std::sort(abstain_on->begin(), abstain_on->end());
         return out;
     }
 
     // ================= 시간 안정화 =================
 
     namespace {
-        // ON 은 모든 프레임이 분모, IN_FRONT 는 깊이가 있던 프레임만 분모(깊이 없는 프레임은 기권)
+        // ON 은 모든 프레임이 분모(그 key 의 ON 기권 프레임은 빼고), IN_FRONT 는 깊이가 있던 프레임만 분모
         std::vector<PlaceVote> pickMajority(const std::map<PlaceVote, long long>& counts, long long frames,
-                                            long long depth_frames, float ratio, int min_frames) {
+                                            long long depth_frames, const std::map<int, long long>& abstain_on,
+                                            float ratio, int min_frames) {
             std::vector<std::pair<long long, PlaceVote>> v;
             for (const auto& kv : counts) {
-                const long long denom = kv.first.relation == PlaceRelation::InFront ? depth_frames : frames;
+                long long denom = depth_frames;
+                if (kv.first.relation == PlaceRelation::On) {
+                    const auto ab = abstain_on.find(kv.first.key);
+                    denom = frames - (ab != abstain_on.end() ? ab->second : 0);
+                }
                 if (denom < std::max(1, min_frames)) continue;
                 if (static_cast<float>(kv.second) >= ratio * static_cast<float>(denom)) v.emplace_back(kv.second, kv.first);
             }
@@ -288,8 +327,9 @@ namespace edge::graph {
         }
     }
 
-    void PlaceHistory::push(std::uint64_t ts_ns, std::vector<PlaceVote> votes, bool has_depth, std::uint64_t keep_ns) {
-        recent.push_back(Frame{ts_ns, std::move(votes), has_depth});
+    void PlaceHistory::push(std::uint64_t ts_ns, std::vector<PlaceVote> votes, bool has_depth,
+                            std::vector<int> abstain_on, std::uint64_t keep_ns) {
+        recent.push_back(Frame{ts_ns, std::move(votes), has_depth, std::move(abstain_on)});
         while (!recent.empty() && ts_ns > recent.front().ts_ns && ts_ns - recent.front().ts_ns > keep_ns)
             recent.pop_front();
     }
@@ -297,30 +337,34 @@ namespace edge::graph {
     std::vector<PlaceVote> PlaceHistory::majority(std::uint64_t from_ns, std::uint64_t to_ns, bool include_to,
                                                   float ratio, int min_frames) const {
         std::map<PlaceVote, long long> counts;
+        std::map<int, long long> abstain;
         long long frames = 0, depth_frames = 0;
         for (const auto& f : recent) {
             if (f.ts_ns < from_ns || f.ts_ns > to_ns || (!include_to && f.ts_ns == to_ns)) continue;
             ++frames;
             if (f.has_depth) ++depth_frames;
             for (const auto& v : f.votes) ++counts[v];
+            for (const int k : f.abstain_on) ++abstain[k];
         }
-        return pickMajority(counts, frames, depth_frames, ratio, min_frames);
+        return pickMajority(counts, frames, depth_frames, abstain, ratio, min_frames);
     }
 
-    void PlaceTally::add(const std::vector<PlaceVote>& votes, bool has_depth) {
+    void PlaceTally::add(const std::vector<PlaceVote>& votes, bool has_depth, const std::vector<int>& abstain) {
         ++frames;
         if (has_depth) ++depth_frames;
         for (const auto& v : votes) ++counts[v];
+        for (const int k : abstain) ++abstain_on[k];
     }
 
     void PlaceTally::merge(const PlaceTally& o) {
         frames += o.frames;
         depth_frames += o.depth_frames;
         for (const auto& kv : o.counts) counts[kv.first] += kv.second;
+        for (const auto& kv : o.abstain_on) abstain_on[kv.first] += kv.second;
     }
 
     std::vector<PlaceVote> PlaceTally::majority(float ratio, int min_frames) const {
-        return pickMajority(counts, frames, depth_frames, ratio, min_frames);
+        return pickMajority(counts, frames, depth_frames, abstain_on, ratio, min_frames);
     }
 
     std::vector<PlaceObject> toPlaceObjects(const std::vector<PlaceVote>& votes, const PlaceCache& cache, int max) {

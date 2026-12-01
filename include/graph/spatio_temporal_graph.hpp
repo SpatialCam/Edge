@@ -558,7 +558,8 @@ namespace edge::graph {
         const IDepthQuery* depth_query_ = nullptr;   // update() 동안만 유효
         std::uint64_t place_majority_ns_;
         // 이번 프레임 주체 1개의 관계 판정 (debug 로그 포함)
-        std::vector<PlaceVote> judgeSubject(const Track& trk, std::uint64_t ts_ns);
+        // abstain_on: 깊이가 없어 ON 을 정하지 못한 가구 key (착석 완충 자리) — 다수결에서 기권
+        std::vector<PlaceVote> judgeSubject(const Track& trk, std::uint64_t ts_ns, std::vector<int>* abstain_on);
         std::vector<PlaceObject> placesAt(const PlaceHistory& h, std::uint64_t ts_ns, bool include_now) const;
         std::vector<PlaceObject> placesOf(const PlaceTally& t) const;
         std::uint64_t next_episode_seq_ = 1;

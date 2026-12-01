@@ -108,6 +108,12 @@ struct PipelineConfig
         std::optional<float> place_tau_behind;
         std::optional<float> place_min_conf;
         std::optional<float> place_persist_sec;
+        std::optional<float> place_front_floor_zr_max;
+        std::optional<float> place_seat_gap_min;
+        std::optional<float> place_seat_zr_min;
+        std::optional<float> place_unseen_release_sec;
+        std::optional<float> place_on_max_bottom_frac;
+        std::optional<float> place_seat_top_frac;
         std::optional<float> loiter_radius_rel;
         std::optional<float> transit_dist_rel;
         std::optional<float> transit_dist_ratio;
@@ -180,6 +186,10 @@ struct PipelineConfig
     std::string redis_host;   // 빈 값 = RedisEventStore::Params 기본값
     
     static PipelineConfig from_env();
+    // GStreamer 레지스트리에 이 엘리먼트가 있나 — config 는 GStreamer 에 의존하지 않으므로(identity_check 등
+    // GStreamer 없이 링크하는 도구가 있음) GStreamer 를 쓰는 실행 파일(main)이 from_env 전에 넣는다.
+    // 넣지 않으면 "없음"으로 본다. VIDEO_SOURCE=file 의 디코더 뒤 변환 선택에 쓴다.
+    static void set_element_probe(bool (*probe)(const char* factory));
 };
 
 } // namespace edge::config

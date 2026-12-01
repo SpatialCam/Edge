@@ -31,9 +31,9 @@ namespace edge::graph {
 
         // 생애 관리
         std::uint64_t first_seen_ns = 0;  // 최초 관측 (track age 기준)
-        std::uint64_t last_seen_ns = 0;   // 최근 관측 (staleness/prune 기준)
+        std::uint64_t last_seen_ns = 0;   // 최근 관측 (prune 기준: 이로부터 max_missed_sec 를 넘으면 제거)
         int hits = 0;          // 매칭 누적 횟수(연속성 신뢰도)
-        int missed_frames = 0; // 연속 미매칭 횟수(prune 트리거)
+        int missed_frames = 0; // 연속 미매칭 횟수 (관측 게이트: >0 이면 이번 프레임 미관측 — prune 은 시간 기준)
 
         // ---- 정체성 (Re-ID, REQ-02) ----
         // 샘플 누적: 정규화된 임베딩 여러 장(정책 ReIdPolicy::samples)의 평균 방향.

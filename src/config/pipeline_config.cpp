@@ -9,6 +9,8 @@ namespace edge::config {
 
 namespace {  // file-local helpers
 
+bool (*g_element_probe)(const char*) = nullptr;   // PipelineConfig::set_element_probe
+
 std::string get_env(const char* key, const std::string& fallback)
 {
     const char* v = std::getenv(key);
@@ -161,7 +163,18 @@ std::string source_for(const std::string& kind, int w, int h, int fps) {
             spdlog::error("VIDEO_FILE 환경변수 필요. videotestsrc로 fallback");
             return "videotestsrc is-live=true";  // fallback
         }
-        return std::string("filesrc location=") + path + " ! decodebin";
+        // Jetson: decodebin 이 HW 디코더(nvv4l2decoder)를 골라 NVMM 으로 내보내는데, 바로 videoconvert 가 붙으면
+        // not-negotiated → 입력 재시작만 반복(프레임 0) [실측-Jetson]. nvvidconv 가 있으면 시스템 메모리 BGRx 로
+        // 내린 뒤 공통(CPU) 꼬리로. nvvidconv 는 시스템 메모리 입력도 받으므로 SW 디코더가 골라져도 된다.
+        // VIDEO_FILE_CONVERT=auto(기본)|nvvidconv|none.
+        const std::string conv = get_env("VIDEO_FILE_CONVERT", "auto");
+        if (conv != "auto" && conv != "nvvidconv" && conv != "none")
+            spdlog::warn("VIDEO_FILE_CONVERT='{}' unknown (auto|nvvidconv|none) -> auto", conv);
+        const bool nv = conv == "nvvidconv" ||
+                        (conv != "none" && g_element_probe != nullptr && g_element_probe("nvvidconv"));
+        spdlog::info("file input: decodebin{}", nv ? " ! nvvidconv (NVMM -> system memory)" : " (CPU path)");
+        return std::string("filesrc location=") + path + " ! decodebin" +
+               (nv ? " ! nvvidconv ! video/x-raw,format=BGRx" : "");
     }
 
     spdlog::warn("unknown VIDEO_SOURCE='{}', falling back to videotestsrc", kind);
@@ -332,6 +345,12 @@ PipelineConfig PipelineConfig::from_env() {
     g.place_tau_behind     = get_env_opt_float("PLACE_TAU_BEHIND",           0.01f, 100.0f);
     g.place_min_conf       = get_env_opt_float("PLACE_MIN_CONF",             0.0f,  1.0f);
     g.place_persist_sec    = get_env_opt_float("PLACE_PERSIST_SEC",          0.0f,  60.0f);
+    g.place_front_floor_zr_max = get_env_opt_float("PLACE_FRONT_FLOOR_ZR_MAX", 0.01f, 10.0f);
+    g.place_seat_gap_min       = get_env_opt_float("PLACE_SEAT_GAP_MIN",       -1.0f, 0.0f);
+    g.place_seat_zr_min        = get_env_opt_float("PLACE_SEAT_ZR_MIN",        0.01f, 10.0f);
+    g.place_unseen_release_sec = get_env_opt_float("PLACE_UNSEEN_RELEASE_SEC", 1.0f,  3600.0f);
+    g.place_on_max_bottom_frac = get_env_opt_float("PLACE_ON_MAX_BOTTOM_FRAC", 0.0f,  1.0f);
+    g.place_seat_top_frac      = get_env_opt_float("PLACE_SEAT_TOP_FRAC",      0.0f,  1.0f);
     g.loiter_radius_rel    = get_env_opt_float("GRAPH_LOITER_RADIUS_REL",    0.001f, 10.0f);
     g.transit_dist_rel     = get_env_opt_float("GRAPH_TRANSIT_DIST_REL",     0.001f, 10.0f);
     g.transit_dist_ratio   = get_env_opt_float("GRAPH_TRANSIT_DIST_RATIO",   0.001f, 1.0f);
@@ -465,6 +484,10 @@ PipelineConfig PipelineConfig::from_env() {
 
     spdlog::info("pipeline: {}", cfg.pipeline_str);
     return cfg;
+}
+
+void PipelineConfig::set_element_probe(bool (*probe)(const char* factory)) {
+    g_element_probe = probe;
 }
 
 } // namespace edge::config

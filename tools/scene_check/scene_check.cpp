@@ -24,6 +24,8 @@
 //      c) 다른 자리 정착 → 그때 Ended(마지막 반경 내 프레임 시각·박스) → Transit → 새 Started 순서
 //      d) 떠나 계속 이동 → 떠남 확정 + 10 s 에 Ended / e) 보류 중 소멸·endObservation → 즉시 Ended(떠남)
 //      f) 3D 로만 먼 Transit(2D 80 px) → Transit 아님, 대조군(F1 끔) Transit
+//  17) 가구 위치 3차: 착석·앞 구간 분리, 반려동물 의자 좌석·식탁 윗면/뒤, PlaceCache key 재사용(부분 검출·해제 후 재검출),
+//      깊이 없는 프레임의 착석 ON 기권
 //  16) 트랙 유지 시간(초): 1.5 s 끊김은 같은 트랙, 2.5 s 는 새 트랙 — 10 fps·30 fps 같은 결과
 //  13) F1·F2 reviewer 후속: a) 보류 ENDED 정체성·present = 마지막 반경 내 값(보류 중 Re-ID 해석돼도) b) 가려진 채 시간 초과
 //      c) 같은 프레임 Fall + 보류 ENDED(ENDED 먼저) d) settle ≥ dwell 경로 e) 클래스 흔들림 중 보류 → 체류 클래스
@@ -1611,6 +1613,131 @@ namespace {
     // ================= 16: 트랙 유지 시간 (TRACKER_MAX_MISSED_SEC) — 처리율과 무관 =================
     // 사람이 서 있다가 일정 시간 미검출 → 다시 같은 자리. 2.0 s 기준: 1.5 s 끊김은 같은 트랙, 2.5 s 는 새 트랙.
     // 10 fps(100 ms) 와 30 fps(33 ms) 에서 결과가 같아야 한다(예전 프레임 수 기준은 30 fps 에서 1 s 였다).
+    // ================= 17: 가구 기준 위치 reviewer 3차 (구간 분리, 반려동물 좌석·윗면, key 재사용, 기권) =================
+    void testPlacesReview3() {
+        std::printf("[17] place review 3 (seat/front split, pet seat & top, key reuse, abstain)\n");
+        auto pp = [] {
+            auto p = baseParams();
+            p.loiter_dwell_sec = 1.0f;
+            p.settle_sec = 0.2f;
+            return p;
+        };
+        auto stayPlaces = [&](const std::vector<inference::Detection>& furniture, const inference::Detection& subj,
+                              FakeDepth* dq, bool depth_every_other = false) {
+            graph::SpatioTemporalGraph g(kW, kH, pp());
+            std::vector<Event> all;
+            for (int i = 0; i < 60; ++i) {
+                std::vector<inference::Detection> d = furniture;
+                if (i >= 20) d.push_back(subj);
+                const graph::IDepthQuery* q = depth_every_other && (i % 2) ? nullptr : dq;
+                for (auto& e : g.update(d, (i + 1) * kStep, cv::Mat(), q)) all.push_back(std::move(e));
+            }
+            const Event* st = firstOf(all, EventType::Loitering, 0);
+            return st ? placesStr(st->places) : std::string("no event");
+        };
+        const auto couch = det(100, 300, 600, 300, kCouch);   // 아래끝 600
+        // 17a (S1): 소파 정면에 바짝 붙어 섬 — 발끝이 소파 아래끝보다 조금 아래(gap −0.1), 깊이비 0.8(가까움)
+        //           → 착석 완충(zr ≥ 0.9)이 아니라 "앞". 같은 배치에서 깊이비 1.1(소파와 같은 깊이) = 앉음 → ON
+        {
+            FakeDepth near_dq, same_dq;
+            near_dq.furn = [](const cv::Rect&) { return 0.8f; };
+            same_dq.furn = [](const cv::Rect&) { return 1.1f; };
+            const auto person = det(300, 180, 150, 450);   // 아래끝 630, 겹침 0.67
+            const std::string near = stayPlaces({couch}, person, &near_dq), same = stayPlaces({couch}, person, &same_dq);
+            CHECK(near == "57:FRONT", "17a: standing right against the sofa (gap -0.1, zr 0.8) -> FRONT (%s)", near.c_str());
+            CHECK(same == "57:ON", "17a: same layout at sofa depth (zr 1.1) -> seated ON (%s)", same.c_str());
+        }
+        // 17b (S2): 고양이가 의자 좌석 위 — 아래끝이 의자 높이 60 % 지점(0.5 를 넘지만 의자 한계 0.75 안) → ON
+        {
+            FakeDepth dq;
+            dq.furn = [](const cv::Rect&) { return 1.0f; };
+            const std::string r = stayPlaces({det(400, 300, 150, 200, kChair)}, det(420, 350, 100, 70, 15), &dq);
+            CHECK(r == "56:ON", "17b: cat on a chair seat -> ON (%s)", r.c_str());
+        }
+        // 17c (S3): 고양이 몸이 거의 다 식탁 위로 나옴(면적 겹침 0.06 < 0.2) → ON /
+        //           식탁 뒤에서 아랫몸이 가려진 고양이(같은 2D 배치, 깊이비 2.0 = 식탁보다 멂) → 관계 없음
+        {
+            FakeDepth on_dq, behind_dq;
+            on_dq.furn = [](const cv::Rect&) { return 1.0f; };
+            behind_dq.furn = [](const cv::Rect&) { return 2.0f; };
+            const auto table = det(300, 200, 400, 300, 60);
+            const auto cat = det(420, 120, 100, 85, 15);   // 아래끝 205 (윗변 200 바로 아래)
+            const std::string top = stayPlaces({table}, cat, &on_dq), behind = stayPlaces({table}, cat, &behind_dq);
+            CHECK(top == "60:ON", "17c: cat almost entirely above the table -> ON (%s)", top.c_str());
+            CHECK(behind == "-", "17c: cat behind the table (farther) -> none (%s)", behind.c_str());
+        }
+        // 17d (S7): 의자에 발을 바닥에 대고 앉음, 깊이가 한 프레임 걸러 없음 → 깊이 없는 프레임은 착석 ON 에서 기권 → ON 유지
+        {
+            FakeDepth dq;
+            const std::string r = stayPlaces({det(400, 300, 150, 200, kChair)}, det(390, 200, 170, 300), &dq, true);
+            CHECK(r == "56:ON", "17d: seated with depth on every other frame -> ON (%s)", r.c_str());
+        }
+        // 17e (S5): PlaceCache 직접 — 앉은 사람이 가린 뒤 소파가 끊겼다가(트랙 소멸) 일부만 새 트랙으로 → 같은 key, 항목 1개
+        {
+            graph::PlaceCache cache;
+            std::unordered_map<int, graph::Track> tracks;
+            auto mk = [](int id, int cls, cv::Rect r) {
+                graph::Track t;
+                t.track_id = id;
+                t.class_id = cls;
+                t.box = r;
+                t.confidence = 0.9f;
+                return t;
+            };
+            int key0 = -1;
+            for (int i = 0; i < 60; ++i) {
+                tracks.clear();
+                if (i < 25) tracks.emplace(1, mk(1, kCouch, cv::Rect(100, 300, 600, 300)));
+                else if (i >= 35) tracks.emplace(2, mk(2, kCouch, cv::Rect(100, 300, 250, 300)));   // 일부만, 새 트랙
+                if (i >= 20) tracks.emplace(9, mk(9, kPerson, cv::Rect(150, 150, 150, 350)));        // 왼쪽에 앉아 가림
+                cache.update(tracks, (i + 1) * kStep);
+                if (i == 24 && cache.stable().size() == 1) key0 = cache.stable()[0]->key;
+            }
+            const auto st = cache.stable();
+            CHECK(key0 > 0 && st.size() == 1 && st[0]->key == key0 && st[0]->rect().width == 600,
+                  "17e: partial re-detection keeps one entry, same key, full box (n=%zu key %d->%d width %d)", st.size(),
+                  key0, st.empty() ? -1 : st[0]->key, st.empty() ? -1 : st[0]->rect().width);
+        }
+        // 17g: 의자에 앉은 사람이 의자보다 훨씬 큼(주체 기준 겹침 0.21) — 의자 넓이를 다 덮고 아래끝이 의자 아래끝과 같음
+        //      → 덮음 기준 착석 ON (깊이 없이도). 주체가 확실히 가까우면(zr 0.4) 거부 → FRONT
+        {
+            const auto chair = det(420, 330, 110, 170, kChair);   // 아래끝 500
+            const auto person = det(360, 120, 230, 380);  // 아래끝 500, 의자를 다 덮음
+            const std::string nodepth = stayPlaces({chair}, person, nullptr);
+            FakeDepth near_dq;
+            near_dq.furn = [](const cv::Rect&) { return 0.4f; };
+            const std::string near = stayPlaces({chair}, person, &near_dq);
+            CHECK(nodepth == "56:ON", "17g: seated, covering the chair, no depth -> ON (%s)", nodepth.c_str());
+            CHECK(near == "56:FRONT", "17g: covering but clearly nearer (zr 0.4) -> FRONT (%s)", near.c_str());
+        }
+        // 17f (nit 1): 의자를 치워 인정 해제 → 같은 자리에 다시 놓음(새 트랙) → 옛 key 를 잇고 1.5 s 뒤 다시 인정
+        {
+            graph::PlaceCache cache;
+            std::unordered_map<int, graph::Track> tracks;
+            int key0 = -1;
+            bool released = false;
+            for (int i = 0; i < 200; ++i) {
+                tracks.clear();
+                const bool vis = i < 30 || i >= 160;
+                if (vis) {
+                    graph::Track t;
+                    t.track_id = i < 30 ? 1 : 2;
+                    t.class_id = kChair;
+                    t.box = cv::Rect(400, 300, 150, 200);
+                    t.confidence = 0.9f;
+                    tracks.emplace(t.track_id, t);
+                }
+                cache.update(tracks, (i + 1) * kStep);
+                if (i == 29 && cache.stable().size() == 1) key0 = cache.stable()[0]->key;
+                if (i == 150) released = cache.stable().empty();
+            }
+            const auto st = cache.stable();
+            CHECK(key0 > 0 && released && st.size() == 1 && st[0]->key == key0,
+                  "17f: released chair re-detected in place -> same key re-confirmed (released=%d n=%zu)", released,
+                  st.size());
+        }
+    }
+
     void testTrackTimeout() {
         std::printf("[16] track timeout in seconds, independent of frame rate\n");
         auto run = [](std::uint64_t step_ns, double gap_sec) {
@@ -1659,6 +1786,7 @@ int main() {
     testPlaces();
     testPlacesReview();
     testTrackTimeout();
+    testPlacesReview3();
 #ifdef USE_GRPC
     testMapper();
 #else

@@ -20,6 +20,7 @@
 #include "clip/clip_spool.hpp"
 #include "clip/clip_uploader.hpp"
 
+#include <gst/gst.h>
 #include <opencv2/opencv.hpp>
 #include <algorithm>
 #include <atomic>
@@ -151,6 +152,14 @@ int main() {
     common::load_dotenv();
     common::init_logger();
 
+    // 파일 입력의 디코더 뒤 변환(Jetson nvvidconv)을 고르려면 레지스트리 조회가 필요 → from_env 전에 초기화
+    gst_init(nullptr, nullptr);
+    config::PipelineConfig::set_element_probe([](const char* name) {
+        GstElementFactory* f = gst_element_factory_find(name);
+        if (!f) return false;
+        gst_object_unref(f);
+        return true;
+    });
     auto cfg = config::PipelineConfig::from_env();
 
 #ifdef USE_GRPC
@@ -288,6 +297,16 @@ int main() {
         overridden += override_if_set(graph_params.place.tau_behind,     g.place_tau_behind);
         overridden += override_if_set(graph_params.place.min_conf,       g.place_min_conf);
         overridden += override_if_set(graph_params.place.persist_sec,    g.place_persist_sec);
+        overridden += override_if_set(graph_params.place.front_floor_zr_max, g.place_front_floor_zr_max);
+        overridden += override_if_set(graph_params.place.seat_gap_min,       g.place_seat_gap_min);
+        overridden += override_if_set(graph_params.place.seat_zr_min,        g.place_seat_zr_min);
+        overridden += override_if_set(graph_params.place.unseen_release_sec, g.place_unseen_release_sec);
+        overridden += override_if_set(graph_params.place.on_max_bottom_frac, g.place_on_max_bottom_frac);
+        if (g.place_seat_top_frac) {   // 반려동물이 의자·벤치 좌석 위에 있을 때의 아래끝 한계
+            graph_params.place.on_max_bottom_frac_by_class[56] = *g.place_seat_top_frac;
+            graph_params.place.on_max_bottom_frac_by_class[13] = *g.place_seat_top_frac;
+            ++overridden;
+        }
         if (g.place_classes) {   // 목록만 바꾼다: 기본 표에 있는 id 는 그 허용 관계, 없는 id 는 위·앞 둘 다
             const auto defaults = graph_params.place.classes;
             graph_params.place.classes.clear();
@@ -552,8 +571,11 @@ int main() {
         // 링 window = 클립(PRE + POST) + GOP 1 s + 늦은 이벤트 여유. 트랙 소멸로 닫히는 Loitering ENDED 는
         // 마지막 관측 시각으로 찍혀 max_missed_sec(+ 다음 graph 갱신 간격) 만큼 늦게 도착한다 → +1 s 여유, 최소 6 s.
         // F2: 떠남 Ended 는 보류(merge) + 떠남 확정(leave) 뒤에 마지막 반경 내 시각으로 나온다 → 그만큼(+1 s 여유)도 덮는다.
+        // 보류 중 트랙이 사라지면 소멸 판정(max_missed_sec)까지 더 늦을 수 있다 → 그것까지 더한다
         const double merge_late_sec = graph_params.loiter_merge_sec > 0.0f
-            ? static_cast<double>(graph_params.loiter_merge_sec) + graph_params.loiter_leave_sec + 1.0 : 0.0;
+            ? static_cast<double>(graph_params.loiter_merge_sec) + graph_params.loiter_leave_sec +
+                  graph_params.tracker.max_missed_sec + 1.0
+            : 0.0;
         const double late_sec = std::max({6.0, static_cast<double>(graph_params.tracker.max_missed_sec) + 1.0,
                                           merge_late_sec});
         rp.ring.window_ns = rp.pre_ns + rp.post_ns + 1'000'000'000ULL + secToNs(static_cast<float>(late_sec));

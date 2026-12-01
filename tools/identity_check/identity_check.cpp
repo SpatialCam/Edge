@@ -335,6 +335,46 @@ namespace {
         CHECK(!exists("/tmp/old.seq"), "no seq file created");
     }
 
+    // 설정 단위 시험이 이미 여기 있어(t10) 같이 둔다: VIDEO_SOURCE=file 파이프라인이 플랫폼(nvvidconv 유무)에 맞나
+    void t12_filePipeline() {
+        std::printf("[12] VIDEO_SOURCE=file pipeline: nvvidconv after decodebin only when available\n");
+        ::setenv("VIDEO_SOURCE", "file", 1);
+        ::setenv("VIDEO_FILE", "/tmp/x.mp4", 1);
+        ::unsetenv("PIPELINE_STR");
+        ::unsetenv("VIDEO_FILE_CONVERT");
+        const std::string nv = "decodebin ! nvvidconv ! video/x-raw,format=BGRx ! tee";
+        config::PipelineConfig::set_element_probe(nullptr);
+        {
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(c.pipeline_str.find("decodebin ! tee") != std::string::npos &&
+                      c.pipeline_str.find("nvvidconv") == std::string::npos && c.input_is_file,
+                  "no probe (laptop) -> CPU path unchanged");
+        }
+        config::PipelineConfig::set_element_probe([](const char* n) { return std::string(n) == "nvvidconv"; });
+        {
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(c.pipeline_str.find(nv) != std::string::npos &&
+                      c.pipeline_str.find("! videoconvert ! videoscale ! video/x-raw,format=BGR,") != std::string::npos &&
+                      c.pipeline_str_fallback.find("decodebin ! nvvidconv ! video/x-raw,format=BGRx ! videoconvert") !=
+                          std::string::npos,
+                  "nvvidconv present (Jetson) -> system-memory BGRx then the CPU tail (with and without clip branch)");
+        }
+        ::setenv("VIDEO_FILE_CONVERT", "none", 1);
+        {
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(c.pipeline_str.find("nvvidconv") == std::string::npos, "VIDEO_FILE_CONVERT=none -> CPU path");
+        }
+        config::PipelineConfig::set_element_probe(nullptr);
+        ::setenv("VIDEO_FILE_CONVERT", "nvvidconv", 1);
+        {
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(c.pipeline_str.find(nv) != std::string::npos, "VIDEO_FILE_CONVERT=nvvidconv forces it");
+        }
+        ::unsetenv("VIDEO_FILE_CONVERT");
+        ::unsetenv("VIDEO_SOURCE");
+        ::unsetenv("VIDEO_FILE");
+    }
+
     void t11_generatorFailures() {
         std::printf("[11] generator throws / regeneration log count\n");
         {
@@ -396,6 +436,7 @@ int main(int argc, char** argv) {
     t9_durable();
     t10_seqKeys();
     t11_generatorFailures();
+    t12_filePipeline();
 
     std::printf("\nidentity_check: %d passed, %d failed\n", g_pass, g_fail);
     // 성공이면 작업 폴더 정리 (실패면 남겨 조사). 셸 없이 지운다 — system() 반환값 무시 경고·경로 따옴표 문제 없음.
