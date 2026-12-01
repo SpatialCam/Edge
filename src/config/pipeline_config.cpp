@@ -165,9 +165,11 @@ std::string source_for(const std::string& kind, int w, int h, int fps) {
         }
         // Jetson: decodebin 이 HW 디코더(nvv4l2decoder)를 골라 NVMM 으로 내보내는데, 바로 videoconvert 가 붙으면
         // not-negotiated → 입력 재시작만 반복(프레임 0) [실측-Jetson]. nvvidconv 가 있으면 시스템 메모리 BGRx 로
-        // 내린 뒤 공통(CPU) 꼬리로. nvvidconv 는 시스템 메모리 입력도 받으므로 SW 디코더가 골라져도 된다.
-        // VIDEO_FILE_CONVERT=auto(기본)|nvvidconv|none.
-        const std::string conv = get_env("VIDEO_FILE_CONVERT", "auto");
+        // 내린 뒤 공통(CPU) 꼬리로 — HW 디코더 경로는 Jetson 실측 통과(dog1, H.264). SW 디코더가 골라지는 코덱에서도
+        // nvvidconv 가 시스템 메모리 입력을 받아 동작할 것으로 보지만 [미실측]: 협상이 실패하면
+        // VIDEO_FILE_CONVERT=none 으로 끄거나 PIPELINE_STR 을 쓴다. VIDEO_FILE_CONVERT=auto(기본)|nvvidconv|none.
+        std::string conv = get_env("VIDEO_FILE_CONVERT", "auto");
+        for (auto& ch : conv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         if (conv != "auto" && conv != "nvvidconv" && conv != "none")
             spdlog::warn("VIDEO_FILE_CONVERT='{}' unknown (auto|nvvidconv|none) -> auto", conv);
         const bool nv = conv == "nvvidconv" ||

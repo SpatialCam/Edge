@@ -342,6 +342,7 @@ namespace {
         ::setenv("VIDEO_FILE", "/tmp/x.mp4", 1);
         ::unsetenv("PIPELINE_STR");
         ::unsetenv("VIDEO_FILE_CONVERT");
+        ::unsetenv("CLIP_ENABLED");   // 클립 분기 있는 문자열·fallback 둘 다 보려면 기본(켜짐)
         const std::string nv = "decodebin ! nvvidconv ! video/x-raw,format=BGRx ! tee";
         config::PipelineConfig::set_element_probe(nullptr);
         {
@@ -364,6 +365,18 @@ namespace {
             const auto c = config::PipelineConfig::from_env();
             CHECK(c.pipeline_str.find("nvvidconv") == std::string::npos, "VIDEO_FILE_CONVERT=none -> CPU path");
         }
+        ::setenv("VIDEO_FILE_CONVERT", "NONE", 1);
+        {
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(c.pipeline_str.find("nvvidconv") == std::string::npos, "VIDEO_FILE_CONVERT is case-insensitive");
+        }
+        ::setenv("VIDEO_FILE_CONVERT", "nvvid", 1);
+        {
+            LogCapture cap;
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(cap.count("VIDEO_FILE_CONVERT='nvvid' unknown") == 1 && c.pipeline_str.find(nv) != std::string::npos,
+                  "unknown VIDEO_FILE_CONVERT warns once and falls back to auto");
+        }
         config::PipelineConfig::set_element_probe(nullptr);
         ::setenv("VIDEO_FILE_CONVERT", "nvvidconv", 1);
         {
@@ -371,6 +384,19 @@ namespace {
             CHECK(c.pipeline_str.find(nv) != std::string::npos, "VIDEO_FILE_CONVERT=nvvidconv forces it");
         }
         ::unsetenv("VIDEO_FILE_CONVERT");
+        // PLACE_SEAT_TOP_FRAC 파싱(범위 0~1) — 의자·벤치 값으로 넣는 것은 main 의 덮어쓰기
+        ::setenv("PLACE_SEAT_TOP_FRAC", "0.6", 1);
+        {
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(c.graph_tuning.place_seat_top_frac && *c.graph_tuning.place_seat_top_frac == 0.6f,
+                  "PLACE_SEAT_TOP_FRAC=0.6 parsed");
+        }
+        ::setenv("PLACE_SEAT_TOP_FRAC", "1.5", 1);
+        {
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(!c.graph_tuning.place_seat_top_frac, "PLACE_SEAT_TOP_FRAC out of range ignored");
+        }
+        ::unsetenv("PLACE_SEAT_TOP_FRAC");
         ::unsetenv("VIDEO_SOURCE");
         ::unsetenv("VIDEO_FILE");
     }

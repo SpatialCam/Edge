@@ -197,6 +197,16 @@ namespace edge::graph {
             if (pp.pet_top_zr_max > pp.tau_behind)
                 spdlog::warn("graph place: pet_top_zr_max({}) > tau_behind({}) -> no effect above tau_behind",
                              pp.pet_top_zr_max, pp.tau_behind);
+            if (pp.tau_behind < pp.seat_zr_min)
+                spdlog::warn("graph place: tau_behind({}) < seat_zr_min({}) -> the seat buffer can never be ON",
+                             pp.tau_behind, pp.seat_zr_min);
+            if (pp.front_floor_zr_max <= pp.tau_front)
+                spdlog::warn("graph place: front_floor_zr_max({}) <= tau_front({}) -> the feet-below IN_FRONT clause has "
+                             "no effect", pp.front_floor_zr_max, pp.tau_front);
+            if (pp.unseen_release_sec < params.tracker.max_missed_sec)
+                spdlog::warn("graph place: unseen_release_sec({}) < tracker max_missed_sec({}) -> furniture is released "
+                             "while its track is still alive (re-confirmed when seen again)",
+                             pp.unseen_release_sec, params.tracker.max_missed_sec);
         }
         if (fall_aspect_fallen_ >= fall_aspect_standing_)
             spdlog::warn("graph: fall_aspect_fallen({}) >= fall_aspect_standing({}) "

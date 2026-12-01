@@ -581,7 +581,15 @@ int main() {
         rp.ring.window_ns = rp.pre_ns + rp.post_ns + 1'000'000'000ULL + secToNs(static_cast<float>(late_sec));
         // 바이트 상한 = 설정 비트레이트로 window 를 채우는 양의 2배(키프레임/장면 변화 여유), 최소 16 MiB.
         const double ring_bytes = cfg.clip.bitrate_kbps * 1000.0 / 8.0 * (rp.ring.window_ns / 1e9) * 2.0;
-        rp.ring.max_bytes = std::max<std::size_t>(16u << 20, static_cast<std::size_t>(ring_bytes));
+        // 상한 256 MiB: 극단 설정(머무름 병합·트랙 유지 시간을 수백 초로)에서 메모리를 GB 단위로 잡지 않게.
+        // 넘으면 오래된 패킷부터 밀려나 늦은 이벤트 클립이 잘릴 수 있다(truncated 로 표시됨).
+        constexpr double kRingCapBytes = 256.0 * 1024 * 1024;
+        if (ring_bytes > kRingCapBytes)
+            spdlog::warn("clip ring: {:.0f} s window would need {:.0f} MB -> capped at 256 MB (late clips may be "
+                         "truncated; check GRAPH_LOITER_MERGE_SEC / TRACKER_MAX_MISSED_SEC)",
+                         rp.ring.window_ns / 1e9, ring_bytes / (1024.0 * 1024.0));
+        rp.ring.max_bytes = std::max<std::size_t>(16u << 20,
+                                                  static_cast<std::size_t>(std::min(ring_bytes, kRingCapBytes)));
         spdlog::info("clip upload: pre={:.1f}s post={:.1f}s ring={:.1f}s/{} MB, spool max={:.1f} GB "
                      "min_free={:.1f} GB",
                      rp.pre_ns / 1e9, rp.post_ns / 1e9, rp.ring.window_ns / 1e9, rp.ring.max_bytes >> 20,

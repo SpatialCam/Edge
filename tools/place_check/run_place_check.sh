@@ -6,16 +6,21 @@
 #       뒤에 "-- PLACE_TAU_FRONT=0.5" 처럼 설정을 넘기면 그 값으로 돈다(보정 비교).
 # 평가: place_check.py <로그 폴더> <LABELS.csv>
 set -u
-BUILD=$1; OUT=$2; shift 2
+[ $# -ge 3 ] || { sed -n '2,7p' "$0"; exit 2; }
+# 실행은 빌드 폴더 안에서 하므로(../.env) 경로는 모두 절대 경로로 바꾼다
+BUILD=$(realpath "$1"); OUT=$(realpath -m "$2"); shift 2
 VIDS=(); EXTRA=()
 while [ $# -gt 0 ]; do
   if [ "$1" = "--" ]; then shift; EXTRA=("$@"); break; fi
-  VIDS+=("$1"); shift
+  VIDS+=("$(realpath -m "$1")"); shift
 done
 mkdir -p "$OUT"
+declare -A SEEN=()
 for v in "${VIDS[@]}"; do
-  [ -f "$v" ] || continue
-  name=$(basename "$v" .mp4)
+  [ -f "$v" ] || { echo "skip (not a file): $v"; continue; }
+  b=$(basename "$v"); name=${b%.*}   # 로그 이름 = 확장자 뗀 파일 이름 (정답표 file 열과 맞춤)
+  if [ -n "${SEEN[$name]:-}" ]; then echo "skip (same name as ${SEEN[$name]}): $v"; continue; fi
+  SEEN[$name]=$v
   dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$v" | cut -d. -f1)
   t=$(( ${dur:-30} + 8 ))
   W=$(mktemp -d /tmp/sc-place-XXXXXX)

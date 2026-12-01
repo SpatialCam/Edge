@@ -12,18 +12,20 @@
 """
 import collections
 import csv
+import math
 import os
 import re
 import sys
 
-P = re.compile(r"graph: place trk=(\d+) furn=(\d+)\(([^)]*)\) ov=([\d.]+) gap=(-?[\d.]+) zr=(-?[\d.]+) -> (\S+)")
+NUM = r"(-?(?:[\d.]+|inf|nan))"   # spdlog {:.2f} 는 inf/nan 을 그대로 찍는다
+P = re.compile(r"graph: place trk=(\d+) furn=(\d+)\(([^)]*)\) ov=" + NUM + " gap=" + NUM + " zr=" + NUM + r" -> (\S+)")
 SUMMARY = re.compile(r"graph place summary: .*")
 
 
 def q(v, p):
+    v = sorted(x for x in v if math.isfinite(x))
     if not v:
         return float("nan")
-    v = sorted(v)
     return v[min(len(v) - 1, int(round(p * (len(v) - 1))))]
 
 
@@ -42,12 +44,17 @@ def load(path):
 
 
 def main():
+    if len(sys.argv) != 3:
+        print(__doc__)
+        sys.exit(2)
     logdir, labels = sys.argv[1], sys.argv[2]
+    with open(labels, encoding="utf-8") as f:
+        label_rows = list(csv.DictReader(f))
     by_expected_zr = collections.defaultdict(list)
     by_expected_gap = collections.defaultdict(list)
     passed = total = 0
     print(f"{'file':<22} {'furn':<13} {'expect':<10} {'n':>5} {'ON':>5} {'FRONT':>6} {'behind':>6} {'none':>5} verdict")
-    for lab in csv.DictReader(open(labels, encoding="utf-8")):
+    for lab in label_rows:
         name = os.path.splitext(lab["file"])[0]
         exp = lab["expected"]
         log = os.path.join(logdir, name + ".log")
@@ -80,9 +87,10 @@ def main():
         total += 1
         passed += ok
         for r in rows:
-            if r["zr"] > 0:
+            if math.isfinite(r["zr"]) and r["zr"] > 0:   # -1 = 깊이 없음
                 by_expected_zr[exp].append(r["zr"])
-            by_expected_gap[exp].append(r["gap"])
+            if math.isfinite(r["gap"]):
+                by_expected_gap[exp].append(r["gap"])
         print(f"{name:<22} {lab['furniture']:<13} {exp:<10} {n:>5} {frac['ON']:>5.2f} {frac['IN_FRONT']:>6.2f} "
               f"{frac['behind']:>6.2f} {frac['none']:>5.2f} {'PASS' if ok else 'FAIL'}")
     print(f"\npassed {passed}/{total}")

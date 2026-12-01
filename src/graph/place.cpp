@@ -124,16 +124,17 @@ namespace edge::graph {
                     e.first_ns = ts_ns;
                     entries_.emplace(key, e);
                 }
-                Entry& m = entries_.at(key);
-                if (m.released) {   // 옛 자리에서 다시 나타남 — key 는 잇되 지속·관측률로 다시 인정
-                    m.released = false;
-                    m.first_ns = ts_ns;
-                    m.seen = m.total = 0;
-                    m.box = b;
-                }
                 track_key_[t.track_id] = key;
             }
             Entry& e = entries_.at(key);
+            // 풀린 항목이 다시 나타남(새 트랙으로 이어졌든, 같은 트랙이 unseen_release_sec 보다 오래 놓쳤다 돌아왔든)
+            // — key 는 잇되 지속·관측률로 다시 인정
+            if (e.released) {
+                e.released = false;
+                e.first_ns = ts_ns;
+                e.seen = e.total = 0;
+                e.box = b;
+            }
             // 인정된 가구가 훨씬 작게, 원래 박스 안쪽으로만 잡히고 주체가 그 가구를 가리고 있으면 = 가려진 일부 검출
             // → 박스는 그대로 둔다(평균에 넣으면 박스가 줄어 주체와의 겹침이 사라진다). 가리는 주체가 없으면 실제 변화로
             // 보고 받아들인다.
@@ -245,7 +246,9 @@ namespace edge::graph {
                 pet_top = s_bottom >= f.y - p.pet_top_rise * f.height && s_bottom <= f.y + frac * f.height &&
                           x_frac >= 0.5f;
             }
-            if (j.overlap < p.overlap_front && !pet_top) continue;   // 겹치지 않음 → 관계 없음 (진단도 생략)
+            // 의자·벤치를 주체가 거의 다 덮음: 주체가 훨씬 크면 주체 기준 겹침이 overlap_front 보다 작을 수 있다
+            const bool cover_cand = !pet && p.seat_cover_classes.count(cls) && j.cover >= p.seat_cover_min;
+            if (j.overlap < p.overlap_front && !pet_top && !cover_cand) continue;   // 겹치지 않음 → 관계 없음 (진단도 생략)
 
             // 화면 속 사람·창 너머 사람: tv 안에 거의 다 들어가고 tv 보다 충분히 작다
             if (p.screen_classes.count(cls) && j.overlap >= p.screen_contained &&
@@ -264,25 +267,34 @@ namespace edge::graph {
                 if (inv_s && inv_f && *inv_s > 0.0f && *inv_f > 0.0f) j.zr = *inv_f / *inv_s;   // z_s/z_f
             }
             const bool has_z = j.zr > 0.0f;
-            // ON
+            // ON. 깊이가 없어 ON 을 정할 수 없는 자리는 기권(abstain) — 그 프레임은 이 가구의 ON 다수결 분모에서 빠진다.
+            // 기권은 마지막에 ON 이 아닐 때만 (같은 프레임이 ON 이면서 기권이면 분모만 줄어 ON 이 사라진다).
             bool on = false;
+            bool abstain = false;
             if (pet && p.open_below_classes.count(cls)) {
-                // 윗면 규칙만 (밑에 들어감·뒤에서 아랫몸이 가려짐 제외 — 깊이가 있으면 너무 멀면 뒤)
-                on = pet_top && (!has_z || (j.zr >= p.tau_front && j.zr <= p.pet_top_zr_max));
+                // 윗면 규칙만 (밑에 들어감·뒤에서 아랫몸이 가려짐 제외). 깊이가 없으면 "윗면" 과 "뒤에서 아랫몸이
+                // 가려짐" 을 가를 수 없어 기권, 있으면 너무 멀 때(> pet_top_zr_max) 뒤.
+                if (pet_top && !has_z) abstain = true;
+                else on = pet_top && j.zr >= p.tau_front && j.zr <= p.pet_top_zr_max;
             } else {
                 on = j.overlap >= p.overlap_on && j.foot_gap >= p.foot_gap_on && (!has_z || j.zr >= p.tau_front);
-                // 착석 완충: 앉는 가구에서 발을 바닥에 댐(아래끝이 가구 아래끝 근처~조금 아래). 깊이가 가구와 같거나
+                // 착석 완충: 앉는 가구에서 발을 바닥에 댐(아래끝이 가구 아래끝 근처~조금 아래). 깊이가 가구와 비슷하거나
                 // 멀면(seat_zr_min 이상) 앉음 = ON, 가까우면 아래 "앞" 절. 깊이가 없으면 ON 을 정할 수 없어 기권.
                 if (!on && !pet && p.seat_classes.count(cls) && j.overlap >= p.overlap_on &&
                     j.foot_gap >= p.seat_gap_min && j.foot_gap < p.foot_gap_on) {
                     if (has_z) on = j.zr >= p.seat_zr_min;
-                    else if (abstain_on) abstain_on->push_back(e->key);
+                    else abstain = true;
                 }
                 // 의자·벤치 덮음 기준 착석 (깊이 없이도 — 의자를 다 가리면 가구 깊이를 못 잰다)
-                if (!on && !pet && p.seat_cover_classes.count(cls) && j.cover >= p.seat_cover_min &&
-                    j.foot_gap >= p.seat_cover_gap_min && (!has_z || j.zr >= p.tau_front))
+                if (!on && cover_cand && j.foot_gap >= p.seat_cover_gap_min && (!has_z || j.zr >= p.tau_front))
                     on = true;
             }
+            if (abstain && !on && abstain_on) abstain_on->push_back(e->key);
+            // 판정 공백대(의도): 아래 어느 절에도 안 걸리면 관계 없음으로 둔다.
+            //  - 발끝이 가구 아래끝 바로 위(0 < gap < foot_gap_on) + 깊이비 [tau_front, seat_zr_min): ON 의 발 조건도,
+            //    "발 아래 + 가까움" 의 앞 조건도 아님 — 가구 앞에 붙었는지 앉았는지 모호한 자리라 말하지 않는다.
+            //  - 발끝이 가구 아래끝보다 한참 아래(gap < seat_gap_min) + 깊이비 ≥ seat_zr_min: 화면상 아래에 있는데 가구보다
+            //    가깝지 않음 — 기하가 서로 맞지 않는 경우(원근·검출 오차)라 말하지 않는다.
             if (has_z && j.zr > p.tau_behind) {
                 j.relation = 2;   // 뒤 — 보고하지 않음
             } else if (cache.allowed(cls, PlaceRelation::On) && on) {

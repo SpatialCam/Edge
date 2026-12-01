@@ -24,12 +24,13 @@
 //      c) 다른 자리 정착 → 그때 Ended(마지막 반경 내 프레임 시각·박스) → Transit → 새 Started 순서
 //      d) 떠나 계속 이동 → 떠남 확정 + 10 s 에 Ended / e) 보류 중 소멸·endObservation → 즉시 Ended(떠남)
 //      f) 3D 로만 먼 Transit(2D 80 px) → Transit 아님, 대조군(F1 끔) Transit
-//  17) 가구 위치 3차: 착석·앞 구간 분리, 반려동물 의자 좌석·식탁 윗면/뒤, PlaceCache key 재사용(부분 검출·해제 후 재검출),
-//      깊이 없는 프레임의 착석 ON 기권
-//  16) 트랙 유지 시간(초): 1.5 s 끊김은 같은 트랙, 2.5 s 는 새 트랙 — 10 fps·30 fps 같은 결과
 //  13) F1·F2 reviewer 후속: a) 보류 ENDED 정체성·present = 마지막 반경 내 값(보류 중 Re-ID 해석돼도) b) 가려진 채 시간 초과
 //      c) 같은 프레임 Fall + 보류 ENDED(ENDED 먼저) d) settle ≥ dwell 경로 e) 클래스 흔들림 중 보류 → 체류 클래스
 //      f) 시간 초과 뒤 같은 자리 = 새 episode g) 연쇄 이어 붙이기는 최초 anchor 기준(S2) h) ExitedFrame 2D 면제(S3)
+//  14) 가구 기준 위치(EventDTO.places) / 15) 가구 위치 reviewer 후속
+//  16) 트랙 유지 시간(초): 1.5 s 끊김은 같은 트랙, 2.5 s 는 새 트랙 — 10 fps·30 fps 같은 결과
+//  17) 가구 위치 3·4차: 착석·앞 구간 분리(경계 0.9 포함), 반려동물 의자 좌석·식탁 윗면/뒤, PlaceCache key 재사용
+//      (부분 검출·해제 후 재검출·같은 트랙 재검출), 깊이 없는 프레임의 착석 기권, 의자 덮음 착석(깊이 없음·겹침 낮음)
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -1534,7 +1535,8 @@ namespace {
                   en2 ? placesStr(en2->places).c_str() : "?");
         }
         // 15i (S-c·S-d): 사람이 의자에 발을 바닥에 대고 앉음 — 아래끝이 의자 아래끝과 같음(gap 0) → 착석 완충으로 ON.
-        //      깊이가 없으면 완충을 쓰지 않음(앞에 선 것과 구분 못 함) → 관계 없음
+        //      깊이가 없으면 완충은 기권하지만, 의자를 다 덮으므로(cover 1.0) 덮음 규칙으로 ON (4차: 예전 "-" 기대는
+        //      기권이 덮음 ON 과 겹쳐 분모가 0 이 되던 결함에 기대고 있었다)
         {
             auto run = [&](bool with_depth) {
                 FakeDepth dq;
@@ -1550,7 +1552,7 @@ namespace {
             };
             const std::string seated = run(true), nodepth = run(false);
             CHECK(seated == "56:ON", "15i: person seated on a chair (feet on floor) -> ON (%s)", seated.c_str());
-            CHECK(nodepth == "-", "15i: no depth -> seat buffer not used (%s)", nodepth.c_str());
+            CHECK(nodepth == "56:ON", "15i: no depth -> buffer abstains, chair cover rule ON (%s)", nodepth.c_str());
         }
         // 15j (S-a): 의자를 치움 — 안 보이고 아무도 안 가린 채 10 s 넘으면 인정 해제 → 옛 자리에 선 사람은 관계 없음
         {
@@ -1646,6 +1648,10 @@ namespace {
             const std::string near = stayPlaces({couch}, person, &near_dq), same = stayPlaces({couch}, person, &same_dq);
             CHECK(near == "57:FRONT", "17a: standing right against the sofa (gap -0.1, zr 0.8) -> FRONT (%s)", near.c_str());
             CHECK(same == "57:ON", "17a: same layout at sofa depth (zr 1.1) -> seated ON (%s)", same.c_str());
+            FakeDepth edge_dq;
+            edge_dq.furn = [](const cv::Rect&) { return 0.9f; };   // 정확히 경계 (seat_zr_min 포함, 앞 절은 미만)
+            const std::string edge = stayPlaces({couch}, person, &edge_dq);
+            CHECK(edge == "57:ON", "17a: zr exactly 0.9 (seat_zr_min, inclusive) -> ON (%s)", edge.c_str());
         }
         // 17b (S2): 고양이가 의자 좌석 위 — 아래끝이 의자 높이 60 % 지점(0.5 를 넘지만 의자 한계 0.75 안) → ON
         {
@@ -1666,11 +1672,16 @@ namespace {
             CHECK(top == "60:ON", "17c: cat almost entirely above the table -> ON (%s)", top.c_str());
             CHECK(behind == "-", "17c: cat behind the table (farther) -> none (%s)", behind.c_str());
         }
-        // 17d (S7): 의자에 발을 바닥에 대고 앉음, 깊이가 한 프레임 걸러 없음 → 깊이 없는 프레임은 착석 ON 에서 기권 → ON 유지
+        // 17d (S7): 소파에 발을 바닥에 대고 앉음(gap −0.1 = 착석 완충), 깊이가 한 프레임 걸러 없음 → 깊이 없는 프레임은
+        //           착석 ON 에서 기권 → ON 유지 (소파는 덮음 규칙 대상이 아니라 기권만으로 검증된다).
+        //      + 의자에 앉음, 깊이 전혀 없음, 겹침 0.59 ≥ 0.5(착석 완충 기하) + 의자를 다 덮음 → 덮음 규칙 ON
+        //        (완충 기권이 덮음 ON 과 같은 프레임에 겹쳐 ON 이 사라지던 역전의 회귀 시험)
         {
-            FakeDepth dq;
-            const std::string r = stayPlaces({det(400, 300, 150, 200, kChair)}, det(390, 200, 170, 300), &dq, true);
-            CHECK(r == "56:ON", "17d: seated with depth on every other frame -> ON (%s)", r.c_str());
+            FakeDepth dq;   // 깊이비 1.2
+            const std::string r = stayPlaces({couch}, det(300, 180, 150, 450), &dq, true);
+            CHECK(r == "57:ON", "17d: seated on the sofa with depth on every other frame -> ON (%s)", r.c_str());
+            const std::string nd = stayPlaces({det(400, 300, 150, 200, kChair)}, det(390, 200, 170, 300), nullptr);
+            CHECK(nd == "56:ON", "17d: seated on a chair, no depth at all, overlap 0.59 -> ON (%s)", nd.c_str());
         }
         // 17e (S5): PlaceCache 직접 — 앉은 사람이 가린 뒤 소파가 끊겼다가(트랙 소멸) 일부만 새 트랙으로 → 같은 key, 항목 1개
         {
@@ -1709,6 +1720,36 @@ namespace {
             const std::string near = stayPlaces({chair}, person, &near_dq);
             CHECK(nodepth == "56:ON", "17g: seated, covering the chair, no depth -> ON (%s)", nodepth.c_str());
             CHECK(near == "56:FRONT", "17g: covering but clearly nearer (zr 0.4) -> FRONT (%s)", near.c_str());
+            // 카메라 바로 앞에 앉아 주체가 아주 큼: 주체 기준 겹침 0.09 (< overlap_front 0.2) 여도 덮음 후보
+            const std::string big = stayPlaces({chair}, det(300, 0, 400, 500), nullptr);
+            CHECK(big == "56:ON", "17g: subject overlap 0.09 but covering the chair -> ON (%s)", big.c_str());
+        }
+        // 17h (S2-4차): 풀린 뒤 같은 트랙 id 로 다시 잡힘 (unseen_release_sec 1 s < 트랙 유지 시간 — 트랙은 살아 있음)
+        //      → 다시 인정, 같은 key (예전에는 key 매핑이 남아 풀림 상태로 영구히 남았다)
+        {
+            graph::PlaceParams pp4;
+            pp4.unseen_release_sec = 1.0f;
+            graph::PlaceCache cache(pp4);
+            std::unordered_map<int, graph::Track> tracks;
+            int key0 = -1;
+            bool released = false;
+            for (int i = 0; i < 100; ++i) {
+                graph::Track t;
+                t.track_id = 1;
+                t.class_id = kChair;
+                t.box = cv::Rect(400, 300, 150, 200);
+                t.confidence = 0.9f;
+                t.missed_frames = (i >= 30 && i < 50) ? 1 : 0;   // 2 s 놓침 (트랙은 유지)
+                tracks.clear();
+                tracks.emplace(1, t);
+                cache.update(tracks, (i + 1) * kStep);
+                if (i == 29 && cache.stable().size() == 1) key0 = cache.stable()[0]->key;
+                if (i == 49) released = cache.stable().empty();
+            }
+            const auto st = cache.stable();
+            CHECK(key0 > 0 && released && st.size() == 1 && st[0]->key == key0,
+                  "17h: released, same track seen again -> re-confirmed, same key (released=%d n=%zu)", released,
+                  st.size());
         }
         // 17f (nit 1): 의자를 치워 인정 해제 → 같은 자리에 다시 놓음(새 트랙) → 옛 key 를 잇고 1.5 s 뒤 다시 인정
         {
