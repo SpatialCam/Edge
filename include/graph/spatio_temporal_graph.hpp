@@ -136,9 +136,10 @@ namespace edge::graph {
                              std::uint64_t ts_ns, UnknownData d);
     };
 
-    // payload 를 스위치해 RAG 시맨틱 태그 생성(설계문서 Thread3 텍스트 태그).
-    // 서버는 이 문자열을 임베딩(Pinecone), oneof 구조 필드는 정형검색(Postgres).
-    // 화면 밖 이탈(Transit ExitedFrame)은 문장으로 구분된다.
+    // payload 를 스위치해 시맨틱 태그(EventDTO.semantic_tag) 생성 — 영어 한 줄, 로그·진단·구 서버 표시용.
+    // 서버 RAG 의 임베딩 입력은 서버가 구조 필드로 렌더링한 한국어 문장이다(rag_design 5절) — 이 문자열이 아님.
+    // 화면 밖 이탈(Transit ExitedFrame)·관측 단절 Ended 는 문장으로 구분되고, 가구 기준 위치(places)는
+    // 끝에 " on couch" / " in front of tv" 로 붙는다.
     std::string describe(const Event& e);
 
     /**
@@ -365,6 +366,15 @@ namespace edge::graph {
         };
         const SettleStats& settleStats() const { return settle_stats_; }
 
+        // 가구 기준 위치 계측 (main 이 종료 시 요약 로그 — Jetson 비용 측정)
+        struct PlaceStats {
+            long long judged = 0;          // 주체×프레임 판정 호출 (가구가 1개 이상일 때)
+            long long pairs = 0;           // 겹쳐서 실제로 본 (주체, 가구) 쌍
+            long long on = 0, in_front = 0, behind = 0, screen = 0;
+            double total_us = 0.0, max_us = 0.0;
+        };
+        const PlaceStats& placeStats() const { return place_stats_; }
+
         const ObjectTracker& tracker() const { return tracker_; }
         const ReIdStats& reidStats() const { return reid_stats_; }
         // 그룹 NMS 로 지운 검출 누계 (측정 요약용)
@@ -544,6 +554,7 @@ namespace edge::graph {
         mutable SettleStats settle_stats_;   // makeTransit(const) 도 센다
         // 가구 기준 위치
         PlaceCache place_cache_;
+        PlaceStats place_stats_;
         const IDepthQuery* depth_query_ = nullptr;   // update() 동안만 유효
         std::uint64_t place_majority_ns_;
         // 이번 프레임 주체 1개의 관계 판정 (debug 로그 포함)

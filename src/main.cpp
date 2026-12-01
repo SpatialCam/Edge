@@ -292,6 +292,14 @@ int main() {
             const auto defaults = graph_params.place.classes;
             graph_params.place.classes.clear();
             for (const int c : *g.place_classes) {
+                // 주체 클래스(사람·고양이·개 + event_classes)와 COCO 범위 밖은 가구가 아니다.
+                // EVENT_CLASSES 가 비면(= 전체 허용) event_classes 로는 거를 수 없어 기본 주체 클래스로도 거른다.
+                if (c < 0 || c > 79 || graph_params.event_classes.count(c) ||
+                    graph_params.place.subject_classes.count(c)) {
+                    spdlog::warn("config: PLACE_CLASSES {} ignored ({})", c,
+                                 c < 0 || c > 79 ? "not a COCO id 0-79" : "an event (subject) class");
+                    continue;
+                }
                 const auto it = defaults.find(c);
                 graph_params.place.classes[c] = it != defaults.end() ? it->second : 3;
             }
@@ -1119,6 +1127,11 @@ int main() {
                      "z-only moves ignored={} transits rejected by 2D={}",
                      ss.merged, ss.ended_elsewhere, ss.ended_expired, ss.ended_lost, ss.z_only_moves,
                      ss.transit_2d_rejected);
+        const auto& ps = stgraph.placeStats();
+        spdlog::info("graph place summary: judged={} pairs={} (on={} in_front={} behind={} screen={}) "
+                     "judge time mean={:.1f}us max={:.1f}us",
+                     ps.judged, ps.pairs, ps.on, ps.in_front, ps.behind, ps.screen,
+                     ps.judged ? ps.total_us / static_cast<double>(ps.judged) : 0.0, ps.max_us);
     }
     // 측정 요약 (TRACKER_LOG_CLASS_SWITCH=1). orchestrator 가 멈춘 뒤라 graph/tracker 를 만지는 스레드가 없다.
     if (stgraph.tracker().classSwitchLogEnabled()) {

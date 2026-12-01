@@ -25,6 +25,12 @@ namespace edge::graph {
             return p;
         }
 
+        // 가구를 가리는 주체 = 이벤트 대상 클래스 (비면 = 전체 허용이라 PlaceParams 기본 사람·고양이·개 유지)
+        PlaceParams withSubjectClasses(PlaceParams p, const std::set<int>& event_classes) {
+            if (!event_classes.empty()) p.subject_classes = event_classes;
+            return p;
+        }
+
         float dist2(const cv::Point2f& a, const cv::Point2f& b) {
             const float dx = a.x - b.x;
             const float dy = a.y - b.y;
@@ -125,7 +131,7 @@ namespace edge::graph {
           loiter_leave_ns_(toNs(std::max(0.0f, params.loiter_leave_sec))),
           loiter_merge_ns_(toNs(std::max(0.0f, params.loiter_merge_sec))),
           move_require_2d_(params.move_require_2d),
-          place_cache_(params.place),
+          place_cache_(withSubjectClasses(params.place, params.event_classes)),
           place_majority_ns_(toNs(std::max(0.0f, params.place.majority_sec))),
           loiter_radius_rel_(params.loiter_radius_rel),
           transit_dist_rel_(params.transit_dist_rel),
@@ -175,6 +181,13 @@ namespace edge::graph {
                          "min_conf={} persist={}s majority={}s/{}",
                          pp.enabled, cls, pp.tau_front, pp.tau_behind, pp.min_conf, pp.persist_sec, pp.majority_sec,
                          pp.majority_ratio);
+            // 설정 sanity — 동작은 시키되 드러낸다
+            if (pp.tau_front >= pp.tau_behind)
+                spdlog::warn("graph place: tau_front({}) >= tau_behind({}) -> IN_FRONT and behind overlap", pp.tau_front,
+                             pp.tau_behind);
+            if (pp.tau_front > 1.0f)
+                spdlog::warn("graph place: tau_front({}) > 1 -> a subject farther than the furniture counts as IN_FRONT",
+                             pp.tau_front);
         }
         if (fall_aspect_fallen_ >= fall_aspect_standing_)
             spdlog::warn("graph: fall_aspect_fallen({}) >= fall_aspect_standing({}) "
@@ -558,7 +571,9 @@ namespace edge::graph {
             const auto s3 = smoothPosition(trk, ss.pos_hist, ts_ns);
             // 가구 기준 위치: 이번 프레임 판정 → 기록 (이벤트별 시점의 다수결은 이 기록에서)
             std::vector<PlaceVote> place_votes = judgeSubject(trk, ts_ns);
-            st.place.push(ts_ns, place_votes, place_majority_ns_ + 1'000'000'000ULL);
+            const bool place_has_depth = depth_query_ != nullptr;   // 깊이 없는 프레임은 IN_FRONT 다수결에서 기권
+            // 기록은 다수결 창 + 낙하 전이(fall_window) 만큼 — Fall 창은 낙하 시작 전 1 s
+            st.place.push(ts_ns, place_votes, place_has_depth, place_majority_ns_ + fall_window_ns_ + 1'000'000'000ULL);
 
             // Arbitration: Fall > Transit > Loitering. 낮은 쪽도 평가는 한다 —
             // 상태 갱신은 매 관측마다 필요하고, 밀린 후보는 내부 fired 로 소비된다.
@@ -597,9 +612,15 @@ namespace edge::graph {
                 chosen->profile_id = ident.profile_id;
                 chosen->profile_known = ident.known;
                 chosen->present = companions(scene, id);
-                // 가구 기준 위치 — 타입별 시점 (Event::places 주석). Fall 은 넘어지기 직전(이번 프레임 제외).
-                if (chosen->type == EventType::Fall) chosen->places = placesAt(st.place, ts_ns, false);
-                else chosen->places = placesAt(st.place, ts_ns, true);   // Loitering STARTED · Transit Settled
+                // 가구 기준 위치 — 타입별 시점 (Event::places 주석). Fall 은 낙하가 시작되기 전 1 s.
+                if (chosen->type == EventType::Fall) {
+                    // 낙하가 시작되기 전(마지막 직립 표본 = 판정 시각 − transition) 1 s — 넘어지는 중의 프레임은 빼고
+                    const auto& fd = std::get<FallData>(chosen->payload);
+                    const auto tr_ns = static_cast<std::uint64_t>(std::max(0.0f, fd.transition_sec) * 1e9f);
+                    chosen->places = placesAt(st.place, ts_ns > tr_ns ? ts_ns - tr_ns : 0, true);
+                } else {
+                    chosen->places = placesAt(st.place, ts_ns, true);   // Loitering STARTED · Transit Settled
+                }
                 out.push_back(std::move(*chosen));
             }
 
@@ -613,7 +634,7 @@ namespace edge::graph {
                                          : std::nullopt;
             // 이번 관측이 구간 반경 안이었다면 "마지막 반경 내 관측" 의 장면·정체성 갱신 (F2 보류 Ended 용)
             if (ss.seg && ss.seg->last_inside_ns == ts_ns) {
-                ss.seg->place_tally.add(place_votes);   // Ended 의 체류 구간 다수결
+                ss.seg->place_tally.add(place_votes, place_has_depth);   // Ended 의 체류 구간 다수결
                 ss.inside_scene = scene;
                 ss.inside_class_id = trk.class_id;
                 ss.inside_profile_id = ident.profile_id;
@@ -840,13 +861,24 @@ namespace edge::graph {
 
     std::vector<PlaceVote> SpatioTemporalGraph::judgeSubject(const Track& trk, std::uint64_t ts_ns) {
         if (!place_cache_.params().enabled) return {};
-        const auto furniture = place_cache_.stable(ts_ns);
+        const auto furniture = place_cache_.stable();   // 가려진 가구는 캐시가 유지 (update 의 가려짐 규칙)
         if (furniture.empty()) return {};
         const bool dbg = spdlog::should_log(spdlog::level::debug);
-        std::vector<PlaceJudge> diag;
-        auto votes = judgePlaces(trk.box, furniture, depth_query_, place_cache_, dbg ? &diag : nullptr);
+        std::vector<PlaceJudge> diag;   // 계측용으로 항상 모은다 (겹친 쌍만 들어가 작다)
+        const auto t0 = std::chrono::steady_clock::now();
+        auto votes = judgePlaces(trk.box, trk.class_id, furniture, depth_query_, place_cache_, &diag);
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        ++place_stats_.judged;
+        place_stats_.total_us += us;
+        place_stats_.max_us = std::max(place_stats_.max_us, us);
         static const char* kRel[] = {"ON", "IN_FRONT", "behind", "screen"};
         for (const auto& j : diag) {
+            ++place_stats_.pairs;
+            if (j.relation == 0) ++place_stats_.on;
+            else if (j.relation == 1) ++place_stats_.in_front;
+            else if (j.relation == 2) ++place_stats_.behind;
+            else if (j.relation == 3) ++place_stats_.screen;
+            if (!dbg) continue;
             const auto* e = place_cache_.find(j.key);
             spdlog::debug("graph: place trk={} furn={}({}) ov={:.2f} gap={:.2f} zr={:.2f} -> {}", trk.track_id, j.key,
                           e ? cocoName(e->classId()) : "?", j.overlap, j.foot_gap, j.zr,
@@ -860,13 +892,14 @@ namespace edge::graph {
         const auto& pp = place_cache_.params();
         if (!pp.enabled) return {};
         const std::uint64_t from = ts_ns > place_majority_ns_ ? ts_ns - place_majority_ns_ : 0;
-        return toPlaceObjects(h.majority(from, ts_ns, include_now, pp.majority_ratio), place_cache_, pp.max_per_event);
+        return toPlaceObjects(h.majority(from, ts_ns, include_now, pp.majority_ratio, pp.min_window_frames), place_cache_,
+                              pp.max_per_event);
     }
 
     std::vector<PlaceObject> SpatioTemporalGraph::placesOf(const PlaceTally& t) const {
         const auto& pp = place_cache_.params();
         if (!pp.enabled) return {};
-        return toPlaceObjects(t.majority(pp.majority_ratio), place_cache_, pp.max_per_event);
+        return toPlaceObjects(t.majority(pp.majority_ratio, pp.min_window_frames), place_cache_, pp.max_per_event);
     }
 
     bool SpatioTemporalGraph::resolvePending(SettleState& ss, Segment& seg, SettleResult& r) {

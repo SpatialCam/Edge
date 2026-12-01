@@ -23,13 +23,21 @@ namespace edge::graph {
             return -1;
         }
 
-        float minConf(const PlaceParams& p, int cls) {
-            const auto it = p.class_min_conf.find(cls);
-            return it != p.class_min_conf.end() ? it->second : p.min_conf;
+        // 같은 물체로 볼 수 있는 라벨인가 (같은 클래스이거나 같은 그룹 — couch·bed)
+        bool sameKind(const PlaceParams& p, int a, int b) {
+            if (a == b) return true;
+            const int ga = groupOf(p, a);
+            return ga >= 0 && ga == groupOf(p, b);
         }
 
-        // 긴 체류(분 단위)의 구간 누계가 사라진 가구 키를 가리킬 수 있어 정보는 오래 남긴다
-        constexpr std::uint64_t kForgetNs = 3600ULL * 1000000000ULL;
+        // 클래스별 conf 하한 = max(전역 하한, 클래스 하한) — 전역을 올리면 tv 도 따라 오른다
+        float minConf(const PlaceParams& p, int cls) {
+            const auto it = p.class_min_conf.find(cls);
+            return it != p.class_min_conf.end() ? std::max(p.min_conf, it->second) : p.min_conf;
+        }
+
+        std::uint64_t since(std::uint64_t now, std::uint64_t then) { return now > then ? now - then : 0; }
+
     }
 
     // ================= PlaceCache =================
@@ -57,24 +65,43 @@ namespace edge::graph {
 
     void PlaceCache::update(const std::unordered_map<int, Track>& tracks, std::uint64_t ts_ns) {
         if (!p_.enabled) return;
-        std::set<int> touched;   // 이번 프레임 관측된 key (한 key 에 이중 라벨이면 한 번만 센다)
+        // track_id 순으로 (unordered_map 순서가 key 배정을 바꾸지 않게 — 결정적)
+        std::vector<const Track*> obs;
+        std::vector<cv::Rect> subjects;   // 이번 프레임 관측된 주체 (가구를 가리는 쪽)
         for (const auto& kv : tracks) {
             const Track& t = kv.second;
-            if (t.missed_frames > 0 || !p_.classes.count(t.class_id)) continue;
+            if (t.missed_frames > 0) continue;
+            if (p_.subject_classes.count(t.class_id)) subjects.push_back(t.box);
+            if (!p_.classes.count(t.class_id)) continue;
             if (t.confidence < minConf(p_, t.class_id)) continue;
+            obs.push_back(&t);
+        }
+        std::sort(obs.begin(), obs.end(), [](const Track* a, const Track* b) { return a->track_id < b->track_id; });
+
+        std::set<int> touched;   // 이번 프레임 관측된 key (한 key 에 이중 라벨이면 한 번만 센다)
+        for (const Track* tp : obs) {
+            const Track& t = *tp;
             const cv::Rect2f b(t.box);
-            auto tk = track_key_.find(t.track_id);
-            int key = tk != track_key_.end() ? tk->second : -1;
+            int key = -1;
+            if (auto tk = track_key_.find(t.track_id); tk != track_key_.end() && entries_.count(tk->second))
+                key = tk->second;
             if (key < 0) {
-                // 같은 물체 그룹(couch·bed) 의 기존 항목과 크게 겹치면 그 항목으로 합친다
-                const int g = groupOf(p_, t.class_id);
-                if (g >= 0) {
-                    for (auto& e : entries_) {
-                        if (groupOf(p_, e.second.classId()) == g && rectIoU(e.second.box, b) >= p_.same_object_iou &&
-                            ts_ns - e.second.last_ns <= toNs(p_.keep_sec)) {
-                            key = e.first;
-                            break;
-                        }
+                // 같은 물체로 이을 항목: 같은 종류(클래스·그룹)이고 IoU ≥ same_object_iou,
+                // 또는 인정된 항목이면 포함률(교집합 / 작은 쪽) ≥ same_object_contain (앉은 사람이 가려 일부만 검출)
+                float best = 0.0f;
+                for (const auto& kv : entries_) {
+                    const Entry& e = kv.second;
+                    if (!sameKind(p_, e.classId(), t.class_id)) continue;
+                    const float iou = rectIoU(e.box, b);
+                    float score = iou >= p_.same_object_iou ? iou : 0.0f;
+                    if (e.ever_stable) {
+                        const float inter = (e.box & b).area();
+                        const float small = std::min(e.box.area(), b.area());
+                        if (small > 0.0f && inter / small >= p_.same_object_contain) score = std::max(score, inter / small);
+                    }
+                    if (score > best) {
+                        best = score;
+                        key = kv.first;
                     }
                 }
                 if (key < 0) {
@@ -87,44 +114,69 @@ namespace edge::graph {
                 }
                 track_key_[t.track_id] = key;
             }
-            Entry& e = entries_[key];
+            Entry& e = entries_.at(key);
+            // 인정된 가구가 훨씬 작게, 원래 박스 안쪽으로만 잡히면 가려진 일부 검출 → 박스는 그대로 둔다
+            // (앉은 사람이 소파를 가림. 평균에 넣으면 박스가 줄어 주체와의 겹침이 사라진다)
+            bool partial = false;
+            if (e.ever_stable && e.seen > 0) {
+                const float inter = (e.box & b).area();
+                partial = b.area() < 0.7f * e.box.area() && b.area() > 0.0f && inter / b.area() >= p_.same_object_contain;
+            }
             if (!touched.count(key)) {   // 이중 라벨이면 프레임당 한 번만 반영
-                const float a = p_.box_ema;
-                e.box = e.seen == 0 ? b
-                                    : cv::Rect2f(e.box.x + a * (b.x - e.box.x), e.box.y + a * (b.y - e.box.y),
-                                                 e.box.width + a * (b.width - e.box.width),
-                                                 e.box.height + a * (b.height - e.box.height));
+                if (!partial) {
+                    const float a = p_.box_ema;
+                    e.box = e.seen == 0 ? b
+                                        : cv::Rect2f(e.box.x + a * (b.x - e.box.x), e.box.y + a * (b.y - e.box.y),
+                                                     e.box.width + a * (b.width - e.box.width),
+                                                     e.box.height + a * (b.height - e.box.height));
+                }
                 ++e.seen;
                 touched.insert(key);
             }
             ++e.class_votes[t.class_id];
             e.last_ns = ts_ns;
-            e.conf = t.confidence;
         }
-        // 프레임 수 누계(관측률 분모) — 아직 유지 중인 항목만
+        // 프레임 누계·인정·가려짐·정리
+        std::set<int> erased;
         for (auto it = entries_.begin(); it != entries_.end();) {
             Entry& e = it->second;
-            if (ts_ns - e.last_ns <= toNs(p_.keep_sec)) ++e.total;
-            if (ts_ns > e.last_ns && ts_ns - e.last_ns > kForgetNs) it = entries_.erase(it);
-            else ++it;
+            const bool seen_now = touched.count(e.key) > 0;
+            if (since(ts_ns, e.last_ns) <= toNs(p_.keep_sec)) ++e.total;
+            if (!e.ever_stable && seen_now && since(ts_ns, e.first_ns) >= toNs(p_.persist_sec) && e.total > 0 &&
+                static_cast<float>(e.seen) / static_cast<float>(e.total) >= p_.persist_ratio)
+                e.ever_stable = true;
+            if (e.ever_stable && !seen_now) {
+                // 안 보이는 인정 항목: 관측된 주체가 겹쳐 있으면 가려진 것 — 유지
+                const cv::Rect r = e.rect();
+                for (const auto& s : subjects) {
+                    if (s.area() > 0 && static_cast<float>((s & r).area()) / static_cast<float>(s.area()) >= p_.overlap_front) {
+                        e.last_occluded_ns = ts_ns;
+                        break;
+                    }
+                }
+                const std::uint64_t last_evidence = std::max(e.last_ns, e.last_occluded_ns);
+                if (since(ts_ns, last_evidence) > toNs(p_.unseen_release_sec)) e.ever_stable = false;   // 없어짐
+            }
+            // 인정 안 된(또는 풀린) 항목은 keep_sec 넘게 안 보이면 지운다
+            if (!e.ever_stable && since(ts_ns, e.last_ns) > toNs(p_.keep_sec)) {
+                erased.insert(it->first);
+                it = entries_.erase(it);
+            } else {
+                ++it;
+            }
         }
-        // 사라진 트랙 매핑 정리 (key 정보는 entries_ 에 남는다)
+        // 사라진 트랙·지운 항목을 가리키는 매핑 정리 (key=-1 좀비 방지)
         for (auto it = track_key_.begin(); it != track_key_.end();) {
-            if (!tracks.count(it->first)) it = track_key_.erase(it);
+            if (!tracks.count(it->first) || erased.count(it->second)) it = track_key_.erase(it);
             else ++it;
         }
     }
 
-    std::vector<const PlaceCache::Entry*> PlaceCache::stable(std::uint64_t ts_ns) const {
+    std::vector<const PlaceCache::Entry*> PlaceCache::stable() const {
         std::vector<const Entry*> out;
         if (!p_.enabled) return out;
-        for (const auto& kv : entries_) {
-            const Entry& e = kv.second;
-            if (ts_ns < e.last_ns || ts_ns - e.last_ns > toNs(p_.keep_sec)) continue;   // 오래 안 보임
-            if (e.last_ns - e.first_ns < toNs(p_.persist_sec)) continue;                // 아직 짧음
-            if (e.total <= 0 || static_cast<float>(e.seen) / static_cast<float>(e.total) < p_.persist_ratio) continue;
-            out.push_back(&e);
-        }
+        for (const auto& kv : entries_)
+            if (kv.second.ever_stable) out.push_back(&kv.second);
         return out;
     }
 
@@ -140,7 +192,8 @@ namespace edge::graph {
 
     // ================= 판정 =================
 
-    std::vector<PlaceVote> judgePlaces(const cv::Rect& subject, const std::vector<const PlaceCache::Entry*>& furniture,
+    std::vector<PlaceVote> judgePlaces(const cv::Rect& subject, int subject_class,
+                                       const std::vector<const PlaceCache::Entry*>& furniture,
                                        const IDepthQuery* depth, const PlaceCache& cache,
                                        std::vector<PlaceJudge>* diag) {
         std::vector<PlaceVote> out;
@@ -177,13 +230,32 @@ namespace edge::graph {
                 if (inv_s && inv_f && *inv_s > 0.0f && *inv_f > 0.0f) j.zr = *inv_f / *inv_s;   // z_s/z_f
             }
             const bool has_z = j.zr > 0.0f;
+            // ON 판정 — 가구·주체에 따라:
+            //  반려동물 + 아래가 빈 가구(식탁·의자·벤치) = "윗면에 올라섬": 아래끝이 가구 위쪽(on_max_bottom_frac) 안이고
+            //   몸 폭의 절반 이상이 가구 위. 면적 겹침은 낮아도 된다(식탁 위 고양이는 몸이 박스 위로 나옴). 밑에 들어간
+            //   반려동물(아래끝이 아래쪽)은 제외.
+            //  그 밖 = 면적 겹침 ≥ overlap_on 이고 발끝이 가구 안쪽(foot_gap ≥ foot_gap_on),
+            //   또는 앉는 가구에서 착석 완충(발을 바닥에 댐: foot_gap ≥ seat_gap_min, 깊이가 가구와 비슷).
+            bool on2d;
+            const bool pet = p.pet_classes.count(subject_class) > 0;
+            if (pet && p.open_below_classes.count(cls)) {
+                const int s_bottom = subject.y + subject.height;
+                const float x_frac = static_cast<float>(std::max(
+                                         0, std::min(subject.x + subject.width, f.x + f.width) - std::max(subject.x, f.x))) /
+                                     static_cast<float>(std::max(1, subject.width));
+                on2d = s_bottom >= f.y && s_bottom <= f.y + p.on_max_bottom_frac * f.height && x_frac >= 0.5f;
+            } else {
+                on2d = j.overlap >= p.overlap_on && j.foot_gap >= p.foot_gap_on;
+                if (!on2d && !pet && p.seat_classes.count(cls) && has_z && j.overlap >= p.overlap_on &&
+                    j.foot_gap >= p.seat_gap_min && j.zr >= p.tau_front)
+                    on2d = true;   // 착석 완충 (깊이로 "앞에 섬" 과 구분)
+            }
             if (has_z && j.zr > p.tau_behind) {
                 j.relation = 2;   // 뒤 — 보고하지 않음
-            } else if (cache.allowed(cls, PlaceRelation::On) && j.overlap >= p.overlap_on && j.foot_gap >= p.foot_gap_on &&
-                       (!has_z || j.zr >= p.tau_front)) {
+            } else if (cache.allowed(cls, PlaceRelation::On) && on2d && (!has_z || j.zr >= p.tau_front)) {
                 j.relation = 0;
             } else if (cache.allowed(cls, PlaceRelation::InFront) && has_z &&
-                       ((j.zr < p.tau_front) || (j.foot_gap <= 0.0f && j.zr < 1.0f))) {
+                       ((j.zr < p.tau_front) || (j.foot_gap <= 0.0f && j.zr < p.front_floor_zr_max))) {
                 j.relation = 1;   // 깊이 없으면 앞 판정 보류
             }
             if (diag) diag->push_back(j);
@@ -196,18 +268,16 @@ namespace edge::graph {
 
     // ================= 시간 안정화 =================
 
-    void PlaceHistory::push(std::uint64_t ts_ns, std::vector<PlaceVote> votes, std::uint64_t keep_ns) {
-        recent.emplace_back(ts_ns, std::move(votes));
-        while (!recent.empty() && ts_ns > recent.front().first && ts_ns - recent.front().first > keep_ns)
-            recent.pop_front();
-    }
-
     namespace {
-        std::vector<PlaceVote> pickMajority(const std::map<PlaceVote, long long>& counts, long long frames, float ratio) {
+        // ON 은 모든 프레임이 분모, IN_FRONT 는 깊이가 있던 프레임만 분모(깊이 없는 프레임은 기권)
+        std::vector<PlaceVote> pickMajority(const std::map<PlaceVote, long long>& counts, long long frames,
+                                            long long depth_frames, float ratio, int min_frames) {
             std::vector<std::pair<long long, PlaceVote>> v;
-            if (frames <= 0) return {};
-            for (const auto& kv : counts)
-                if (static_cast<float>(kv.second) >= ratio * static_cast<float>(frames)) v.emplace_back(kv.second, kv.first);
+            for (const auto& kv : counts) {
+                const long long denom = kv.first.relation == PlaceRelation::InFront ? depth_frames : frames;
+                if (denom < std::max(1, min_frames)) continue;
+                if (static_cast<float>(kv.second) >= ratio * static_cast<float>(denom)) v.emplace_back(kv.second, kv.first);
+            }
             // 많이 나온 순, 같으면 키·관계 순 (결정적)
             std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
                 return a.first != b.first ? a.first > b.first : a.second < b.second;
@@ -218,29 +288,40 @@ namespace edge::graph {
         }
     }
 
-    std::vector<PlaceVote> PlaceHistory::majority(std::uint64_t from_ns, std::uint64_t to_ns, bool include_to,
-                                                  float ratio) const {
-        std::map<PlaceVote, long long> counts;
-        long long frames = 0;
-        for (const auto& [ts, votes] : recent) {
-            if (ts < from_ns || ts > to_ns || (!include_to && ts == to_ns)) continue;
-            ++frames;
-            for (const auto& v : votes) ++counts[v];
-        }
-        return pickMajority(counts, frames, ratio);
+    void PlaceHistory::push(std::uint64_t ts_ns, std::vector<PlaceVote> votes, bool has_depth, std::uint64_t keep_ns) {
+        recent.push_back(Frame{ts_ns, std::move(votes), has_depth});
+        while (!recent.empty() && ts_ns > recent.front().ts_ns && ts_ns - recent.front().ts_ns > keep_ns)
+            recent.pop_front();
     }
 
-    void PlaceTally::add(const std::vector<PlaceVote>& votes) {
+    std::vector<PlaceVote> PlaceHistory::majority(std::uint64_t from_ns, std::uint64_t to_ns, bool include_to,
+                                                  float ratio, int min_frames) const {
+        std::map<PlaceVote, long long> counts;
+        long long frames = 0, depth_frames = 0;
+        for (const auto& f : recent) {
+            if (f.ts_ns < from_ns || f.ts_ns > to_ns || (!include_to && f.ts_ns == to_ns)) continue;
+            ++frames;
+            if (f.has_depth) ++depth_frames;
+            for (const auto& v : f.votes) ++counts[v];
+        }
+        return pickMajority(counts, frames, depth_frames, ratio, min_frames);
+    }
+
+    void PlaceTally::add(const std::vector<PlaceVote>& votes, bool has_depth) {
         ++frames;
+        if (has_depth) ++depth_frames;
         for (const auto& v : votes) ++counts[v];
     }
 
     void PlaceTally::merge(const PlaceTally& o) {
         frames += o.frames;
+        depth_frames += o.depth_frames;
         for (const auto& kv : o.counts) counts[kv.first] += kv.second;
     }
 
-    std::vector<PlaceVote> PlaceTally::majority(float ratio) const { return pickMajority(counts, frames, ratio); }
+    std::vector<PlaceVote> PlaceTally::majority(float ratio, int min_frames) const {
+        return pickMajority(counts, frames, depth_frames, ratio, min_frames);
+    }
 
     std::vector<PlaceObject> toPlaceObjects(const std::vector<PlaceVote>& votes, const PlaceCache& cache, int max) {
         std::vector<PlaceObject> out;
@@ -251,7 +332,18 @@ namespace edge::graph {
             const PlaceCache::Entry* e = cache.find(v.key);
             if (!e) continue;
             used.insert(v.key);
-            out.push_back(PlaceObject{e->classId(), e->rect(), v.relation});
+            // 같은 물체가 두 항목으로 갈라진 경우(이을 수 없었던 부분 검출): 같은 종류이고 작은 쪽의 대부분이 겹치면 하나만
+            const cv::Rect r = e->rect();
+            bool dup = false;
+            for (const auto& o : out) {
+                const float small = static_cast<float>(std::min(o.box.area(), r.area()));
+                if (sameKind(cache.params(), o.class_id, e->classId()) && small > 0.0f &&
+                    static_cast<float>((o.box & r).area()) / small >= cache.params().same_object_contain) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) out.push_back(PlaceObject{e->classId(), r, v.relation});
         }
         return out;
     }

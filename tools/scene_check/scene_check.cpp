@@ -31,6 +31,7 @@
 // 실행: ./scene_check   (실패 시 exit 1)
 
 #include "graph/spatio_temporal_graph.hpp"
+#include "spatial/depth_map_query.hpp"
 
 #ifdef USE_GRPC
 #include "transmit/event_mapper.hpp"
@@ -1372,6 +1373,240 @@ namespace {
         (void)kChair;
     }
 
+    // ================= 15: 가구 기준 위치 reviewer 후속 =================
+    void testPlacesReview() {
+        std::printf("[15] place review follow-ups (occlusion, re-detection, fall window, under, depth gaps, F2)\n");
+        auto pp = [] {
+            auto p = baseParams();
+            p.loiter_dwell_sec = 1.0f;
+            p.settle_sec = 0.2f;
+            return p;
+        };
+        const cv::Rect couch(100, 300, 600, 300);
+        const cv::Rect sit(300, 150, 150, 350);   // 소파 위 (14a 와 같은 배치)
+        // 15a (S1): 앉은 뒤 소파 검출이 끊김(사람이 가림) — 50 s 동안 안 보여도 STARTED·ENDED 모두 ON
+        {
+            FakeDepth dq;
+            graph::SpatioTemporalGraph g(kW, kH, pp());
+            std::vector<Event> all;
+            for (int i = 0; i < 520; ++i) {
+                std::vector<inference::Detection> d;
+                if (i < 25) d.push_back(det(couch.x, couch.y, couch.width, couch.height, kCouch));   // 2.5 s 뒤 가려짐
+                if (i >= 20) d.push_back(det(sit.x, sit.y, sit.width, sit.height));
+                for (auto& e : g.update(d, (i + 1) * kStep, cv::Mat(), &dq)) all.push_back(std::move(e));
+            }
+            for (auto& e : g.endObservation()) all.push_back(std::move(e));
+            const Event* st = firstOf(all, EventType::Loitering, 0);
+            const Event* en = firstOf(all, EventType::Loitering, 1);
+            CHECK(st && en && placesStr(st->places) == "57:ON" && placesStr(en->places) == "57:ON",
+                  "15a: occluded couch kept (STARTED %s, ENDED %s)", st ? placesStr(st->places).c_str() : "?",
+                  en ? placesStr(en->places).c_str() : "?");
+        }
+        // 15b (S1): 소파가 끊겼다(트랙 소멸) 다시 검출(새 트랙) → 같은 key 로 이어 places 1개, 서 있는 동안도 유지
+        {
+            FakeDepth dq;
+            graph::SpatioTemporalGraph g(kW, kH, pp());
+            std::vector<Event> all;
+            for (int i = 0; i < 120; ++i) {
+                std::vector<inference::Detection> d;
+                if (i < 25 || i >= 60) d.push_back(det(couch.x + (i >= 60 ? 6 : 0), couch.y, couch.width, couch.height, kCouch));
+                if (i >= 20) d.push_back(det(sit.x, sit.y, sit.width, sit.height));
+                for (auto& e : g.update(d, (i + 1) * kStep, cv::Mat(), &dq)) all.push_back(std::move(e));
+            }
+            for (auto& e : g.endObservation()) all.push_back(std::move(e));
+            const Event* en = firstOf(all, EventType::Loitering, 1);
+            CHECK(en && placesStr(en->places) == "57:ON", "15b: re-detected couch reuses its key (ENDED %s)",
+                  en ? placesStr(en->places).c_str() : "?");
+        }
+        // 15c (S3): 0.6 s 에 걸쳐 넘어짐 — 넘어지는 동안은 소파와 관계 없음(뒤로 판정되게 깊이를 바꿈).
+        //           창 끝이 판정 시각이면 ON 이 절반(0.5 < 0.6)이라 비지만, 마지막 직립 표본 기준이면 ON.
+        {
+            int frame = 0;
+            FakeDepth dq;
+            dq.furn = [&frame](const cv::Rect&) { return frame >= 30 ? 3.0f : 1.2f; };
+            const cv::Rect tall_couch(100, 200, 600, 400);
+            graph::SpatioTemporalGraph g(kW, kH, pp());
+            std::vector<Event> all;
+            for (int i = 0; i < 45; ++i) {
+                frame = i;
+                std::vector<inference::Detection> d{det(tall_couch.x, tall_couch.y, tall_couch.width, tall_couch.height, kCouch)};
+                if (i >= 18 && i < 30) d.push_back(det(300, 150, 100, 250));        // 서 있음 (소파 위)
+                else if (i >= 30 && i < 35) d.push_back(det(280, 250, 150, 150));   // 웅크림 (h/w 1.0)
+                else if (i >= 35) d.push_back(det(260, 320, 230, 100));             // 넘어짐 (0.6 s 뒤)
+                for (auto& e : g.update(d, (i + 1) * kStep, cv::Mat(), &dq)) all.push_back(std::move(e));
+            }
+            const Event* fall = firstOf(all, EventType::Fall);
+            const float tr = fall ? std::get<graph::FallData>(fall->payload).transition_sec : -1.0f;
+            CHECK(fall && tr > 0.5f && placesStr(fall->places) == "57:ON",
+                  "15c: slow fall (%.1f s) keeps the place before the fall started (%s)", tr,
+                  fall ? placesStr(fall->places).c_str() : "no fall");
+        }
+        // 15d (S4): 식탁 밑의 반려동물 → ON 아님 / 식탁 위 반려동물(몸이 식탁 박스 위로 나옴, 면적 겹침 0.44) → ON
+        {
+            FakeDepth dq;
+            dq.furn = [](const cv::Rect&) { return 1.0f; };
+            auto run = [&](const cv::Rect& pet) {
+                graph::SpatioTemporalGraph g(kW, kH, pp());
+                std::vector<Event> all;
+                for (int i = 0; i < 60; ++i) {
+                    std::vector<inference::Detection> d{det(300, 200, 400, 300, 60)};   // dining table, 아래끝 500
+                    if (i >= 20) d.push_back(det(pet.x, pet.y, pet.width, pet.height, kDog));
+                    for (auto& e : g.update(d, (i + 1) * kStep, cv::Mat(), &dq)) all.push_back(std::move(e));
+                }
+                const Event* st = firstOf(all, EventType::Loitering, 0);
+                return st ? placesStr(st->places) : std::string("no event");
+            };
+            const std::string under = run(cv::Rect(400, 420, 120, 70));   // 아래끝 490 (식탁 아래쪽 절반)
+            const std::string top = run(cv::Rect(420, 150, 100, 90));     // 아래끝 240 (식탁 위쪽)
+            CHECK(under == "-", "15d: pet under the table is not ON (%s)", under.c_str());
+            CHECK(top == "60:ON", "15d: pet on the table is ON (%s)", top.c_str());
+        }
+        // 15e: 깊이가 한 프레임 걸러 없음 → IN_FRONT 는 깊이 있던 프레임만으로 다수결(기권) → 유지
+        {
+            FakeDepth dq;
+            dq.furn = [](const cv::Rect&) { return 0.5f; };
+            graph::SpatioTemporalGraph g(kW, kH, pp());
+            std::vector<Event> all;
+            for (int i = 0; i < 70; ++i) {
+                std::vector<inference::Detection> d{det(couch.x, couch.y, couch.width, couch.height, kCouch)};
+                if (i >= 20) d.push_back(det(300, 250, 150, 400));   // 소파 앞에 섬
+                for (auto& e : g.update(d, (i + 1) * kStep, cv::Mat(), i % 2 ? &dq : nullptr)) all.push_back(std::move(e));
+            }
+            const Event* st = firstOf(all, EventType::Loitering, 0);
+            CHECK(st && placesStr(st->places) == "57:FRONT", "15e: depth on every other frame -> still IN_FRONT (%s)",
+                  st ? placesStr(st->places).c_str() : "?");
+        }
+        // 15f: 후보 3개 — couch ON·chair FRONT 는 매 프레임, tv FRONT 는 3 프레임 중 2 번(67 %, 다수결은 통과).
+        //      상한 2 → 많이 나온 couch·chair 가 남고 tv 는 key 가 더 작아도 밀린다(같은 횟수면 key 순).
+        {
+            int frame = 0;
+            FakeDepth dq;
+            dq.furn = [&frame](const cv::Rect& r) {
+                if (r.y == 300) return 1.2f;                     // couch → ON
+                if (r.y == 100) return frame % 3 ? 0.5f : 1.2f;   // tv → FRONT 2/3
+                return 0.5f;                                      // chair → FRONT
+            };
+            graph::SpatioTemporalGraph g(kW, kH, pp());
+            std::vector<Event> all;
+            for (int i = 0; i < 70; ++i) {
+                frame = i;
+                std::vector<inference::Detection> d{det(couch.x, couch.y, couch.width, couch.height, kCouch),
+                                                    det(250, 100, 200, 150, kTv), det(320, 290, 200, 150, kChair)};
+                if (i >= 20) d.push_back(det(sit.x, sit.y, sit.width, sit.height));
+                for (auto& e : g.update(d, (i + 1) * kStep, cv::Mat(), &dq)) all.push_back(std::move(e));
+            }
+            const Event* st = firstOf(all, EventType::Loitering, 0);
+            CHECK(st && placesStr(st->places) == "57:ON,56:FRONT",
+                  "15f: 3 candidates -> capped at 2, most frequent first (%s, want 57:ON,56:FRONT)",
+                  st ? placesStr(st->places).c_str() : "?");
+        }
+        // 15g: F2 이어 붙인 episode 의 ENDED, 시간 초과 보류 ENDED 도 체류 구간 다수결 places
+        {
+            FakeDepth dq;
+            auto run = [&](bool comeback) {
+                auto p = pp();
+                p.settle_sec = 0.5f;
+                graph::SpatioTemporalGraph g(kW, kH, p);
+                std::vector<Event> all;
+                for (int i = 0; i < 220; ++i) {
+                    std::vector<inference::Detection> d{det(couch.x, couch.y, couch.width, couch.height, kCouch)};
+                    int x = 300;
+                    if (i >= 40) {
+                        if (comeback) x = i < 70 ? std::min(400, 300 + 20 * (i - 39)) : std::max(300, 400 - 20 * (i - 69));
+                        else x = std::min(1100, 300 + 20 * (i - 39));   // 오른쪽 끝으로 떠나 계속 서 있음(정착 = 다른 자리)
+                    }
+                    if (i >= 20) d.push_back(det(x, sit.y, sit.width, sit.height));
+                    for (auto& e : g.update(d, (i + 1) * kStep, cv::Mat(), &dq)) all.push_back(std::move(e));
+                }
+                for (auto& e : g.endObservation()) all.push_back(std::move(e));
+                return all;
+            };
+            const auto merged = run(true);
+            const Event* en = firstOf(merged, EventType::Loitering, 1);
+            CHECK(en && placesStr(en->places) == "57:ON", "15g: merged episode ENDED places (%s)",
+                  en ? placesStr(en->places).c_str() : "?");
+            const auto left = run(false);
+            const Event* en2 = firstOf(left, EventType::Loitering, 1);
+            CHECK(en2 && placesStr(en2->places) == "57:ON", "15g: held ENDED (left the couch) keeps the stay's place (%s)",
+                  en2 ? placesStr(en2->places).c_str() : "?");
+        }
+        // 15i (S-c·S-d): 사람이 의자에 발을 바닥에 대고 앉음 — 아래끝이 의자 아래끝과 같음(gap 0) → 착석 완충으로 ON.
+        //      깊이가 없으면 완충을 쓰지 않음(앞에 선 것과 구분 못 함) → 관계 없음
+        {
+            auto run = [&](bool with_depth) {
+                FakeDepth dq;
+                graph::SpatioTemporalGraph g(kW, kH, pp());
+                std::vector<Event> all;
+                for (int i = 0; i < 60; ++i) {
+                    std::vector<inference::Detection> d{det(400, 300, 150, 200, kChair)};   // 아래끝 500
+                    if (i >= 20) d.push_back(det(390, 200, 170, 300));                   // 아래끝 500, 겹침 0.59
+                    for (auto& e : g.update(d, (i + 1) * kStep, cv::Mat(), with_depth ? &dq : nullptr)) all.push_back(std::move(e));
+                }
+                const Event* st = firstOf(all, EventType::Loitering, 0);
+                return st ? placesStr(st->places) : std::string("no event");
+            };
+            const std::string seated = run(true), nodepth = run(false);
+            CHECK(seated == "56:ON", "15i: person seated on a chair (feet on floor) -> ON (%s)", seated.c_str());
+            CHECK(nodepth == "-", "15i: no depth -> seat buffer not used (%s)", nodepth.c_str());
+        }
+        // 15j (S-a): 의자를 치움 — 안 보이고 아무도 안 가린 채 10 s 넘으면 인정 해제 → 옛 자리에 선 사람은 관계 없음
+        {
+            FakeDepth dq;
+            dq.furn = [](const cv::Rect&) { return 0.5f; };   // 남아 있었다면 FRONT
+            graph::SpatioTemporalGraph g(kW, kH, pp());
+            std::vector<Event> all;
+            for (int i = 0; i < 200; ++i) {
+                std::vector<inference::Detection> d;
+                if (i < 30) d.push_back(det(400, 300, 150, 200, kChair));   // 3 s 뒤 치움
+                if (i >= 150) d.push_back(det(400, 250, 150, 400));          // 12 s 뒤 그 자리에 섬
+                for (auto& e : g.update(d, (i + 1) * kStep, cv::Mat(), &dq)) all.push_back(std::move(e));
+            }
+            const Event* st = firstOf(all, EventType::Loitering, 0);
+            CHECK(st && st->places.empty(), "15j: removed chair released -> no ghost place (%s)",
+                  st ? placesStr(st->places).c_str() : "?");
+        }
+        // 15k (S-b): 앉은 뒤 소파가 끊겼다가 일부(왼쪽 40 %)만 다시 검출 → IoU 0.42 라도 포함률로 같은 항목 → places 1개
+        {
+            FakeDepth dq;
+            graph::SpatioTemporalGraph g(kW, kH, pp());
+            std::vector<Event> all;
+            for (int i = 0; i < 90; ++i) {
+                std::vector<inference::Detection> d;
+                if (i < 25) d.push_back(det(couch.x, couch.y, couch.width, couch.height, kCouch));
+                else if (i >= 35) d.push_back(det(couch.x, couch.y, 250, couch.height, kCouch));   // 끊김 뒤 일부만
+                if (i >= 20) d.push_back(det(sit.x, sit.y, sit.width, sit.height));
+                for (auto& e : g.update(d, (i + 1) * kStep, cv::Mat(), &dq)) all.push_back(std::move(e));
+            }
+            for (auto& e : g.endObservation()) all.push_back(std::move(e));
+            const Event* en = firstOf(all, EventType::Loitering, 1);
+            CHECK(en && placesStr(en->places) == "57:ON", "15k: partial re-detection joins the same couch (%s)",
+                  en ? placesStr(en->places).c_str() : "?");
+        }
+        // 15h: DepthMapQuery (합성 518 맵, 1280x720 → 518x291 letterbox, 위아래 113 px 띠는 0)
+        {
+            cv::Mat m(518, 518, CV_32FC1, cv::Scalar(0.0f));
+            const float s = 518.0f / 1280.0f;
+            const int py = (518 - static_cast<int>(std::lround(720 * s))) / 2;
+            m(cv::Rect(0, py, 518, 518 - 2 * py)).setTo(1.0f);                       // 배경 inverse depth 1
+            const cv::Rect subj(600, 300, 100, 200);                                  // 원본 좌표
+            const cv::Rect sm(static_cast<int>(subj.x * s), static_cast<int>(subj.y * s + py),
+                              static_cast<int>(subj.width * s) + 1, static_cast<int>(subj.height * s) + 1);
+            m(sm).setTo(3.0f);                                                        // 주체가 더 가까움
+            spatial::DepthMapQuery q(m, s, 0, py);
+            const auto si = q.boxInvDepth(subj);
+            CHECK(si && std::fabs(*si - 3.0f) < 1e-3f, "15h: subject inv depth %.3f", si ? *si : -1.0f);
+            const auto fr = q.regionInvDepth(cv::Rect(400, 200, 500, 400), subj);   // 주체를 뺀 가구 영역 = 배경 1
+            CHECK(fr && std::fabs(*fr - 1.0f) < 1e-3f, "15h: furniture minus subject = %.3f", fr ? *fr : -1.0f);
+            const auto band = q.regionInvDepth(cv::Rect(0, -280, 1280, 300), cv::Rect());   // 위로 넘쳐 띠를 덮는 박스
+            CHECK(band && std::fabs(*band - 1.0f) < 1e-3f, "15h: padding band excluded (median %.3f, want 1)",
+                  band ? *band : -1.0f);
+            const auto covered = q.regionInvDepth(subj, cv::Rect(subj.x - 10, subj.y - 10, subj.width + 20, subj.height + 20));
+            CHECK(!covered, "15h: exclude covering include -> nullopt");
+            const auto outside = q.regionInvDepth(cv::Rect(2000, 2000, 50, 50), cv::Rect());
+            CHECK(!outside && !q.boxInvDepth(cv::Rect(2000, 2000, 50, 50)), "15h: box outside the frame -> nullopt");
+        }
+    }
+
 }  // namespace
 
 int main() {
@@ -1389,6 +1624,7 @@ int main() {
     testFragmentation();
     testFragmentationReview();
     testPlaces();
+    testPlacesReview();
 #ifdef USE_GRPC
     testMapper();
 #else
