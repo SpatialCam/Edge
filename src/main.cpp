@@ -26,6 +26,7 @@
 #include <atomic>
 #include <csignal>
 #include <chrono>
+#include <ctime>
 #include <thread>
 #include <spdlog/spdlog.h>
 
@@ -37,6 +38,7 @@
 #include "transmit/event_mapper.hpp"
 #include "transmit/grpc_client_agent.hpp"
 #include "transmit/grpc_clip_sender.hpp"
+#include "transmit/transmit_security.hpp"
 #else
 #include "clip/logging_clip_sender.hpp"
 #endif
@@ -150,6 +152,27 @@ int main() {
     common::init_logger();
 
     auto cfg = config::PipelineConfig::from_env();
+
+#ifdef USE_GRPC
+    // 전송 보안 설정 검증은 엔진 로드보다 먼저 — 설정 오류(비밀번호 파일 권한, CA 없음)를 수십 초
+    // 기다리지 않고 바로 알린다. 실패하면 시작 거부: 인증 없이/검증 없이 나가는 경로를 만들지 않는다.
+    transmit::SecurityInput sec_in;
+    sec_in.tls = cfg.grpc_tls;
+    sec_in.ca_file = cfg.grpc_tls_ca_file;
+    sec_in.server_name_override = cfg.grpc_tls_server_name;
+    sec_in.secret_file = cfg.device_secret_file;
+    sec_in.camera_id = cfg.camera_id;
+    const transmit::SecuritySetup sec = transmit::prepareTransmitSecurity(sec_in);
+    for (const auto& w : sec.warnings) spdlog::warn("grpc security: {}", w);
+    if (!sec.ok) {
+        spdlog::error("grpc security: {}", sec.error);
+        return 1;
+    }
+    spdlog::info("grpc security: {}", sec.summary);
+    if (cfg.grpc_tls && transmit::clockLooksUnsynced(std::time(nullptr), transmit::buildDateUtc()))
+        spdlog::error("grpc security: system clock is earlier than this build's date -> TLS certificate "
+                      "checks will fail until the clock is synced (check: timedatectl)");
+#endif
 
     std::signal(SIGINT, on_signal);
     // SIGTERM(IDE 의 Stop, systemd stop, kill)도 정상 종료 경로로 → 갤러리 저장이 실행된다.

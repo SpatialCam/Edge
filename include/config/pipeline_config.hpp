@@ -75,6 +75,12 @@ struct PipelineConfig
     // 기본값 사용 → 기본값의 단일 출처는 agent 쪽에 남긴다.
     std::string grpc_server_address;
     std::string camera_id;
+    // 전송 보안 (USE_GRPC). 검증 규칙의 단일 출처 = transmit::prepareTransmitSecurity.
+    // 기본 TLS 켜짐: 평문은 로컬 목 서버/노트북 서버에서만 GRPC_TLS=0 으로 명시.
+    bool        grpc_tls = true;
+    std::string grpc_tls_ca_file = "/etc/ssl/certs/ca-certificates.crt";
+    std::string grpc_tls_server_name;   // 개발용 검증 이름 override. 운영은 빈 값
+    std::string device_secret_file;     // 기기 비밀번호 파일(0600). 값은 config 에 두지 않는다
 
     // ---- 이벤트/트래킹 튜닝 ----
     // nullopt = .env 미지정 → 소유자 Params 의 기본값 사용.

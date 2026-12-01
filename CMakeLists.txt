@@ -123,6 +123,8 @@ list(APPEND EDGE_SOURCES
 
 # transmit 모듈. i_transmitter/logging_transmitter 는 header-only 라 소스 없음.
 # gRPC 매핑/구현부만 USE_GRPC 로 가드 → OFF 여도 파이프라인 전체가 빌드된다.
+# transmit_security: TLS/기기 비밀번호 설정 검증 — grpc 무관(check 에서 gRPC 없이 시험).
+list(APPEND EDGE_SOURCES src/transmit/transmit_security.cpp)
 if(USE_GRPC)
     list(APPEND EDGE_SOURCES
         src/transmit/event_mapper.cpp
@@ -236,6 +238,14 @@ add_executable(identity_check
 )
 target_include_directories(identity_check PRIVATE include ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(identity_check PRIVATE ${OpenCV_LIBS} spdlog::spdlog)
+
+# 전송 보안 자가 검증: 비밀번호 파일/CA 묶음/설정 조합 규칙. gRPC 서버·Redis·카메라·모델 불필요.
+add_executable(transmit_auth_check
+    tools/transmit_auth_check/transmit_auth_check.cpp
+    src/transmit/transmit_security.cpp
+)
+target_include_directories(transmit_auth_check PRIVATE include)
+target_link_libraries(transmit_auth_check PRIVATE spdlog::spdlog)
 
 if(USE_GRPC)
     # 생성 헤더는 빌드 디렉터리에 있으므로 include path 추가

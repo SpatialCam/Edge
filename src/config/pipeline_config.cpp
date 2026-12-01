@@ -286,6 +286,11 @@ PipelineConfig PipelineConfig::from_env() {
                                                  : cfg.grpc_server_address,
                  cfg.camera_id.empty() ? std::string("(agent default)")
                                        : cfg.camera_id);
+    // GRPC_TLS 는 0/1 엄격 파싱. 잘못된 값이면 warn 후 기본값(켜짐) — 오타로 평문이 되지 않게.
+    if (const auto tls = get_env_opt_int("GRPC_TLS", 0, 1)) cfg.grpc_tls = (*tls == 1);
+    cfg.grpc_tls_ca_file     = get_env("GRPC_TLS_CA_FILE", cfg.grpc_tls_ca_file);
+    cfg.grpc_tls_server_name = get_env("GRPC_TLS_SERVER_NAME", "");
+    cfg.device_secret_file   = get_env("DEVICE_SECRET_FILE", "");
 
     cfg.depth_engine_path = get_env("DEPTH_ENGINE_PATH",
                                     "models/depth_anything_v2_vits.fp16.engine");
