@@ -343,6 +343,8 @@ PipelineConfig PipelineConfig::from_env() {
     g.loiter_leave_sec     = get_env_opt_float("GRAPH_LOITER_LEAVE_SEC",     0.0f,  60.0f);
     g.loiter_merge_sec     = get_env_opt_float("GRAPH_LOITER_MERGE_SEC",     0.0f,  60.0f);
     if (const auto m2 = get_env_opt_int("GRAPH_MOVE_REQUIRE_2D", 0, 1)) g.move_require_2d = (*m2 == 1);
+    g.radius_box_k         = get_env_opt_float("GRAPH_RADIUS_BOX_K",         0.0f,  1.0f);
+    g.radius_max_ratio     = get_env_opt_float("GRAPH_RADIUS_MAX_RATIO",     0.001f, 1.0f);
     if (const auto pe = get_env_opt_int("PLACE_ENABLED", 0, 1)) g.place_enabled = (*pe == 1);
     if (const char* pc = std::getenv("PLACE_CLASSES"); pc && *pc) g.place_classes = parse_int_csv(pc);
     g.place_tau_front      = get_env_opt_float("PLACE_TAU_FRONT",            0.01f, 10.0f);

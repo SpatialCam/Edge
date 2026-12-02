@@ -260,6 +260,15 @@ namespace edge::graph {
             // 알려진 한계: 카메라 축 방향으로만 움직이면(다가오기·멀어지기) 떠남·Transit 을 놓칠 수 있다
             // (박스 높이 변화로 보완하는 안은 1차 범위 밖 — 기록만). false = 기존 동작(3D 단독 판정).
             bool move_require_2d = true;
+            // ② 박스 크기 비례 2D 반경. 2D "같은 자리" 반경 R(h) = clamp(k·h, loiter_radius_ratio·W, radius_max_ratio·W),
+            // h = 구간의 반경 내 관측 박스 높이 median (순간 박스가 아님 — 다가오며 커지는 박스가 반경을 키우지 않게).
+            // 적용: F1 의 2D 이동 문턱과 2D 폴백 반경(R), F2 의 같은 자리(2R, 두 구간 중 큰 h),
+            // Transit 2D 거리(max(transit_dist_ratio·W, 2R) — "같은 자리(≤ 2R)는 Transit 아님" 유지, ExitedFrame 은 그대로).
+            // 이유: 카메라 가까운 큰 박스는 정지 중에도 중심이 64 px 넘게 흔들린다(실측-Jetson R0 long.mp4: 3D 로 반경 밖인
+            // 정지 프레임 중 2D 64 px 초과 = 박스 높이 300~600 px 20 %, ≥ 600 px 71 % → k 0.20 이면 9 % / 42 %).
+            // 작은 박스(k·h ≤ 하한)는 지금과 같다. 0 = 끔(고정 반경, 기존 동작).
+            float radius_box_k = 0.0f;
+            float radius_max_ratio = 0.15f;   // R 상한 = 프레임 폭 × 비율 (하한보다 작으면 하한으로)
 
             // ---- 3D 판정 (k-단위). 기본값은 보수적 placeholder — 타겟(Jetson)
             //      에서 debug 로그(평활 Z, disp, transit 거리)로 보정할 것. ----
@@ -389,6 +398,7 @@ namespace edge::graph {
         struct Loc {
             cv::Point2f px{};
             std::optional<spatial::Point3D> p3;
+            float h = 0.0f;   // 기준 박스 높이 px (② Transit 2D 문턱). 0 = 모름 → 고정 반경
         };
 
         // 3D 평활용 표본 (유효 position 만).
@@ -429,12 +439,15 @@ namespace edge::graph {
             // 비어 있음 = 반경 안. loiter_leave_sec 이상 지속되면 구간 종료.
             std::optional<std::uint64_t> outside_since_ns;
             PlaceTally place_tally;               // 반경 내 관측마다 가구 관계 누계 → Ended 의 체류 구간 다수결
+            std::deque<float> heights;            // 반경 내 관측 박스 높이(최근 우선, 상한 있음) → ② 기준 높이
 
             static Segment begin(const cv::Point2f& c, std::uint64_t ts_ns);
             void add(const std::optional<spatial::Point3D>& s3);
+            void addHeight(int h);
+            float hRef() const;                             // heights 의 median (없으면 0)
             std::optional<spatial::Point3D> ref3d() const;  // 반경 판정 기준점
             std::optional<spatial::Point3D> pos3d() const;  // 구간 좌표(보고용)
-            Loc loc() const { return Loc{anchor, pos3d()}; }
+            Loc loc() const { return Loc{anchor, pos3d(), hRef()}; }
         };
 
         // ---- 이벤트별 상태 (helper 가 자기 상태만 보도록 타입으로 분리) ----
@@ -447,6 +460,7 @@ namespace edge::graph {
             std::uint64_t since_ns = 0;   // episode 시작 (이어 붙이면 새 구간이 물려받는다)
             std::uint64_t opened_ns = 0;  // 떠남 확정 시각 (보류 시간 기준)
             PlaceTally place_tally;       // 이어 붙이면 새 구간이 물려받는다
+            float h_ref = 0.0f;           // 떠난 구간의 기준 박스 높이 (② 같은 자리 2R 판정)
         };
 
         struct SettleState {                      // Loitering / Transit
@@ -551,6 +565,12 @@ namespace edge::graph {
         std::uint64_t loiter_leave_ns_;
         std::uint64_t loiter_merge_ns_;
         bool move_require_2d_;
+        float radius_box_k_;     // ② (0 = 끔)
+        float radius_max_px_;    // ② R 상한 px
+        // ② 2D 반경 R(h) — F1·2D 폴백·F2(×2)·Transit 2D 문턱의 단일 출처. 끔이면 loiter_radius_px_.
+        float radiusPx(float h) const;
+        // Transit 2D 문턱(프레임 폭 비율): max(transit_dist_ratio, 2R(max(a.h, b.h))/W). ExitedFrame 은 transit_dist_ratio.
+        float transitRatio2d(const Loc& a, const Loc& b, TransitEnd end) const;
         mutable SettleStats settle_stats_;   // makeTransit(const) 도 센다
         // 가구 기준 위치
         PlaceCache place_cache_;

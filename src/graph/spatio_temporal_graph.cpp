@@ -71,6 +71,7 @@ namespace edge::graph {
         }
 
         constexpr std::size_t kMaxSegSamples = 32;  // 구간 3D 표본 상한(최근 우선)
+        constexpr std::size_t kMaxSegHeights = 90;  // ② 기준 높이 표본 상한(최근 우선, 30 fps 에서 약 3 s)
         // 반경 판정 기준점은 구간 첫 K 개 평활값의 median 으로 만든 뒤 고정.
         // 계속 갱신하면 걷는 동안 기준점이 사람을 따라가(creep) 반경을 못 벗어난다.
         // K 는 스윕(3/4/5)으로 선정: 3 만 느린 걸음 검출과 지터 내성을 둘 다 만족.
@@ -102,6 +103,19 @@ namespace edge::graph {
         if (samples.size() > kMaxSegSamples) samples.pop_front();
     }
 
+    void SpatioTemporalGraph::Segment::addHeight(int h) {
+        heights.push_back(static_cast<float>(h));
+        if (heights.size() > kMaxSegHeights) heights.pop_front();
+    }
+
+    float SpatioTemporalGraph::Segment::hRef() const {
+        if (heights.empty()) return 0.0f;
+        std::vector<float> v(heights.begin(), heights.end());
+        const auto mid = v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2);
+        std::nth_element(v.begin(), mid, v.end());
+        return *mid;   // 짝수 개면 위쪽 중앙값 — 반경 하한·상한 사이 값이라 충분
+    }
+
     std::optional<spatial::Point3D> SpatioTemporalGraph::Segment::ref3d() const {
         return median3(ref.begin(), ref.end());
     }
@@ -112,7 +126,7 @@ namespace edge::graph {
     }
 
     SpatioTemporalGraph::Loc SpatioTemporalGraph::SettleState::lastLoc() const {
-        return Loc{centroid(last_box), last3d};
+        return Loc{centroid(last_box), last3d, static_cast<float>(last_box.height)};
     }
 
     // ================= SpatioTemporalGraph =================
@@ -131,6 +145,8 @@ namespace edge::graph {
           loiter_leave_ns_(toNs(std::max(0.0f, params.loiter_leave_sec))),
           loiter_merge_ns_(toNs(std::max(0.0f, params.loiter_merge_sec))),
           move_require_2d_(params.move_require_2d),
+          radius_box_k_(std::max(0.0f, params.radius_box_k)),
+          radius_max_px_(static_cast<float>(frame_width) * std::max(0.0f, params.radius_max_ratio)),
           place_cache_(withSubjectClasses(params.place, params.event_classes)),
           place_majority_ns_(toNs(std::max(0.0f, params.place.majority_sec))),
           loiter_radius_rel_(params.loiter_radius_rel),
@@ -172,6 +188,14 @@ namespace edge::graph {
                          "out-of-radius frame (no hysteresis)");
         spdlog::info("graph: episode merge window={:.1f}s (F2, 0=off), movement requires 2D={} (F1)",
                      loiter_merge_ns_ / 1e9, move_require_2d_);
+        if (radius_box_k_ > 0.0f) {
+            spdlog::info("graph: box-relative 2D radius k={} -> R=clamp(k*h, {:.0f}px, {:.0f}px), h = segment median box "
+                         "height (F1 / 2D fallback, F2 2R, Transit 2D >= 2R)",
+                         radius_box_k_, loiter_radius_px_, std::max(loiter_radius_px_, radius_max_px_));
+            if (radius_max_px_ <= loiter_radius_px_)
+                spdlog::warn("graph: radius_max({}px) <= loiter radius({}px) -> box-relative radius has no effect",
+                             radius_max_px_, loiter_radius_px_);
+        }
         {
             const auto& pp = place_cache_.params();
             std::string cls;
@@ -721,6 +745,17 @@ namespace edge::graph {
         return median3(v.begin(), v.end());
     }
 
+    float SpatioTemporalGraph::radiusPx(float h) const {
+        if (radius_box_k_ <= 0.0f) return loiter_radius_px_;
+        return std::clamp(radius_box_k_ * h, loiter_radius_px_, std::max(loiter_radius_px_, radius_max_px_));
+    }
+
+    float SpatioTemporalGraph::transitRatio2d(const Loc& a, const Loc& b, TransitEnd end) const {
+        // ExitedFrame: 경계 접촉 + 소멸이 이동의 증거라 반경으로 문턱을 올리지 않는다(기존 문턱 그대로).
+        if (radius_box_k_ <= 0.0f || end == TransitEnd::ExitedFrame) return transit_dist_ratio_;
+        return std::max(transit_dist_ratio_, 2.0f * radiusPx(std::max(a.h, b.h)) / static_cast<float>(frame_width_));
+    }
+
     std::optional<TransitData> SpatioTemporalGraph::makeTransit(
         const Loc& a, const Loc& b, TransitEnd end) const {
         TransitData d;
@@ -737,10 +772,11 @@ namespace edge::graph {
             // (F1 이전 3D 판정과 같게 — 회귀 방지).
             if (move_require_2d_ && end != TransitEnd::ExitedFrame) {
                 const float ratio2d = dist2(a.px, b.px) / static_cast<float>(frame_width_);
-                if (ratio2d < transit_dist_ratio_) {
+                const float thr2d = transitRatio2d(a, b, end);   // ②: 같은 자리(≤ 2R)는 Transit 아님
+                if (ratio2d < thr2d) {
                     ++settle_stats_.transit_2d_rejected;
                     spdlog::debug("graph: transit cand rejected: 2D dist={:.3f}W < {:.3f}W (z-only)", ratio2d,
-                                  transit_dist_ratio_);
+                                  thr2d);
                     return std::nullopt;
                 }
             }
@@ -750,9 +786,10 @@ namespace edge::graph {
         }
         else {
             const float ratio = dist2(a.px, b.px) / static_cast<float>(frame_width_);
+            const float thr = transitRatio2d(a, b, end);
             spdlog::debug("graph: transit cand 2D dist={:.3f}W (thr {:.3f}W)",
-                          ratio, transit_dist_ratio_);
-            if (ratio < transit_dist_ratio_) return std::nullopt;
+                          ratio, thr);
+            if (ratio < thr) return std::nullopt;
             d.from = cv::Point3f(a.px.x, a.px.y, 0.0f);
             d.to = cv::Point3f(b.px.x, b.px.y, 0.0f);
             d.metric_3d = false;
@@ -771,6 +808,7 @@ namespace edge::graph {
             ss.seg = Segment::begin(c, ts_ns);
             ss.seg->last_inside_box = trk.box;
             ss.seg->add(s3);
+            ss.seg->addHeight(trk.box.height);
             return r;
         }
         Segment& seg = *ss.seg;
@@ -781,16 +819,19 @@ namespace edge::graph {
         const bool use3d = s3 && ref;
         const float disp2d = dist2(c, seg.anchor);
         const float disp = use3d ? dist3(*s3, *ref) : disp2d;
-        const float radius = use3d ? loiter_radius_rel_ : loiter_radius_px_;
+        // ②: 끔이면 고정 반경(median 계산도 생략)
+        const float radius2d = radius_box_k_ > 0.0f ? radiusPx(seg.hRef()) : loiter_radius_px_;
+        const float radius = use3d ? loiter_radius_rel_ : radius2d;
         // 줄 앞부분(trk..dwell)은 tools/frag_stats/frag_from_debug_log.py 가 읽는 형식 — 바꾸지 말 것
+        // (d2 의 분모 = 이 구간의 2D 반경 R(h). ② 끔이면 고정 반경)
         spdlog::debug("graph: trk={} {} disp={:.3f} r={:.3f} Z={:.3f} dwell={:.1f}s d2={:.1f}/{:.1f}px",
                       trk.track_id, use3d ? "3D" : "2D", disp, radius,
-                      s3 ? s3->z : -1.0f, elapsed(ts_ns, seg.since_ns) / 1e9, disp2d, loiter_radius_px_);
+                      s3 ? s3->z : -1.0f, elapsed(ts_ns, seg.since_ns) / 1e9, disp2d, radius2d);
 
         bool moved = disp > radius;
         // F1: 3D 로 반경 밖이어도 화면상(2D) 이동이 2D 반경 안이면 이동이 아니다 (Z drift 만으로는 떠나지 않음).
         // 2D 폴백 판정은 이미 2D 라 그대로.
-        if (moved && use3d && move_require_2d_ && disp2d <= loiter_radius_px_) {
+        if (moved && use3d && move_require_2d_ && disp2d <= radius2d) {
             moved = false;
             ++settle_stats_.z_only_moves;
         }
@@ -816,7 +857,7 @@ namespace edge::graph {
                 if (auto e = makeLoiterEnd(trk.track_id, trk.class_id, seg.last_inside_box, seg,
                                            seg.last_inside_ns)) {
                     ss.pending = PendingEnd{std::move(*e), seg.episode_anchor, seg.episode_seq, seg.since_ns, ts_ns,
-                                            seg.place_tally};
+                                            seg.place_tally, seg.hRef()};
                     r.pending_opened = true;
                 }
             }
@@ -830,6 +871,7 @@ namespace edge::graph {
             seg = Segment::begin(c, ts_ns);
             seg.last_inside_box = trk.box;
             seg.add(s3);
+            seg.addHeight(trk.box.height);
             return r;
         }
 
@@ -838,6 +880,7 @@ namespace edge::graph {
         seg.last_inside_ns = ts_ns;
         seg.last_inside_box = trk.box;
         seg.add(s3);
+        seg.addHeight(trk.box.height);
         const std::uint64_t dwell_ns = elapsed(ts_ns, seg.since_ns);
 
         // 정착 확정 → B 확정 → A→B Transit 판정. A 는 판정 후 소비(성립 여부 무관):
@@ -933,7 +976,8 @@ namespace edge::graph {
         if (!ss.pending) return false;
         PendingEnd& p = *ss.pending;
         const float d = dist2(seg.anchor, p.anchor);
-        if (d <= 2.0f * loiter_radius_px_) {
+        const float limit = 2.0f * radiusPx(std::max(seg.hRef(), p.h_ref));   // ②: 끔이면 2 × 고정 반경
+        if (d <= limit) {
             // 같은 자리 재정착 → 같은 episode 를 이어 간다: 새 Started 없음, Ended 는 나중에 한 번(총 체류).
             // since_ns 를 물려받아 Ended dwell = episode 시작 ~ 마지막 반경 내 관측 (잠깐 떠난 시간 포함).
             seg.loiter_fired = true;
@@ -942,7 +986,7 @@ namespace edge::graph {
             seg.episode_anchor = p.anchor;   // 다음 떠남·재정착도 최초 자리와 비교
             seg.place_tally.merge(p.place_tally);   // Ended 는 이어 붙인 전체 체류의 다수결
             spdlog::debug("graph: episode {} continues (re-settled {:.1f}px from its anchor, limit {:.1f}px)",
-                          p.episode_seq, d, 2.0f * loiter_radius_px_);
+                          p.episode_seq, d, limit);
             ss.pending.reset();
             ++settle_stats_.merged;
             return true;

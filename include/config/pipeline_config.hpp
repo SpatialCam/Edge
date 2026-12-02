@@ -103,6 +103,8 @@ struct PipelineConfig
         std::optional<float> loiter_leave_sec;
         std::optional<float> loiter_merge_sec;   // F2 (0 = 끔)
         std::optional<bool>  move_require_2d;    // F1
+        std::optional<float> radius_box_k;       // ② 박스 크기 비례 2D 반경 (0 = 끔)
+        std::optional<float> radius_max_ratio;   // ② R 상한 (× 프레임 폭)
         // 가구 기준 위치 (PlaceParams). place_classes 는 COCO id 목록 — 관계 허용은 기본 표(tv·microwave 는 앞만), 표에 없는 id 는 둘 다
         std::optional<bool>  place_enabled;
         std::optional<std::set<int>> place_classes;

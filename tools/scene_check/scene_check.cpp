@@ -33,6 +33,9 @@
 //  17) 가구 위치 3·4차: 착석·앞 구간 분리(경계 0.9 포함), 반려동물 의자 좌석·식탁 윗면/뒤, PlaceCache key 재사용
 //      (부분 검출·해제 후 재검출·같은 트랙 재검출), 깊이 없는 프레임의 착석 기권, 의자 덮음 착석(깊이 없음·겹침 낮음),
 //      사람 ON 은 앉거나 눕는 가구만(식탁 뒤 사람 → 없음, 변기 → ON, 개는 식탁 위 ON)
+//  18) ② 박스 크기 비례 2D 반경 R = clamp(k·h, 0.05W, 0.15W): a) F1 — 큰 박스(h 600) 100 px 흔들림은 떠남 아님(k 0 은 떠남),
+//      작은 박스·12a Z 흐름은 k 0 과 이벤트 동일, F2 켬이면 떠남→재병합 왕복이 없어짐 b) 상한 0.15W
+//      c) Transit 2D 문턱 = max(0.15W, 2R) d) F2 같은 자리 = 2R(큰 h)
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -817,12 +820,14 @@ namespace {
 
     // 정지한 사람 + 평활 Z 가 몇 초 주기로 ±0.15 흐름 (실측 long.mp4 정지 구간 Z 범위 p50 0.15 를 흉내).
     // 박스(2D)는 고정. 60 s, 10 fps.
-    std::vector<Event> runZDrift(bool f1, float merge_sec, graph::SpatioTemporalGraph::SettleStats* st = nullptr) {
+    std::vector<Event> runZDrift(bool f1, float merge_sec, graph::SpatioTemporalGraph::SettleStats* st = nullptr,
+                                 float radius_box_k = 0.0f) {
         auto p = baseParams();
         p.loiter_dwell_sec = 3.0f;
         p.settle_sec = 1.0f;
         p.move_require_2d = f1;
         p.loiter_merge_sec = merge_sec;
+        p.radius_box_k = radius_box_k;
         graph::SpatioTemporalGraph g(kW, kH, p);
         std::vector<Event> all;
         for (int i = 0; i < 600; ++i) {
@@ -1869,6 +1874,116 @@ namespace {
         }
     }
 
+    // ================= 18: ② 박스 크기 비례 2D 반경 =================
+    // 사람(박스 높이 h)이 5 s 머문 뒤 옆으로 dx px 를 20 px/프레임으로 옮겨 7 s 머문다. 옮기는 동안 평활 전 Z 를 0.40 → z1 로
+    // 바꿔 3D 로는 반경(0.10) 밖 — 떠남 여부는 F1 의 2D 문턱(R)이 정한다. 3D 위치는 Z 만 바뀜(X·Y 고정).
+    struct ShiftOut {
+        std::vector<Event> evs;
+        graph::SpatioTemporalGraph::SettleStats st;
+    };
+    ShiftOut runShift(float k, int h, int dx, float z1, float merge_sec, float max_ratio = 0.15f) {
+        auto p = baseParams();
+        p.loiter_dwell_sec = 3.0f;
+        p.settle_sec = 1.0f;
+        p.loiter_merge_sec = merge_sec;
+        p.radius_box_k = k;
+        p.radius_max_ratio = max_ratio;
+        graph::SpatioTemporalGraph g(kW, kH, p);
+        ShiftOut out;
+        const int w = std::max(100, h / 3);    // 20 px 이동마다 IoU ≥ 0.67 → 같은 트랙
+        const int x0 = 300, y = (kH - h) / 2;  // 경계에서 떨어진 자리
+        for (int i = 0; i < 120; ++i) {
+            const int moved = i < 50 ? 0 : std::min(dx, 20 * (i - 49));
+            const float f = dx > 0 ? static_cast<float>(moved) / static_cast<float>(dx) : 1.0f;
+            const float z = 0.40f + (z1 - 0.40f) * f;
+            std::vector<inference::Detection> d{detP(x0 + moved, y, w, h, 0.02f, -0.05f, z)};
+            for (auto& e : g.update(d, (i + 1) * kStep)) out.evs.push_back(std::move(e));
+        }
+        for (auto& e : g.endObservation()) out.evs.push_back(std::move(e));
+        out.st = g.settleStats();
+        return out;
+    }
+
+    bool sameEvents(const std::vector<Event>& a, const std::vector<Event>& b) {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i)
+            if (a[i].type != b[i].type || a[i].timestamp_ns != b[i].timestamp_ns || a[i].track_id != b[i].track_id ||
+                a[i].box != b[i].box)
+                return false;
+        return true;
+    }
+
+    void testBoxRadius() {
+        std::printf("[18] box-relative 2D radius (k*h clamped, F1 / F2 2R / Transit 2D >= 2R)\n");
+        // 18a F1: 큰 박스(h 600)의 100 px 흔들림 — k 0 은 떠남(64 px 밖), k 0.20 은 R 120 안 → 같은 episode.
+        //     F2 끔(merge 0)으로 F1 만 본다.
+        {
+            const auto off = runShift(0.0f, 600, 100, 0.60f, 0.0f);
+            const auto on = runShift(0.20f, 600, 100, 0.60f, 0.0f);
+            const auto c0 = countFrag(off.evs), c1 = countFrag(on.evs);
+            CHECK(c0.started == 2 && c0.ended == 2 && c0.transits == 0,
+                  "18a k=0, h600 shift 100px: leaves (started=%d ended=%d transits=%d, want 2/2/0)", c0.started,
+                  c0.ended, c0.transits);
+            CHECK(c1.started == 1 && c1.ended == 1 && c1.transits == 0,
+                  "18a k=0.20, h600 shift 100px: same episode (started=%d ended=%d transits=%d, want 1/1/0)",
+                  c1.started, c1.ended, c1.transits);
+            CHECK(on.st.z_only_moves > 0, "18a k=0.20: counted as z-only moves (%lld)", on.st.z_only_moves);
+            // 작은 박스(h 150): k·h = 30 < 하한 64 → 지금과 같음 (떠남) + 이벤트가 k 0 과 완전히 같다
+            const auto s0 = runShift(0.0f, 150, 100, 0.60f, 0.0f);
+            const auto s1 = runShift(0.20f, 150, 100, 0.60f, 0.0f);
+            const auto cs = countFrag(s1.evs);
+            CHECK(cs.started == 2, "18a k=0.20, h150 shift 100px: leaves like k=0 (started=%d)", cs.started);
+            CHECK(sameEvents(s0.evs, s1.evs), "18a h150: k=0.20 events identical to k=0 (%zu vs %zu)", s0.evs.size(),
+                  s1.evs.size());
+            // [12a] Z drift(박스 h 300 → 60 < 64) 도 k 0.20 에서 이벤트 동일
+            CHECK(sameEvents(runZDrift(true, 10.0f), runZDrift(true, 10.0f, nullptr, 0.20f)),
+                  "18a 12a z-drift (h300): k=0.20 events identical to k=0");
+            // F2 켬(10 s): k 0 은 떠남 → 같은 자리 재병합(왕복), k 0.20 은 처음부터 떠나지 않음 (R0 의 제자리 흔들림)
+            const auto m0 = runShift(0.0f, 600, 100, 0.60f, 10.0f);
+            const auto m1 = runShift(0.20f, 600, 100, 0.60f, 10.0f);
+            CHECK(m0.st.merged == 1 && countFrag(m0.evs).started == 1,
+                  "18a merge on, k=0: left and re-merged (merged=%lld started=%d)", m0.st.merged,
+                  countFrag(m0.evs).started);
+            CHECK(m1.st.merged == 0 && countFrag(m1.evs).started == 1,
+                  "18a merge on, k=0.20: never left (merged=%lld started=%d)", m1.st.merged, countFrag(m1.evs).started);
+        }
+        // 18b 상한: k 0.5 × h 600 = 300 → 상한 0.15W = 192 px. 230 px 이동은 떠남. 상한 0.30W(384) 면 R 300 안이라 안 떠남.
+        {
+            const auto capped = countFrag(runShift(0.5f, 600, 230, 0.60f, 0.0f, 0.15f).evs);
+            const auto wide = countFrag(runShift(0.5f, 600, 230, 0.60f, 0.0f, 0.30f).evs);
+            CHECK(capped.started == 2, "18b R capped at 0.15W=192px: 230px shift leaves (started=%d)", capped.started);
+            CHECK(wide.started == 1, "18b cap 0.30W: R=k*h=300px, 230px shift stays (started=%d)", wide.started);
+        }
+        // 18c Transit 2D 문턱 = max(0.15W=192, 2R). h 600, k 0.20 → 2R = 240. 3D 는 0.40 (≥ 0.25).
+        {
+            const auto t0 = runShift(0.0f, 600, 220, 0.80f, 0.0f);
+            const auto t1 = runShift(0.20f, 600, 220, 0.80f, 0.0f);
+            const auto t2 = runShift(0.20f, 600, 300, 0.80f, 0.0f);
+            const auto c0 = countFrag(t0.evs), c1 = countFrag(t1.evs), c2 = countFrag(t2.evs);
+            CHECK(c0.transits == 1 && c0.started == 2, "18c k=0: 220px >= 192px -> Transit (transits=%d started=%d)",
+                  c0.transits, c0.started);
+            CHECK(c1.transits == 0 && c1.started == 2,
+                  "18c k=0.20: 220px < 2R=240px -> leave but no Transit (transits=%d started=%d)", c1.transits,
+                  c1.started);
+            CHECK(t1.st.transit_2d_rejected >= 1, "18c k=0.20: Transit rejected by 2D (%lld)",
+                  t1.st.transit_2d_rejected);
+            CHECK(c2.transits == 1, "18c k=0.20: 300px >= 2R -> Transit (transits=%d)", c2.transits);
+        }
+        // 18d F2 같은 자리 = 2R(max h): h 600 이 200 px 옮겨 정착 — k 0.20 은 2R 240 안 → 이어 붙임,
+        //     k 0 은 2R 128 밖 → 다른 자리(보류 Ended 배출 + 새 Started)
+        {
+            const auto f1 = runShift(0.20f, 600, 200, 0.60f, 10.0f);
+            const auto f0 = runShift(0.0f, 600, 200, 0.60f, 10.0f);
+            const auto c1 = countFrag(f1.evs), c0 = countFrag(f0.evs);
+            CHECK(f1.st.merged == 1 && c1.started == 1 && c1.transits == 0,
+                  "18d k=0.20: 200px re-settle within 2R=240 merges (merged=%lld started=%d transits=%d)",
+                  f1.st.merged, c1.started, c1.transits);
+            CHECK(f0.st.ended_elsewhere == 1 && c0.started == 2,
+                  "18d k=0: 200px > 2R=128 -> ended elsewhere (elsewhere=%lld started=%d)", f0.st.ended_elsewhere,
+                  c0.started);
+        }
+    }
+
 }  // namespace
 
 int main() {
@@ -1889,6 +2004,7 @@ int main() {
     testPlacesReview();
     testTrackTimeout();
     testPlacesReview3();
+    testBoxRadius();
 #ifdef USE_GRPC
     testMapper();
 #else
