@@ -16,7 +16,16 @@
 # 선택 env:
 #   REID_GALLERY_FILE (기본 <eval-dir>/gallery.yaml — 세션 사이에 유지), CLIP_SPOOL_DIR (기본 <eval-dir>/spool),
 #   MANIFEST (기본 <eval-dir>/videos/MANIFEST.sha256 — intake.sh 출력, 옆의 DURATIONS.tsv 도 읽음), LOG_LEVEL (기본 debug), REDIS_HOST/REDIS_PORT,
-#   SKIP_NTP_CHECK=1, SKIP_REDIS_CHECK=1 (리허설용 — 평가 재생에서는 쓰지 말 것)
+#   MIN_TAIL_SEC (기본 20), ALLOW_SHORT_TAIL=1, SKIP_NTP_CHECK=1, SKIP_REDIS_CHECK=1 (리허설용 — 평가 재생에서는 쓰지 말 것)
+#
+# 이벤트 보관(빌드에 따라 다름 — <build-dir>/CMakeCache.txt 의 USE_REDIS 로 판단):
+#   USE_REDIS=ON : 종료 때 큐에 남은 이벤트를 Redis 에 넣고 다음 실행이 보낸다. 사전 점검 = Redis PING(bash /dev/tcp,
+#                  redis-cli 불필요), 비우기 실행 뒤 store_pending=0 확인.
+#   USE_REDIS=OFF: 메모리 보관만(12-02 기준 Jetson build-jetson). 종료 중엔 수용만 하고 보내지 않으므로 파일 끝에서
+#                  닫힌 이벤트(열린 episode 의 Ended)는 사라진다. → 영상 끝에 검은 화면 ≥ MIN_TAIL_SEC 초가 있어야 한다
+#                  (트랙 소멸 2 s + F2 보류 10 s 안에 Ended 가 재생 중에 나가 서버로 전송됨). intake.sh --pad-tail 25 가 넣고
+#                  DURATIONS.tsv 3열에 적는다 — 사전 점검이 그 값을 확인. 실행마다 "lost at shutdown" 수를 기록한다.
+#   클립 스풀은 디스크(CLIP_SPOOL_DIR)라 두 경우 모두 다음 실행·비우기 실행이 올린다.
 #
 # 인자:
 #   --playlist FILE   한 줄에 영상 경로 하나(# 주석·빈 줄 무시). 순서대로 재생
@@ -27,8 +36,12 @@
 #   --build-dir DIR   기본 ~/Edge/build-jetson        --eval-dir DIR 기본 ~/eval64
 #   --dry-run         사전 점검과 실행할 명령만 출력
 #
-# SSH 가 끊겨도 계속되게:  tmux new -d -s eval 'bash ~/Edge/tools/eval_replay/replay.sh --playlist ... --tag ...'
-#   (tmux 가 없으면: nohup setsid bash ~/Edge/tools/eval_replay/replay.sh ... > ~/eval64/nohup_<tag>.out 2>&1 &)
+# SSH 가 끊겨도 계속되게 (Jetson 에 tmux 없음 — 12-02 확인):
+#   cd ~/Edge/build-jetson && CAMERA_ID=… GRPC_SERVER_ADDRESS=… GRPC_TLS=1 DEVICE_SECRET_FILE=… EXPECT_HEAD=… \
+#     nohup setsid bash ~/Edge/tools/eval_replay/replay.sh --playlist … --tag … [--start-at HH:MM] \
+#     > ~/eval64/nohup_<tag>.out 2>&1 < /dev/null &
+#   진행 확인: tail -f ~/eval64/nohup_<tag>.out   중단: pkill -INT -f eval_replay/replay.sh; pkill -INT -x edge_capture
+#   (tmux 가 있으면: tmux new -d -s eval '<위 env> bash ~/Edge/tools/eval_replay/replay.sh …')
 #
 # 출력: <eval-dir>/runs/<tag>_<시각>/  runs.tsv, <run_id>.log(첫 줄 T0_SCRIPT=…), drain.log, gallery_before.yaml, summary.csv
 set -uo pipefail
@@ -109,9 +122,19 @@ check "no other edge_capture running" '! pgrep -x edge_capture >/dev/null'
 if [ "${SKIP_NTP_CHECK:-0}" = 1 ]; then warn "SKIP_NTP_CHECK=1 (wall_time/hour depends on the clock)"; else
     check "clock NTP-synchronized" '[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]'
 fi
-if [ "${SKIP_REDIS_CHECK:-0}" = 1 ]; then warn "SKIP_REDIS_CHECK=1 (events queued at shutdown may be lost)"; else
-    check "redis PONG (${REDIS_HOST:-127.0.0.1}:${REDIS_PORT:-6379})" \
-        '[ "$(redis-cli -h "${REDIS_HOST:-127.0.0.1}" -p "${REDIS_PORT:-6379}" ping 2>/dev/null)" = PONG ]'
+# 이벤트 보관 방식 = 빌드 옵션 (위 설명). CMakeCache 가 없으면 메모리 보관으로 보고 같은 규칙(검은 꼬리)을 적용한다.
+if grep -q '^USE_REDIS:BOOL=ON' "$BUILD_DIR/CMakeCache.txt" 2>/dev/null; then STORE_BUILD=redis; else STORE_BUILD=memory; fi
+echo "  info event store build: $STORE_BUILD"
+redis_ping() {   # redis-cli 없이 RESP PING → +PONG (엣지는 Redis 비밀번호를 쓰지 않음)
+    timeout 3 bash -c 'exec 3<>/dev/tcp/"$1"/"$2" && printf "PING\r\n" >&3 && IFS= read -r -t 2 l <&3 && [ "${l%$'"'"'\r'"'"'}" = "+PONG" ]' \
+        _ "${REDIS_HOST:-127.0.0.1}" "${REDIS_PORT:-6379}" 2>/dev/null
+}
+if [ "$STORE_BUILD" = redis ]; then
+    if [ "${SKIP_REDIS_CHECK:-0}" = 1 ]; then warn "SKIP_REDIS_CHECK=1 (events queued at shutdown may be lost)"; else
+        check "redis PING -> +PONG (${REDIS_HOST:-127.0.0.1}:${REDIS_PORT:-6379})" 'redis_ping'
+    fi
+else
+    warn "memory-only build (USE_REDIS=OFF): events still queued at shutdown are lost -> every video needs a black tail >= ${MIN_TAIL_SEC:-20}s"
 fi
 # TLS (평가 서버 = EC2 nginx, GRPC_TLS=1): 엣지와 같은 CA·검증 이름으로 handshake + 인증서 검증 + ALPN h2(gRPC 는 HTTP/2) +
 # 만료 여유. 인증서 유효기간 판정은 시계에 달려 있다 → 위 NTP 확인과 짝. 기기 비밀번호(인증)는 여기서 보내지 않는다
@@ -166,7 +189,14 @@ while IFS= read -r line || [ -n "$line" ]; do
     want=""
     [ -f "$MANIFEST" ] && want=$(awk -v b="$(basename -- "$f")" '{n=$2; sub(/^\*/, "", n); sub(/.*\//, "", n); if (n == b) {print $1; exit}}' "$MANIFEST")
     if [ "$s" != "$want" ]; then echo "  FAIL sha256 mismatch or not in manifest: $f"; fail=1; continue; fi
-    echo "  ok   $(basename -- "$f")  ${d}s  sha256 ${s:0:12}…"
+    # 메모리 보관 빌드: 검은 꼬리(intake --pad-tail, DURATIONS.tsv 3열) 가 MIN_TAIL_SEC 이상이어야 마지막 Ended 가 재생 중에 나간다
+    tail_s=$(awk -F'\t' -v b="$(basename -- "$f")" '$1 == b {print $3; exit}' "$(dirname -- "$MANIFEST")/DURATIONS.tsv" 2>/dev/null)
+    if [ "$STORE_BUILD" = memory ] && [ "${ALLOW_SHORT_TAIL:-0}" != 1 ] &&
+       ! awk -v t="${tail_s:-}" -v m="${MIN_TAIL_SEC:-20}" 'BEGIN{exit !(t != "" && t + 0 >= m + 0)}'; then
+        echo "  FAIL black tail ${tail_s:-unknown}s < ${MIN_TAIL_SEC:-20}s (memory-only build; re-run intake.sh --pad-tail 25, or ALLOW_SHORT_TAIL=1): $f"
+        fail=1; continue
+    fi
+    echo "  ok   $(basename -- "$f")  ${d}s  tail ${tail_s:-?}s  sha256 ${s:0:12}…"
     FILES+=("$f"); DURS+=("$d"); SHAS+=("$s")
 done < "$PLAYLIST"
 [ ${#FILES[@]} -gt 0 ] || { echo "  FAIL playlist has no playable video"; fail=1; }
@@ -228,7 +258,7 @@ for i in "${!FILES[@]}"; do
         "$t0" "$run_id" "$f" "$s" "$d" "$HEAD_SHORT" "$CAMERA_ID" > "$log"
     echo "replay: [$(( i + 1 ))/${#FILES[@]}] $run_id (${d}s, timeout ${to}s) T0=$t0"
     (cd "$BUILD_DIR" && env "${COMMON_ENV[@]}" VIDEO_SOURCE=file "VIDEO_FILE=$f" \
-        timeout -s INT "$to" ./edge_capture) >> "$log" 2>&1
+        timeout -s INT "$to" ./edge_capture) < /dev/null >> "$log" 2>&1
     rc=$?
     status=ok
     if grep -q "using PIPELINE_STR override" "$log"; then status=PIPELINE_STR_USED
@@ -243,6 +273,9 @@ for i in "${!FILES[@]}"; do
     af=$(sed -n 's/.*auth_failures=\([0-9]*\).*/\1/p' <<<"$tot")
     [ "${af:-0}" -gt 0 ] && status="${status}+auth_failures=$af"
     [ "${acc:-0}" -gt 0 ] && [ "${snt:-0}" -eq 0 ] && status="${status}+not_sent"
+    # 메모리 보관 빌드에서 종료 때 남은 이벤트 = 사라짐 (검은 꼬리가 충분하면 0)
+    lost=$(grep -o "transmit: [0-9]* event(s) held only in memory are lost" "$log" | grep -o '[0-9]\+' | head -n 1)
+    [ "${lost:-0}" -gt 0 ] && status="${status}+lost_at_shutdown=$lost"
     printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$run_id" "$f" "$s" "$d" "$t0" "$(date --iso-8601=ns)" \
         "$rc" "$status" "$HEAD_SHORT" "$CAMERA_ID" >> "$TSV"
     echo "replay:   exit=$rc status=$status"
@@ -250,7 +283,7 @@ for i in "${!FILES[@]}"; do
         die "PIPELINE_STR override was used — stopping the session (would replay the file in a loop)"
     fi
     case "$status" in
-        *auth_failures=*) die "server rejected the device credentials ($CAMERA_ID) — stopping; events stay in Redis and are sent once fixed" ;;
+        *auth_failures=*) die "server rejected the device credentials ($CAMERA_ID) — stopping (redis build: events kept for retry; memory-only build: unsent events of this run are lost)" ;;
     esac
     [ "$status" != ok ] && warn "$run_id status=$status (see $log)"
     [ $(( i + 1 )) -lt ${#FILES[@]} ] && sleep "$GAP"
@@ -264,11 +297,13 @@ if [ "$DRAIN" -gt 0 ]; then
     printf "T0_SCRIPT=%s run_id=drain head=%s camera_id=%s\n" "$t0" "$HEAD_SHORT" "$CAMERA_ID" > "$dlog"
     echo "replay: drain ${DRAIN}s (black test source)"
     (cd "$BUILD_DIR" && env "${COMMON_ENV[@]}" VIDEO_SOURCE=test TEST_PATTERN=black \
-        timeout -s INT "$DRAIN" ./edge_capture) >> "$dlog" 2>&1
+        timeout -s INT "$DRAIN" ./edge_capture) < /dev/null >> "$dlog" 2>&1
     rc=$?
+    # 메모리 보관 빌드는 넘겨받을 이벤트가 없다(store_pending 은 항상 0) → 클립 스풀만 의미 있음
     sp=$(grep -o "store_pending=[0-9]*" "$dlog" | tail -n 1 | cut -d= -f2)
+    [ "$STORE_BUILD" = memory ] && sp=0
     cp_=$(grep "clip upload: totals" "$dlog" | grep -o "spool pending=[0-9]*" | tail -n 1 | cut -d= -f2)
-    status="store_pending=${sp:-?} spool_pending=${cp_:-?}"
+    status="store=$STORE_BUILD store_pending=${sp:-?} spool_pending=${cp_:-?}"
     printf "drain\t-\t-\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$DRAIN" "$t0" "$(date --iso-8601=ns)" "$rc" "$status" \
         "$HEAD_SHORT" "$CAMERA_ID" >> "$TSV"
     echo "replay:   drain exit=$rc $status"

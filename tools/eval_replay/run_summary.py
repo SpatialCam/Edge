@@ -43,6 +43,7 @@ CONTINUES = re.compile(r"graph: episode \d+ continues")
 LOSSES = re.compile(r"input: losses=(\d+), restored=(\d+)")
 YOLO = re.compile(r"totals: yolo_inferred=(\d+)")
 IDENT = re.compile(r"identity known=(\d+), seen_before=(\d+), new_unknown=(\d+)")
+LOST = re.compile(r"transmit: (\d+) event\(s\) held only in memory are lost at shutdown")
 
 
 def parse_ts(line):
@@ -108,6 +109,8 @@ def summarize(path, fps):
                 r["input_losses"] = int(m.group(1))
             elif (m := YOLO.search(line)):
                 r["yolo_inferred"] = int(m.group(1))
+            elif (m := LOST.search(line)):
+                r["lost_at_shutdown"] = int(m.group(1))
             if (m := IDENT.search(line)):
                 r["new_unknown"] = int(m.group(3))
     r["transits"] = max(tr_count, 0)
@@ -156,6 +159,8 @@ def flags(r, tsv_row):
             out.append("duration estimated from log")
     if r["accepted"] is None:
         out.append("no transmit totals (killed?)")
+    if r.get("lost_at_shutdown"):
+        out.append(f"lost_at_shutdown={r['lost_at_shutdown']}")
     if r.get("auth_failures"):
         out.append(f"auth_failures={r['auth_failures']}")
     if r["run_id"] != "drain" and r["accepted"] and not r["sent"]:

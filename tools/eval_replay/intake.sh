@@ -56,7 +56,7 @@ mkdir -p -- "$OUT/orig" "$OUT/eval" "$OUT/ffprobe"
 OUT="$(cd -- "$OUT" && pwd)"
 SRC_CSV="$OUT/SOURCES.csv"
 MANIFEST="$OUT/MANIFEST.sha256"
-DURS_TSV="$OUT/DURATIONS.tsv"   # Jetson 에 ffprobe/gst-discoverer 가 없을 때 replay.sh 가 읽는 길이
+DURS_TSV="$OUT/DURATIONS.tsv"   # replay.sh 가 읽음: 길이(ffprobe/gst-discoverer 없을 때) + 검은 꼬리(메모리 보관 빌드 점검)
 : > "$MANIFEST"; : > "$DURS_TSV"
 
 probe() {   # probe <file> <json_out>
@@ -114,7 +114,7 @@ for f in "${FILES[@]}"; do
     [ "$ok" = ok ] || die "$b: converted file failed verification: $esum (orig duration $odur, pad $PAD)"
     esha=$(sha256sum -- "$e" | cut -d' ' -f1)
     echo "$esha  $stem.mp4" >> "$MANIFEST"
-    printf '%s\t%s\n' "$stem.mp4" "$edur" >> "$DURS_TSV"
+    printf '%s\t%s\t%s\n' "$stem.mp4" "$edur" "$PAD" >> "$DURS_TSV"   # 이름 · 길이 · 덧붙인 검은 꼬리(s)
     scene=""; [[ "$stem" =~ ^(set[A-Z]+)_ ]] && scene="${BASH_REMATCH[1]}"
     ROWS+=("$stem.mp4|$scene|$b|$osha|$osum|$esha|$esum|$edur")
     echo "intake:   -> eval/$stem.mp4  $esum  sha256 ${esha:0:12}…"
