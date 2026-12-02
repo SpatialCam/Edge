@@ -269,6 +269,10 @@ namespace edge::graph {
             // 작은 박스(k·h ≤ 하한)는 지금과 같다. 0 = 끔(고정 반경, 기존 동작).
             float radius_box_k = 0.0f;
             float radius_max_ratio = 0.15f;   // R 상한 = 프레임 폭 × 비율 (하한보다 작으면 하한으로)
+            // ② 적용 범위. false(기본) = 위 전부(F1·2D 폴백·F2 2R·Transit 2D). true = 정지 판정(checkSettle 의 2D 반경:
+            // F1 문턱 + 깊이 없는 2D 폴백)에만 R(h), F2 같은 자리(2R)와 Transit 2D 문턱은 고정 반경 그대로.
+            // 이유(실측-Jetson R1): 전부 적용하면 F2 의 2R 이 실제 이동(138~238 px)까지 이어 붙였다 — F1 이득만 남기는 변형.
+            bool radius_box_f1_only = false;
 
             // ---- 3D 판정 (k-단위). 기본값은 보수적 placeholder — 타겟(Jetson)
             //      에서 debug 로그(평활 Z, disp, transit 거리)로 보정할 것. ----
@@ -567,8 +571,11 @@ namespace edge::graph {
         bool move_require_2d_;
         float radius_box_k_;     // ② (0 = 끔)
         float radius_max_px_;    // ② R 상한 px
+        bool radius_box_f1_only_;   // ② 정지 판정에만 적용 (F2·Transit 은 고정 반경)
         // ② 2D 반경 R(h) — F1·2D 폴백·F2(×2)·Transit 2D 문턱의 단일 출처. 끔이면 loiter_radius_px_.
         float radiusPx(float h) const;
+        // F2·Transit 이 쓰는 반경: f1_only 면 고정 반경, 아니면 radiusPx
+        float sharedRadiusPx(float h) const;
         // Transit 2D 문턱(프레임 폭 비율): max(transit_dist_ratio, 2R(max(a.h, b.h))/W). ExitedFrame 은 transit_dist_ratio.
         float transitRatio2d(const Loc& a, const Loc& b, TransitEnd end) const;
         mutable SettleStats settle_stats_;   // makeTransit(const) 도 센다

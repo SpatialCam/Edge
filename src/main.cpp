@@ -296,6 +296,7 @@ int main() {
         overridden += override_if_set(graph_params.move_require_2d,      g.move_require_2d);
         overridden += override_if_set(graph_params.radius_box_k,         g.radius_box_k);
         overridden += override_if_set(graph_params.radius_max_ratio,     g.radius_max_ratio);
+        overridden += override_if_set(graph_params.radius_box_f1_only,   g.radius_box_f1_only);
         overridden += override_if_set(graph_params.place.enabled,        g.place_enabled);
         overridden += override_if_set(graph_params.place.tau_front,      g.place_tau_front);
         overridden += override_if_set(graph_params.place.tau_behind,     g.place_tau_behind);
@@ -374,14 +375,15 @@ int main() {
                  graph_params.tracker.iou_thresh, graph_params.tracker.max_missed_sec);
     spdlog::info("graph settle: radius_ratio={}, dwell={}s, settle={}s, leave={}s, merge={}s, move_2d={}, "
                  "radius_rel={}, transit_rel={}, transit_ratio={}, smooth={}s/{}, exit_margin={}px, "
-                 "radius_box_k={}, radius_max_ratio={}",
+                 "radius_box_k={}, radius_max_ratio={}, radius_box_scope={}",
                  graph_params.loiter_radius_ratio, graph_params.loiter_dwell_sec,
                  graph_params.settle_sec, graph_params.loiter_leave_sec,
                  graph_params.loiter_merge_sec, graph_params.move_require_2d,
                  graph_params.loiter_radius_rel,
                  graph_params.transit_dist_rel, graph_params.transit_dist_ratio,
                  graph_params.smooth_window_sec, graph_params.smooth_min_samples,
-                 graph_params.exit_margin_px, graph_params.radius_box_k, graph_params.radius_max_ratio);
+                 graph_params.exit_margin_px, graph_params.radius_box_k, graph_params.radius_max_ratio,
+                 graph_params.radius_box_f1_only ? "f1" : "all");
     spdlog::info("graph fall: standing>={}, fallen<={}, window={}s, descent>={}, z_cons<={}",
                  graph_params.fall_aspect_standing, graph_params.fall_aspect_fallen,
                  graph_params.fall_window_sec, graph_params.fall_descent_min,

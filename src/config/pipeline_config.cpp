@@ -345,6 +345,12 @@ PipelineConfig PipelineConfig::from_env() {
     if (const auto m2 = get_env_opt_int("GRAPH_MOVE_REQUIRE_2D", 0, 1)) g.move_require_2d = (*m2 == 1);
     g.radius_box_k         = get_env_opt_float("GRAPH_RADIUS_BOX_K",         0.0f,  1.0f);
     g.radius_max_ratio     = get_env_opt_float("GRAPH_RADIUS_MAX_RATIO",     0.001f, 1.0f);
+    if (const char* sc = std::getenv("GRAPH_RADIUS_BOX_SCOPE"); sc && *sc) {
+        const std::string s(sc);
+        if (s == "all") g.radius_box_f1_only = false;
+        else if (s == "f1") g.radius_box_f1_only = true;
+        else spdlog::warn("GRAPH_RADIUS_BOX_SCOPE='{}' is not all|f1 -> ignored (default all)", s);
+    }
     if (const auto pe = get_env_opt_int("PLACE_ENABLED", 0, 1)) g.place_enabled = (*pe == 1);
     if (const char* pc = std::getenv("PLACE_CLASSES"); pc && *pc) g.place_classes = parse_int_csv(pc);
     g.place_tau_front      = get_env_opt_float("PLACE_TAU_FRONT",            0.01f, 10.0f);

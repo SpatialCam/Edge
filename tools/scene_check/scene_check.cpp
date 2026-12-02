@@ -36,6 +36,9 @@
 //  18) ② 박스 크기 비례 2D 반경 R = clamp(k·h, 0.05W, 0.15W): a) F1 — 큰 박스(h 600) 100 px 흔들림은 떠남 아님(k 0 은 떠남),
 //      작은 박스·12a Z 흐름은 k 0 과 이벤트 동일, F2 켬이면 떠남→재병합 왕복이 없어짐 b) 상한 0.15W
 //      c) Transit 2D 문턱 = max(0.15W, 2R) d) F2 같은 자리 = 2R(큰 h)
+//  19) ② 적용 범위 f1(GRAPH_RADIUS_BOX_SCOPE=f1): a) F1 이득은 그대로(100 px 흔들림 떠남 아님) b) F2 같은 자리는 고정 2R(128) —
+//      180 px 실제 이동은 all 이면 이어 붙고 f1 이면 다른 자리 c) Transit 2D 는 고정 0.15W — 220 px 는 all 이면 기각, f1 이면 Transit
+//      d) k 0 · 작은 박스 · 12a Z 흐름은 범위와 무관하게 이벤트 동일
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -821,13 +824,14 @@ namespace {
     // 정지한 사람 + 평활 Z 가 몇 초 주기로 ±0.15 흐름 (실측 long.mp4 정지 구간 Z 범위 p50 0.15 를 흉내).
     // 박스(2D)는 고정. 60 s, 10 fps.
     std::vector<Event> runZDrift(bool f1, float merge_sec, graph::SpatioTemporalGraph::SettleStats* st = nullptr,
-                                 float radius_box_k = 0.0f) {
+                                 float radius_box_k = 0.0f, bool radius_box_f1_only = false) {
         auto p = baseParams();
         p.loiter_dwell_sec = 3.0f;
         p.settle_sec = 1.0f;
         p.move_require_2d = f1;
         p.loiter_merge_sec = merge_sec;
         p.radius_box_k = radius_box_k;
+        p.radius_box_f1_only = radius_box_f1_only;
         graph::SpatioTemporalGraph g(kW, kH, p);
         std::vector<Event> all;
         for (int i = 0; i < 600; ++i) {
@@ -1881,13 +1885,15 @@ namespace {
         std::vector<Event> evs;
         graph::SpatioTemporalGraph::SettleStats st;
     };
-    ShiftOut runShift(float k, int h, int dx, float z1, float merge_sec, float max_ratio = 0.15f) {
+    ShiftOut runShift(float k, int h, int dx, float z1, float merge_sec, float max_ratio = 0.15f,
+                      bool f1_only = false) {
         auto p = baseParams();
         p.loiter_dwell_sec = 3.0f;
         p.settle_sec = 1.0f;
         p.loiter_merge_sec = merge_sec;
         p.radius_box_k = k;
         p.radius_max_ratio = max_ratio;
+        p.radius_box_f1_only = f1_only;
         graph::SpatioTemporalGraph g(kW, kH, p);
         ShiftOut out;
         const int w = std::max(100, h / 3);    // 20 px 이동마다 IoU ≥ 0.67 → 같은 트랙
@@ -1984,6 +1990,59 @@ namespace {
         }
     }
 
+    // ================= 19: ② 적용 범위 f1 (정지 판정에만 R(h)) =================
+    // runShift 의 떠남은 loiter_leave(1 s) 를 기다리므로 새 구간 anchor = 다 옮긴 자리(dx ≤ 340 px) → F2·Transit 거리 = dx.
+    void testBoxRadiusF1Scope() {
+        std::printf("[19] box-relative 2D radius scope=f1 (F1 / 2D fallback only; F2 2R and Transit 2D fixed)\n");
+        // 19a F1 이득 유지: h 600 의 100 px 흔들림 — f1 범위에서도 R 120 안 → 같은 episode, F2 켬이어도 왕복 없음
+        {
+            const auto on = runShift(0.20f, 600, 100, 0.60f, 0.0f, 0.15f, true);
+            const auto c = countFrag(on.evs);
+            CHECK(c.started == 1 && c.ended == 1 && c.transits == 0,
+                  "19a f1, h600 shift 100px: same episode (started=%d ended=%d transits=%d, want 1/1/0)", c.started,
+                  c.ended, c.transits);
+            CHECK(on.st.z_only_moves > 0, "19a f1: counted as z-only moves (%lld)", on.st.z_only_moves);
+            const auto m = runShift(0.20f, 600, 100, 0.60f, 10.0f, 0.15f, true);
+            CHECK(m.st.merged == 0 && countFrag(m.evs).started == 1,
+                  "19a f1 merge on: never left (merged=%lld started=%d)", m.st.merged, countFrag(m.evs).started);
+        }
+        // 19b F2 같은 자리: h 600 이 180 px 옮겨 정착(R1 에서 이어 붙던 실제 이동 138~238 px 범위).
+        //     all = 2R(h) 240 안 → 이어 붙음(R1 의 문제), f1 = 고정 2R 128 밖 → 다른 자리(보류 Ended 배출 + 새 Started)
+        {
+            const auto a = runShift(0.20f, 600, 180, 0.60f, 10.0f, 0.15f, false);
+            const auto f = runShift(0.20f, 600, 180, 0.60f, 10.0f, 0.15f, true);
+            const auto ca = countFrag(a.evs), cf = countFrag(f.evs);
+            CHECK(a.st.merged == 1 && ca.started == 1,
+                  "19b all: 180px re-settle within 2R(h)=240 merges (merged=%lld started=%d)", a.st.merged, ca.started);
+            CHECK(f.st.merged == 0 && f.st.ended_elsewhere == 1 && cf.started == 2 && cf.ended == 2,
+                  "19b f1: 180px > fixed 2R=128 -> ended elsewhere (merged=%lld elsewhere=%lld started=%d ended=%d)",
+                  f.st.merged, f.st.ended_elsewhere, cf.started, cf.ended);
+        }
+        // 19c Transit 2D: h 600, 220 px, 3D 0.40 (≥ 0.25). all = max(192, 2R 240) → 기각, f1 = 고정 192 → Transit (k 0 과 같음)
+        {
+            const auto a = runShift(0.20f, 600, 220, 0.80f, 0.0f, 0.15f, false);
+            const auto f = runShift(0.20f, 600, 220, 0.80f, 0.0f, 0.15f, true);
+            const auto ca = countFrag(a.evs), cf = countFrag(f.evs);
+            CHECK(ca.transits == 0 && a.st.transit_2d_rejected >= 1,
+                  "19c all: 220px < 2R=240 -> Transit rejected (transits=%d rejected=%lld)", ca.transits,
+                  a.st.transit_2d_rejected);
+            CHECK(cf.transits == 1 && f.st.transit_2d_rejected == 0,
+                  "19c f1: 220px >= fixed 192px -> Transit (transits=%d rejected=%lld)", cf.transits,
+                  f.st.transit_2d_rejected);
+        }
+        // 19d 범위가 영향을 주지 않아야 하는 경우: k 0(끔), 작은 박스(k·h < 하한), 12a Z 흐름(h 300 → 60 < 64)
+        {
+            CHECK(sameEvents(runShift(0.0f, 600, 220, 0.80f, 10.0f, 0.15f, true).evs,
+                             runShift(0.0f, 600, 220, 0.80f, 10.0f, 0.15f, false).evs),
+                  "19d k=0: scope f1 events identical to scope all");
+            CHECK(sameEvents(runShift(0.20f, 150, 100, 0.60f, 10.0f, 0.15f, true).evs,
+                             runShift(0.0f, 150, 100, 0.60f, 10.0f).evs),
+                  "19d h150: f1 k=0.20 events identical to k=0");
+            CHECK(sameEvents(runZDrift(true, 10.0f, nullptr, 0.20f, true), runZDrift(true, 10.0f)),
+                  "19d 12a z-drift (h300): f1 k=0.20 events identical to k=0");
+        }
+    }
+
 }  // namespace
 
 int main() {
@@ -2005,6 +2064,7 @@ int main() {
     testTrackTimeout();
     testPlacesReview3();
     testBoxRadius();
+    testBoxRadiusF1Scope();
 #ifdef USE_GRPC
     testMapper();
 #else

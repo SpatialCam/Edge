@@ -147,6 +147,7 @@ namespace edge::graph {
           move_require_2d_(params.move_require_2d),
           radius_box_k_(std::max(0.0f, params.radius_box_k)),
           radius_max_px_(static_cast<float>(frame_width) * std::max(0.0f, params.radius_max_ratio)),
+          radius_box_f1_only_(params.radius_box_f1_only),
           place_cache_(withSubjectClasses(params.place, params.event_classes)),
           place_majority_ns_(toNs(std::max(0.0f, params.place.majority_sec))),
           loiter_radius_rel_(params.loiter_radius_rel),
@@ -190,8 +191,10 @@ namespace edge::graph {
                      loiter_merge_ns_ / 1e9, move_require_2d_);
         if (radius_box_k_ > 0.0f) {
             spdlog::info("graph: box-relative 2D radius k={} -> R=clamp(k*h, {:.0f}px, {:.0f}px), h = segment median box "
-                         "height (F1 / 2D fallback, F2 2R, Transit 2D >= 2R)",
-                         radius_box_k_, loiter_radius_px_, std::max(loiter_radius_px_, radius_max_px_));
+                         "height, scope={}",
+                         radius_box_k_, loiter_radius_px_, std::max(loiter_radius_px_, radius_max_px_),
+                         radius_box_f1_only_ ? "f1 (F1 / 2D fallback only; F2 2R and Transit 2D keep the fixed radius)"
+                                             : "all (F1 / 2D fallback, F2 2R, Transit 2D >= 2R)");
             if (radius_max_px_ <= loiter_radius_px_)
                 spdlog::warn("graph: radius_max({}px) <= loiter radius({}px) -> box-relative radius has no effect",
                              radius_max_px_, loiter_radius_px_);
@@ -750,9 +753,14 @@ namespace edge::graph {
         return std::clamp(radius_box_k_ * h, loiter_radius_px_, std::max(loiter_radius_px_, radius_max_px_));
     }
 
+    float SpatioTemporalGraph::sharedRadiusPx(float h) const {
+        return radius_box_f1_only_ ? loiter_radius_px_ : radiusPx(h);
+    }
+
     float SpatioTemporalGraph::transitRatio2d(const Loc& a, const Loc& b, TransitEnd end) const {
         // ExitedFrame: 경계 접촉 + 소멸이 이동의 증거라 반경으로 문턱을 올리지 않는다(기존 문턱 그대로).
-        if (radius_box_k_ <= 0.0f || end == TransitEnd::ExitedFrame) return transit_dist_ratio_;
+        // f1_only: Transit 은 고정 문턱(끔과 같음).
+        if (radius_box_k_ <= 0.0f || radius_box_f1_only_ || end == TransitEnd::ExitedFrame) return transit_dist_ratio_;
         return std::max(transit_dist_ratio_, 2.0f * radiusPx(std::max(a.h, b.h)) / static_cast<float>(frame_width_));
     }
 
@@ -976,7 +984,7 @@ namespace edge::graph {
         if (!ss.pending) return false;
         PendingEnd& p = *ss.pending;
         const float d = dist2(seg.anchor, p.anchor);
-        const float limit = 2.0f * radiusPx(std::max(seg.hRef(), p.h_ref));   // ②: 끔이면 2 × 고정 반경
+        const float limit = 2.0f * sharedRadiusPx(std::max(seg.hRef(), p.h_ref));   // ②: 끔·f1_only 면 2 × 고정 반경
         if (d <= limit) {
             // 같은 자리 재정착 → 같은 episode 를 이어 간다: 새 Started 없음, Ended 는 나중에 한 번(총 체류).
             // since_ns 를 물려받아 Ended dwell = episode 시작 ~ 마지막 반경 내 관측 (잠깐 떠난 시간 포함).
