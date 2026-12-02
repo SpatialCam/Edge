@@ -33,7 +33,7 @@ TS = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+)\]")
 T0 = re.compile(r"^T0_SCRIPT=(\S+)")
 KV = re.compile(r"(\w+)=(\S+)")
 DISPLAY = re.compile(r"display: frame_id=(\d+)")
-TRANSMIT = re.compile(r"transmit: totals accepted=(\d+), sent=(\d+).*store_pending=(\d+)")
+TRANSMIT = re.compile(r"transmit: totals accepted=(\d+), sent=(\d+), .*?auth_failures=(\d+).*store_pending=(\d+)")
 CLIP_TOT = re.compile(r"totals: clip requested=(\d+), completed=(\d+), truncated=(\d+)")
 CLIP_READY = re.compile(r"clip: \S+ ready [\d.]+s .*?, (\d+) KB \.mp4")
 UPLOAD = re.compile(r"clip upload: totals sent=(\d+) \(([\d.]+) MB\).*spool pending=(\d+)")
@@ -62,7 +62,7 @@ def parse_iso(s):
 
 def summarize(path, fps):
     r = {"run_id": os.path.splitext(os.path.basename(path))[0], "log": path, "T0_SCRIPT": "", "T0_FRAME": "",
-         "duration_s": None, "eof": False, "accepted": None, "sent": None, "store_pending": None,
+         "duration_s": None, "eof": False, "accepted": None, "sent": None, "auth_failures": None, "store_pending": None,
          "clip_requested": None, "clip_completed": None, "clip_truncated": None, "clip_ready": 0, "clip_mb": 0.0,
          "upload_sent": None, "upload_mb": None, "spool_pending": None, "transits": 0, "f2_continues": 0,
          "input_losses": None, "yolo_inferred": None, "new_unknown": None, "first_ts": None, "last_ts": None}
@@ -99,7 +99,7 @@ def summarize(path, fps):
             elif "input: end of file -> shutting down" in line:
                 r["eof"] = True
             elif (m := TRANSMIT.search(line)):
-                r["accepted"], r["sent"], r["store_pending"] = map(int, m.groups())
+                r["accepted"], r["sent"], r["auth_failures"], r["store_pending"] = map(int, m.groups())
             elif (m := CLIP_TOT.search(line)):
                 r["clip_requested"], r["clip_completed"], r["clip_truncated"] = map(int, m.groups())
             elif (m := UPLOAD.search(line)):
@@ -156,6 +156,10 @@ def flags(r, tsv_row):
             out.append("duration estimated from log")
     if r["accepted"] is None:
         out.append("no transmit totals (killed?)")
+    if r.get("auth_failures"):
+        out.append(f"auth_failures={r['auth_failures']}")
+    if r["run_id"] != "drain" and r["accepted"] and not r["sent"]:
+        out.append("not_sent")
     if tsv_row and tsv_row.get("status") not in (None, "", "ok") and r["run_id"] != "drain":
         out.append("tsv:" + tsv_row["status"])
     return ";".join(out)

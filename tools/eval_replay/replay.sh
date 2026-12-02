@@ -9,7 +9,8 @@
 # 필수 env (값은 스크립트에 쓰지 않는다 — 평가 서버·카메라는 서버 세션과 정한다):
 #   CAMERA_ID             서버가 출고한 평가 카메라 id
 #   GRPC_SERVER_ADDRESS   host:port
-#   GRPC_TLS              0(평문, 노트북 LAN 서버) | 1
+#   GRPC_TLS              1(평가 서버 = EC2, 사전 점검이 openssl 로 인증서·이름·ALPN h2·만료 확인) | 0(평문, 개발용)
+#                         (GRPC_TLS_CA_FILE·GRPC_TLS_SERVER_NAME 은 엣지와 같은 뜻으로 그대로 따른다)
 #   DEVICE_SECRET_FILE    기기 비밀번호 파일(권한 600/400 — group/other 비트가 있으면 edge_capture 가 시작 거부)
 #   EXPECT_HEAD           동결 커밋 해시(앞부분 7자 이상). 확인을 건너뛰려면 ALLOW_ANY_HEAD=1 (리허설용)
 # 선택 env:
@@ -48,7 +49,7 @@ while [ $# -gt 0 ]; do
         --build-dir) BUILD_DIR="${2:-}"; shift 2 ;;
         --eval-dir) EVAL_DIR="${2:-}"; shift 2 ;;
         --dry-run) DRY=1; shift ;;
-        -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
         *) die "unknown argument: $1 (see --help)" ;;
     esac
 done
@@ -111,6 +112,36 @@ fi
 if [ "${SKIP_REDIS_CHECK:-0}" = 1 ]; then warn "SKIP_REDIS_CHECK=1 (events queued at shutdown may be lost)"; else
     check "redis PONG (${REDIS_HOST:-127.0.0.1}:${REDIS_PORT:-6379})" \
         '[ "$(redis-cli -h "${REDIS_HOST:-127.0.0.1}" -p "${REDIS_PORT:-6379}" ping 2>/dev/null)" = PONG ]'
+fi
+# TLS (평가 서버 = EC2 nginx, GRPC_TLS=1): 엣지와 같은 CA·검증 이름으로 handshake + 인증서 검증 + ALPN h2(gRPC 는 HTTP/2) +
+# 만료 여유. 인증서 유효기간 판정은 시계에 달려 있다 → 위 NTP 확인과 짝. 기기 비밀번호(인증)는 여기서 보내지 않는다
+# (평가 DB 에 시험 이벤트를 남기지 않게) — 첫 실행의 auth_failures 로 확인하고, 거부되면 세션을 멈춘다.
+if [ "$GRPC_TLS" = 1 ]; then
+    tls_host="${GRPC_SERVER_ADDRESS%:*}" tls_port="${GRPC_SERVER_ADDRESS##*:}"
+    { [ "$tls_host" != "$GRPC_SERVER_ADDRESS" ] && [[ "$tls_port" =~ ^[0-9]+$ ]]; } || die "GRPC_SERVER_ADDRESS must be host:port"
+    tls_name="${GRPC_TLS_SERVER_NAME:-$tls_host}"
+    [ -n "${GRPC_TLS_SERVER_NAME:-}" ] && warn "GRPC_TLS_SERVER_NAME=$GRPC_TLS_SERVER_NAME (dev override) — evaluation should verify the real name"
+    tls_ca="${GRPC_TLS_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}"   # 엣지 기본값과 같음
+    check "TLS CA bundle readable ($tls_ca)" '[ -r "$tls_ca" ]'
+    if command -v openssl >/dev/null 2>&1; then
+        tls_out=$(timeout 15 openssl s_client -connect "$tls_host:$tls_port" -servername "$tls_name" \
+            -verify_hostname "$tls_name" -verify_return_error -CAfile "$tls_ca" -alpn h2 </dev/null 2>&1)
+        check "TLS handshake + certificate chain/name verified ($tls_host:$tls_port as $tls_name)" \
+            'grep -q "Verify return code: 0 (ok)" <<<"$tls_out"'
+        check "TLS ALPN h2 (gRPC needs HTTP/2 through the proxy)" 'grep -q "ALPN protocol: h2" <<<"$tls_out"'
+        tls_cert=$(sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' <<<"$tls_out")
+        if [ -n "$tls_cert" ]; then
+            tls_end=$(openssl x509 -noout -enddate <<<"$tls_cert" 2>/dev/null | cut -d= -f2)
+            check "server certificate valid for > 3 days (notAfter $tls_end)" \
+                'openssl x509 -noout -checkend 259200 <<<"$tls_cert" >/dev/null 2>&1'
+        else
+            echo "  FAIL no server certificate received"; fail=1
+        fi
+    else
+        echo "  FAIL openssl not found (needed for the TLS check)"; fail=1
+    fi
+else
+    warn "GRPC_TLS=0 (plaintext) — dev/LAN servers only; the evaluation server uses TLS"
 fi
 check "device secret file exists" '[ -s "$DEVICE_SECRET_FILE" ]'
 if [ -e "$DEVICE_SECRET_FILE" ]; then
@@ -206,12 +237,21 @@ for i in "${!FILES[@]}"; do
     fi
     # 파일 입력에서 오류로 재시작하면 처음부터 다시 재생된다(중복 이벤트) — 표시하고 계속 진행 여부는 사람이 판단
     if grep -q "input lost" "$log"; then status="${status}+input_lost"; fi
+    # 전송: 서버가 기기 인증을 거부하면(auth_failures) 이벤트는 Redis 에 남아 재시도된다 — 계속 재생해도 쌓이기만 하므로 멈춘다.
+    tot=$(grep -o "transmit: totals accepted=[0-9]*, sent=[0-9]*, transient_failures=[0-9]*, auth_failures=[0-9]*" "$log" | tail -n 1)
+    acc=$(sed -n 's/.*accepted=\([0-9]*\).*/\1/p' <<<"$tot") snt=$(sed -n 's/.*sent=\([0-9]*\).*/\1/p' <<<"$tot")
+    af=$(sed -n 's/.*auth_failures=\([0-9]*\).*/\1/p' <<<"$tot")
+    [ "${af:-0}" -gt 0 ] && status="${status}+auth_failures=$af"
+    [ "${acc:-0}" -gt 0 ] && [ "${snt:-0}" -eq 0 ] && status="${status}+not_sent"
     printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$run_id" "$f" "$s" "$d" "$t0" "$(date --iso-8601=ns)" \
         "$rc" "$status" "$HEAD_SHORT" "$CAMERA_ID" >> "$TSV"
     echo "replay:   exit=$rc status=$status"
     if [ "$status" = PIPELINE_STR_USED ]; then
         die "PIPELINE_STR override was used — stopping the session (would replay the file in a loop)"
     fi
+    case "$status" in
+        *auth_failures=*) die "server rejected the device credentials ($CAMERA_ID) — stopping; events stay in Redis and are sent once fixed" ;;
+    esac
     [ "$status" != ok ] && warn "$run_id status=$status (see $log)"
     [ $(( i + 1 )) -lt ${#FILES[@]} ] && sleep "$GAP"
 done
