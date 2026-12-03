@@ -551,7 +551,7 @@ int main() {
     // ----------------------------------------------
     // 1.95. 이벤트 클립 (REQ-01: 감지 → 메타데이터 + 클립 업로드)
     // ----------------------------------------------
-    // 인코딩 패킷 → ClipRecorder(링 + 이벤트별 세션) → ClipPackager(fMP4 + 메타 → 디스크 스풀)
+    // 인코딩 패킷 → ClipRecorder(링 + 이벤트별 세션) → ClipPackager(faststart MP4 + 메타 → 디스크 스풀)
     //   → ClipUploader(스풀 → StreamVideoClip). 메타데이터 경로와 스레드·채널·보관소가 모두 따로라
     //   클립(~1 MB) 전송이 느리거나 막혀도 메타데이터 전송은 그대로 간다.
     // 선언 순서 = 소멸 역순: 뒤의 것이 앞의 것을 참조(recorder→packager→uploader/spool→sender).

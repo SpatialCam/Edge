@@ -17,7 +17,7 @@
 //
 // 실행: ./clip_mux_check   (실패 시 exit 1)
 
-#include "clip/fmp4_muxer.hpp"
+#include "clip/mp4_muxer.hpp"
 
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>

@@ -16,7 +16,7 @@
 namespace edge::clip {
 
     /**
-     * 완성된 RawClip → 파일(fMP4, 실패 시 raw H.264) + 메타 → 스풀(write-ahead) → 업로더 깨우기.
+     * 완성된 RawClip → 파일(faststart MP4, 실패 시 raw H.264) + 메타 → 스풀(write-ahead) → 업로더 깨우기.
      *
      * ClipRecorder 의 Sink 뒤에 둔다. Sink 는 GStreamer streaming thread(onPacket)에서도 불리므로
      * submit 은 큐에 넣고 바로 반환하고, mux(수십 ms)와 디스크 쓰기 + fsync 는 이 워커 스레드에서 한다

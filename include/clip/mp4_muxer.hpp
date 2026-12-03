@@ -10,7 +10,8 @@
 namespace edge::clip {
 
     /**
-     * Annex-B H.264 패킷 → MP4 bytes (결정 ③: content_type "video/mp4"). 파일 이름은 예전 fMP4 시절 그대로.
+     * Annex-B H.264 패킷 → MP4 bytes (결정 ③: content_type "video/mp4").
+     * (post-freeze B: 파일 이름 fmp4_muxer → mp4_muxer — 12-03 b2906e0 부터 fragment 없는 faststart MP4.)
      *
      * appsrc ! h264parse ! mp4mux(faststart) ! appsink. 재인코딩 없음(mux 만).
      * 출력은 fragment 없는 보통 MP4: ftyp → moov(전체 샘플 표·정확한 duration) → mdat. 모든 플레이어가 읽고

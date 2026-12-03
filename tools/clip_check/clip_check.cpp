@@ -13,7 +13,7 @@
 // → <out>.mp4 를 Chrome/Edge 에 끌어다 놓아 재생되는지 확인 (서버가 MinIO 에서 주는 것과 같은 bytes).
 #include "capture/frame_grabber.hpp"
 #include "clip/clip_recorder.hpp"
-#include "clip/fmp4_muxer.hpp"
+#include "clip/mp4_muxer.hpp"
 #include "common/dotenv.hpp"
 #include "config/pipeline_config.hpp"
 

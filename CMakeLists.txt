@@ -123,11 +123,11 @@ list(APPEND EDGE_SOURCES
     src/common/durable_file.cpp
 )
 
-# clip 모듈 (이벤트 클립 링/세션 — GStreamer 무관 / fMP4 mux — GStreamer appsrc·mp4mux)
+# clip 모듈 (이벤트 클립 링/세션 — GStreamer 무관 / faststart MP4 mux — GStreamer appsrc·mp4mux)
 list(APPEND EDGE_SOURCES
     src/clip/clip_ring.cpp
     src/clip/clip_recorder.cpp
-    src/clip/fmp4_muxer.cpp
+    src/clip/mp4_muxer.cpp
     src/clip/clip_spool.cpp
     src/clip/clip_uploader.cpp
     src/clip/clip_packager.cpp
@@ -203,7 +203,7 @@ target_link_libraries(edge_capture PRIVATE
     pthread
 )
 
-# 클립 경로 자가 검증: 캡처(tee → x264) → 링 → 세션 → fMP4 파일. 추론/CUDA/gRPC 불필요.
+# 클립 경로 자가 검증: 캡처(tee → x264) → 링 → 세션 → faststart MP4 파일. 추론/CUDA/gRPC 불필요.
 add_executable(clip_check
     tools/clip_check/clip_check.cpp
     src/common/dotenv.cpp
@@ -211,7 +211,7 @@ add_executable(clip_check
     src/capture/frame_grabber.cpp
     src/clip/clip_ring.cpp
     src/clip/clip_recorder.cpp
-    src/clip/fmp4_muxer.cpp
+    src/clip/mp4_muxer.cpp
 )
 target_include_directories(clip_check PRIVATE include ${GST_INCLUDE_DIRS} ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(clip_check PRIVATE ${GST_LIBRARIES} ${OpenCV_LIBS} spdlog::spdlog pthread)
@@ -221,7 +221,7 @@ target_link_libraries(clip_check PRIVATE ${GST_LIBRARIES} ${OpenCV_LIBS} spdlog:
 # (gst-plugins-base videotestsrc + -ugly x264enc + -good mp4mux + -bad h264parse 필요 — edge_capture 와 같음).
 add_executable(clip_mux_check
     tools/clip_mux_check/clip_mux_check.cpp
-    src/clip/fmp4_muxer.cpp
+    src/clip/mp4_muxer.cpp
 )
 target_include_directories(clip_mux_check PRIVATE include ${GST_INCLUDE_DIRS})
 target_link_libraries(clip_mux_check PRIVATE ${GST_LIBRARIES} spdlog::spdlog pthread)

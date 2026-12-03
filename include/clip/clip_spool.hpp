@@ -14,7 +14,7 @@ namespace edge::clip {
     /**
      * 업로드 대기 클립의 디스크 스풀 (write-ahead: 모든 클립을 먼저 디스크에 → 전송 → 성공 시 삭제).
      *
-     * 저장 단위는 불투명 bytes 두 개: meta(직렬화된 ClipHeader — 형식은 업로더가 정함)와 payload(fMP4).
+     * 저장 단위는 불투명 bytes 두 개: meta(직렬화된 ClipHeader — 형식은 업로더가 정함)와 payload(faststart MP4 또는 raw H.264).
      * 스풀은 proto 를 모른다 → 저장 엔진과 전송 형식이 분리된다(IEventStore 와 같은 원칙).
      *
      * 디렉터리:
