@@ -663,13 +663,14 @@ namespace {
             c.upsert.profile_id = std::move(id);
             return c;
         };
+        identity::SyncApplyState st;
         InMemoryProfileGallery g;
         const auto black = g.addUnknown(vec(0), 1), green = g.addUnknown(vec(1), 2), kid = g.addUnknown(vec(2), 3);
         SyncBatch b;
         b.camera_id = "cam-1";
         b.version = 5;
         b.changes = {up("p-dad", "아빠", {black, green, "unknown-gone"})};
-        auto r = identity::applyProfileChanges(g, b);
+        auto r = identity::applyProfileChanges(g, b, st, 8);
         const auto rk = g.rank(vec(1), 1);
         CHECK(r.changed && g.has("p-dad") && !g.has(black) && !g.has(green) && g.has(kid) && g.size() == 2,
               "merged_from: first unknown adopted as p-dad, second absorbed, others untouched (size %zu)", g.size());
@@ -680,11 +681,11 @@ namespace {
               "both outfits now match p-dad as known");
         CHECK(g.syncVersion() == 5 && g.syncCamera() == "cam-1", "sync version/camera stored");
         // 같은 변경 다시(크래시 뒤 재수신) → 멱등, 이름만 바뀌면 이름만
-        auto r2 = identity::applyProfileChanges(g, b);
+        auto r2 = identity::applyProfileChanges(g, b, st, 8);
         CHECK(g.size() == 2 && r2.remaps.empty() && g.has("p-dad"), "replaying the same change is idempotent");
         b.changes = {up("p-dad", "아버지", {})};
         b.version = 6;
-        identity::applyProfileChanges(g, b);
+        identity::applyProfileChanges(g, b, st, 8);
         std::string label;
         for (const auto& p : g.profiles()) if (p.id == "p-dad") label = p.label;
         CHECK(label == "아버지", "rename only updates the label ('%s')", label.c_str());
@@ -692,7 +693,7 @@ namespace {
         b.changes = {up("p-mom", "엄마", {"unknown-evicted"}, vec(5)), up("p-x", "x", {}, std::vector<float>(4, 0.5f)),
                      up("p-y", "y", {})};
         b.version = 7;
-        auto r3 = identity::applyProfileChanges(g, b);
+        auto r3 = identity::applyProfileChanges(g, b, st, 8);
         CHECK(g.has("p-mom") && !g.has("p-x") && !g.has("p-y") && r3.created_from_embedding == 1 && r3.unmatched == 2,
               "embedding fallback creates p-mom; wrong-dim and empty embeddings stay unmatched (%d)", r3.unmatched);
         // 저장 → 로드: origin·sync 왕복
@@ -708,14 +709,14 @@ namespace {
         // Remove → 지움, removed 목록
         b.changes = {rm("p-mom"), rm("p-none")};
         b.version = 8;
-        auto r4 = identity::applyProfileChanges(g, b);
+        auto r4 = identity::applyProfileChanges(g, b, st, 8);
         CHECK(!g.has("p-mom") && r4.removed == std::vector<std::string>{"p-mom"}, "remove deletes p-mom only");
         // reset: 서버 출처 전부 지우고 받은 것으로, 로컬 unknown·파일 편집 Known 은 유지
         g.upsertKnown("hand-edited", "수동", vec(6));
         b.reset = true;
         b.changes = {up("p-new", "새", {}, vec(7))};
         b.version = 2;
-        auto r5 = identity::applyProfileChanges(g, b);
+        auto r5 = identity::applyProfileChanges(g, b, st, 8);
         CHECK(!g.has("p-dad") && g.has(kid) && g.has("hand-edited") && g.has("p-new") && g.syncVersion() == 2 &&
                   std::find(r5.removed.begin(), r5.removed.end(), "p-dad") != r5.removed.end(),
               "reset removes server profiles, keeps local unknown and hand-edited known, version goes back to 2");
@@ -723,9 +724,93 @@ namespace {
         b.reset = false;
         b.camera_id = "cam-2";
         b.changes = {};
-        auto r6 = identity::applyProfileChanges(g, b);
+        auto r6 = identity::applyProfileChanges(g, b, st, 8);
         CHECK(!g.has("p-new") && g.has(kid) && g.syncCamera() == "cam-2" && r6.removed.size() == 1,
               "gallery moved to another camera -> server profiles dropped, local kept");
+        // ---- 리뷰 G2 보강 ----
+        {   // 빈 갤러리(재설치 직후): expected_dim 으로 embedding 후퇴 생성
+            InMemoryProfileGallery e;
+            identity::SyncApplyState es;
+            SyncBatch eb;
+            eb.camera_id = "cam-1";
+            eb.version = 3;
+            eb.changes = {up("p-dad", "아빠", {"unknown-lost"}, vec(0)), up("p-bad", "x", {}, std::vector<float>(8, 0.0f))};
+            const auto er = identity::applyProfileChanges(e, eb, es, 8);
+            CHECK(e.has("p-dad") && !e.has("p-bad") && er.created_from_embedding == 1 && e.dim() == 8,
+                  "empty gallery: embedding fallback works with the expected dim; a zero vector is refused");
+        }
+        {   // reset 여러 페이지: 다시 온 프로필은 하위 벡터 유지·removed 아님, 끝내 안 온 것만 마지막 페이지에서 지움
+            InMemoryProfileGallery m;
+            identity::SyncApplyState ms;
+            const auto a1 = m.addUnknown(vec(0), 1), a2 = m.addUnknown(vec(1), 2), c1 = m.addUnknown(vec(4), 3);
+            SyncBatch mb;
+            mb.camera_id = "cam-1";
+            mb.version = 4;
+            mb.changes = {up("p-a", "a", {a1, a2}), up("p-c", "c", {c1})};
+            identity::applyProfileChanges(m, mb, ms, 8);
+            mb.reset = true;
+            mb.has_more = true;
+            mb.version = 1;
+            mb.changes = {};
+            const auto p1 = identity::applyProfileChanges(m, mb, ms, 8);
+            CHECK(m.has("p-a") && m.has("p-c") && p1.removed.empty(), "reset page 1: nothing removed yet");
+            mb.reset = false;
+            mb.has_more = false;
+            mb.version = 2;
+            mb.changes = {up("p-a", "a", {})};
+            const auto p2 = identity::applyProfileChanges(m, mb, ms, 8);
+            std::size_t subs = 0;
+            for (const auto& pr : m.profiles()) if (pr.id == "p-a") subs = pr.subs.size();
+            CHECK(m.has("p-a") && subs == 2 && !m.has("p-c") && p2.removed == std::vector<std::string>{"p-c"},
+                  "last page: p-a kept with its 2 subs, only p-c (not re-sent) removed");
+        }
+        {   // 거부: camera 없음 / reset 아닌 version 역행. 변화 없는 재수신은 저장 안 함
+            SyncBatch vb;
+            vb.camera_id = "cam-2";
+            vb.version = g.syncVersion() - 1;
+            const auto r_old = identity::applyProfileChanges(g, vb, st, 8);
+            vb.camera_id.clear();
+            const auto r_cam = identity::applyProfileChanges(g, vb, st, 8);
+            vb.camera_id = "cam-2";
+            vb.version = g.syncVersion();
+            const auto r_same = identity::applyProfileChanges(g, vb, st, 8);
+            CHECK(r_old.rejected && r_cam.rejected && !r_same.changed && !r_same.rejected,
+                  "older version and empty camera are rejected; a no-change replay does not ask to save");
+        }
+        {   // merged_from 에 로컬 unknown 이 아닌 것(서버 프로필·파일 편집 Known)은 흡수하지 않음
+            InMemoryProfileGallery k;
+            identity::SyncApplyState ks;
+            const auto u1 = k.addUnknown(vec(0), 1);
+            k.upsertKnown("hand", "수동", vec(3));
+            SyncBatch kb;
+            kb.camera_id = "cam-1";
+            kb.version = 1;
+            kb.changes = {up("p-1", "1", {u1})};
+            identity::applyProfileChanges(k, kb, ks, 8);
+            kb.version = 2;
+            kb.changes = {up("p-2", "2", {"p-1", "hand"}, vec(6))};
+            const auto kr = identity::applyProfileChanges(k, kb, ks, 8);
+            CHECK(k.has("p-1") && k.has("hand") && k.has("p-2") && kr.ignored_merged == 2 && kr.remaps.empty(),
+                  "server and hand-edited profiles in merged_from are not absorbed");
+        }
+        {   // 삭제 뒤 저장 파일에 그 id 가 없다(파일에서도 생체 벡터가 사라짐)
+            InMemoryProfileGallery d;
+            identity::SyncApplyState ds;
+            d.addUnknown(vec(2), 1);
+            SyncBatch db;
+            db.camera_id = "cam-1";
+            db.version = 1;
+            db.changes = {up("p-del", "삭제", {}, vec(5))};
+            identity::applyProfileChanges(d, db, ds, 8);
+            CHECK(identity::saveGallery(path("t15d.yaml"), d) && readAll(path("t15d.yaml")).find("p-del") != std::string::npos,
+                  "p-del saved");
+            db.version = 2;
+            db.changes = {rm("p-del")};
+            identity::applyProfileChanges(d, db, ds, 8);
+            CHECK(identity::saveGallery(path("t15d.yaml"), d) && readAll(path("t15d.yaml")).find("p-del") == std::string::npos,
+                  "after remove + save the file no longer has p-del");
+        }
+
         // 동기화 전 갤러리 파일에는 sync 키가 없다(기존 파일 그대로)
         InMemoryProfileGallery fresh;
         fresh.addUnknown(vec(3), 1);

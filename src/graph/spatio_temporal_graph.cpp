@@ -618,6 +618,7 @@ namespace edge::graph {
                 p.best = sc ? *sc : -1.0f;
                 p.best_frame = frame.clone();
                 p.started_ns = p.best_ns = ts_ns;
+                p.current_id = pid;
                 spdlog::info("graph: face trk={} {} score {} -> waiting up to {:.0f}s for a better face photo", track_id,
                              pid, sc ? fmt::format("{:.2f}", *sc) : std::string("none"), face_policy_.wait_sec);
                 pending_unknown_[track_id] = std::move(p);
@@ -674,6 +675,8 @@ namespace edge::graph {
             rewriteScene(ss.last_scene, old_id, new_id, known);
             rewriteScene(ss.inside_scene, old_id, new_id, known);
         }
+        for (auto& kv : pending_unknown_)
+            if (kv.second.current_id == old_id) kv.second.current_id = new_id;   // 이벤트의 로컬 id 는 그대로
         spdlog::info("graph: profile {} -> {} ({}), {} live track(s) renamed", old_id, new_id, known ? "known" : "unknown", n);
         return n;
     }
@@ -698,7 +701,7 @@ namespace edge::graph {
         }
         std::size_t dropped = 0;
         for (auto it = pending_unknown_.begin(); it != pending_unknown_.end();) {
-            if (it->second.event.profile_id == id) {
+            if (it->second.current_id == id) {    // remap 뒤의 등록 id 로 지워져도 같은 사람
                 it = pending_unknown_.erase(it);   // 지운 사람의 사진·임베딩은 보내지 않는다
                 ++dropped;
             } else {
@@ -757,7 +760,7 @@ namespace edge::graph {
         for (const auto& kv : pending_unknown_) {
             if (tracks.count(kv.first)) continue;
             for (const auto& tk : tracks) {
-                if (tk.second.profile_id != kv.second.event.profile_id || pending_unknown_.count(tk.first)) continue;
+                if (tk.second.profile_id != kv.second.current_id || pending_unknown_.count(tk.first)) continue;
                 rekey.emplace_back(kv.first, tk.first);
                 break;
             }

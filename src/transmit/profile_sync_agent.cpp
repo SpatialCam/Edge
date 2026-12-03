@@ -55,6 +55,7 @@ namespace edge::transmit {
     void ProfileSyncAgent::run() {
         auto backoff = p_.backoff_min;
         bool warned_unimpl = false;
+        bool in_reset_seq = false;
         while (true) {
             std::chrono::milliseconds next = p_.period;
             for (int page = 0; page < p_.max_pages; ++page) {
@@ -73,7 +74,12 @@ namespace edge::transmit {
                         warned_unimpl = false;
                     }
                     pg.batch.camera_id = p_.camera_id;
-                    const bool any = !pg.batch.changes.empty() || pg.batch.reset || pg.batch.version != since_.load();
+                    pg.batch.has_more = pg.has_more;
+                    // reset 이 시작된 뒤에는 변경 없는 마지막 페이지도 넣는다(적용 쪽 sweep 시점)
+                    if (pg.batch.reset) in_reset_seq = true;
+                    const bool any = !pg.batch.changes.empty() || pg.batch.reset || in_reset_seq ||
+                                     pg.batch.version != since_.load();
+                    if (!pg.has_more) in_reset_seq = false;
                     if (any) {
                         spdlog::info("profile sync: {} change(s) since {} -> version {}{}{}", pg.batch.changes.size(),
                                      since_.load(), pg.batch.version, pg.batch.reset ? " (reset)" : "",

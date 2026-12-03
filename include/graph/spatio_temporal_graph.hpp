@@ -737,6 +737,7 @@ namespace edge::graph {
         // 얼굴 사진 대기 (F)
         struct PendingUnknown {
             Event event;                 // 해석 순간 만든 UnknownDetected (시각·profile 그대로)
+            std::string current_id;      // 이 사람의 지금 프로필 id(동기화 remap 을 따라감 — forget·트랙 이음 비교용)
             float best = -1.0f;          // 최고 얼굴 점수 (-1 = 얼굴 없음 → 해석 순간 몸 crop)
             cv::Mat best_frame;          // 최고 사진 프레임 원본 (스냅샷·box 와 같은 프레임)
             std::uint64_t started_ns = 0;

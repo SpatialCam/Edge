@@ -18,8 +18,13 @@ namespace edge::identity {
      *  - Upsert, 둘 다 없음 + embedding 이 있고 차원이 맞음: 그 벡터 하나로 Known 생성(후퇴 경로 — 크래시·축출·재설치).
      *  - Upsert, 아무것도 없음: 이름만 있고 매칭할 벡터가 없다 → 만들지 않음(unmatched). 다음 Upsert 가 채운다.
      *  - Remove: 프로필과 하위 벡터 삭제(없으면 무시).
-     *  - reset: 서버 출처 프로필을 먼저 전부 지우고 받은 것으로 다시 채운다. 로컬 unknown·파일 편집 Known 은 둔다.
-     *  - camera 가 저장된 값과 다르면(갤러리 파일을 다른 카메라로 옮김) 호출자가 since=0 으로 묻고 reset 처럼 다룬다.
+     *  - reset(첫 페이지에만 옴): 표시만 하고(mark) 받은 것을 적용한 뒤, 마지막 페이지(has_more=false)에서 다시 오지 않은
+     *    서버 출처 프로필만 지운다(sweep). 다시 온 프로필은 쌓아 둔 하위 벡터를 그대로 유지하고, 화면 안 트랙도 그대로다
+     *    (먼저 다 지우면 등록된 사람이 새 unknown 이 되고 로컬 누적이 사라진다 — 리뷰 G2-2). 로컬 unknown·파일 편집 Known 은 둔다.
+     *  - camera 가 저장된 값과 다르면(갤러리 파일을 다른 카메라로 옮김) 그 카메라의 서버 프로필은 바로 지운다(호출자가 since=0).
+     *  - 거부(아무것도 안 바꿈): camera_id 빈 batch, reset 이 아닌데 version 이 저장값보다 작음.
+     *  - merged_from 은 로컬 unknown(Known 아님, 서버 출처 아님)만 채택·흡수한다(proto: "엣지 로컬 Unknown id").
+     * 호출 순서 계약: 결과의 remaps 를 먼저(graph.remapProfile), removed 를 나중에(graph.forgetProfile) 적용.
      * 결과의 remaps/removed 는 호출자가 graph 에 그대로 넘긴다(remapProfile / forgetProfile). changed 면 바로 저장
      * (삭제된 생체 벡터가 파일에서도 사라져야 "얼굴 데이터 삭제"가 끝난다).
      */
@@ -39,13 +44,23 @@ namespace edge::identity {
         std::vector<SyncChange> changes;
         std::int64_t version = 0;       // 적용 뒤 저장할 version
         bool reset = false;
+        bool has_more = false;          // reset sweep 시점(마지막 페이지) 판단용 — agent 가 채움
+    };
+    // 페이지를 넘는 reset 진행 상태(호출자가 들고 있음, 보통 orchestrator 의 지역 상태 1개)
+    struct SyncApplyState {
+        bool in_reset = false;
+        std::vector<std::string> unseen;   // reset 시작 때 서버 출처였고 아직 다시 오지 않은 id
     };
     struct SyncApplyResult {
         std::vector<std::pair<std::string, std::string>> remaps;   // (옛 로컬 id, 서버 id) → graph.remapProfile(…, known)
         std::vector<std::string> removed;                          // 지운 id → graph.forgetProfile
         int upserts = 0, created_from_embedding = 0, unmatched = 0, ignored_merged = 0;
+        bool rejected = false;  // camera 없음 / version 역행 → 적용 안 함
         bool changed = false;   // 갤러리 또는 sync version 이 바뀜 → 바로 저장
     };
 
-    SyncApplyResult applyProfileChanges(InMemoryProfileGallery& gallery, const SyncBatch& batch);
+    // expected_dim: 갤러리가 비어 차원이 정해지지 않았을 때 embedding 후퇴 경로가 받을 차원(OSNet 512). 갤러리에 벡터가
+    // 있으면 갤러리 차원이 우선(재설치 직후 빈 갤러리에서도 서버 임베딩으로 복구되게 — 리뷰 G2-1).
+    SyncApplyResult applyProfileChanges(InMemoryProfileGallery& gallery, const SyncBatch& batch, SyncApplyState& state,
+                                        std::size_t expected_dim);
 }

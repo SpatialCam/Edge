@@ -173,7 +173,8 @@ int main() {
         a.start();
         CHECK(waitUntil([&] { return a.sinceVersion() == 9; }, 1000ms), "since 9");
         identity::SyncApplyResult r;
-        for (const auto& b : a.drain()) r = identity::applyProfileChanges(g, b);
+        identity::SyncApplyState st;
+        for (const auto& b : a.drain()) r = identity::applyProfileChanges(g, b, st, 8);
         a.stop();
         CHECK(g.has("p-dad") && !g.has(u) && g.syncVersion() == 9 && g.syncCamera() == "cam-t" && r.remaps.size() == 1,
               "applied: %s -> p-dad, gallery version 9", u.c_str());

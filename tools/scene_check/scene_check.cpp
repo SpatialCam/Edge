@@ -2881,6 +2881,20 @@ namespace {
             for (const auto& e : ended) sent += e.type == EventType::UnknownDetected && e.profile_id == "unknown-1";
             CHECK(g.pendingUnknowns() == 0 && sent == 0, "c: the deleted person's waiting photo is dropped, not sent");
         }
+        {   // d) 대기 중 remap(unknown-1 → p-dad) 뒤 p-dad 삭제 → 그 대기 사진도 버림(리뷰 G2 nit)
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f;
+            graph::SpatioTemporalGraph::FacePhotoPolicy pol; pol.wait_sec = 100.0f;
+            g.setFaceScorer(&f, pol);
+            for (int i = 0; i < 3; ++i) {
+                std::vector<inference::Detection> d{det(100, 100, 80, 240)};
+                g.update(d, static_cast<std::uint64_t>(i + 1) * 100 * kMs, frameAt(i));
+            }
+            g.remapProfile("unknown-1", "p-dad", true);
+            g.forgetProfile("p-dad");
+            int sent = 0;
+            for (const auto& e : g.endObservation()) sent += e.type == EventType::UnknownDetected;
+            CHECK(g.pendingUnknowns() == 0 && sent == 0, "d: remap then delete still drops the waiting photo");
+        }
     }
 
 }  // namespace
