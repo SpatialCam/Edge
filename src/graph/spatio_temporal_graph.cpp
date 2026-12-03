@@ -631,6 +631,85 @@ namespace edge::graph {
         out.push_back(std::move(e));
     }
 
+    namespace {
+        // 장면 스냅샷(공유·불변)에서 id 를 바꾼 새 사본. 바뀐 게 없으면 그대로 둔다.
+        void rewriteScene(std::shared_ptr<const std::vector<SceneObject>>& scene, const std::string& from,
+                          const std::string& to, bool known) {
+            if (!scene) return;
+            bool hit = false;
+            for (const auto& o : *scene) hit = hit || o.profile_id == from;
+            if (!hit) return;
+            auto copy = std::make_shared<std::vector<SceneObject>>(*scene);
+            for (auto& o : *copy)
+                if (o.profile_id == from) {
+                    o.profile_id = to;
+                    o.profile_known = !to.empty() && known;
+                }
+            scene = std::move(copy);
+        }
+        void rewriteId(std::string& id, bool& known, const std::string& from, const std::string& to, bool to_known) {
+            if (id != from) return;
+            id = to;
+            known = !to.empty() && to_known;
+        }
+    }
+
+    int SpatioTemporalGraph::remapProfile(const std::string& old_id, const std::string& new_id, bool known) {
+        if (old_id.empty() || new_id.empty() || old_id == new_id) return 0;
+        int n = 0;
+        for (const auto& kv : tracker_.tracks())
+            if (kv.second.profile_id == old_id) {
+                tracker_.markResolved(kv.first, known ? TrackState::ResolvedKnown : TrackState::ResolvedUnknown, new_id);
+                ++n;
+            }
+        for (auto& kv : state_) {
+            SettleState& ss = kv.second.settle;
+            rewriteId(ss.profile_id, ss.profile_known, old_id, new_id, known);
+            rewriteId(ss.inside_profile_id, ss.inside_profile_known, old_id, new_id, known);
+            if (ss.pending) {
+                rewriteId(ss.pending->ended.profile_id, ss.pending->ended.profile_known, old_id, new_id, known);
+                for (auto& o : ss.pending->ended.present)
+                    rewriteId(o.profile_id, o.profile_known, old_id, new_id, known);
+            }
+            rewriteScene(ss.last_scene, old_id, new_id, known);
+            rewriteScene(ss.inside_scene, old_id, new_id, known);
+        }
+        spdlog::info("graph: profile {} -> {} ({}), {} live track(s) renamed", old_id, new_id, known ? "known" : "unknown", n);
+        return n;
+    }
+
+    int SpatioTemporalGraph::forgetProfile(const std::string& id) {
+        if (id.empty()) return 0;
+        int n = 0;
+        std::vector<int> hit;
+        for (const auto& kv : tracker_.tracks())
+            if (kv.second.profile_id == id) hit.push_back(kv.first);
+        for (const int tid : hit) n += tracker_.resetIdentity(tid) ? 1 : 0;
+        for (auto& kv : state_) {
+            SettleState& ss = kv.second.settle;
+            rewriteId(ss.profile_id, ss.profile_known, id, std::string(), false);
+            rewriteId(ss.inside_profile_id, ss.inside_profile_known, id, std::string(), false);
+            if (ss.pending) {
+                rewriteId(ss.pending->ended.profile_id, ss.pending->ended.profile_known, id, std::string(), false);
+                for (auto& o : ss.pending->ended.present) rewriteId(o.profile_id, o.profile_known, id, std::string(), false);
+            }
+            rewriteScene(ss.last_scene, id, std::string(), false);
+            rewriteScene(ss.inside_scene, id, std::string(), false);
+        }
+        std::size_t dropped = 0;
+        for (auto it = pending_unknown_.begin(); it != pending_unknown_.end();) {
+            if (it->second.event.profile_id == id) {
+                it = pending_unknown_.erase(it);   // 지운 사람의 사진·임베딩은 보내지 않는다
+                ++dropped;
+            } else {
+                ++it;
+            }
+        }
+        spdlog::info("graph: profile {} removed -> {} live track(s) will be re-identified, {} waiting photo(s) dropped", id,
+                     n, dropped);
+        return n;
+    }
+
     void SpatioTemporalGraph::setFaceScorer(IFaceScorer* scorer) { setFaceScorer(scorer, FacePhotoPolicy{}); }
 
     void SpatioTemporalGraph::setFaceScorer(IFaceScorer* scorer, FacePhotoPolicy policy) {

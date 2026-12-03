@@ -91,6 +91,10 @@ namespace edge::graph {
         // @return 트랙이 없으면 false
         bool markResolved(int track_id, TrackState state, const std::string& profile_id);
 
+        // 정체성 초기화: Pending + profile 비움 + Re-ID 표본 비움 → 다음 프레임부터 표본을 새로 모아 다시 해석한다.
+        // 서버 동기화 Remove(사용자가 그 사람을 삭제) 때. @return 트랙이 없으면 false
+        bool resetIdentity(int track_id);
+
         // 모든 트랙 제거 (입력 끊김 등 관측 단절). IoU 매칭은 시간 연속성을 전제하므로 단절 뒤
         // 첫 프레임을 옛 트랙에 붙이지 않는다. next_id_ 는 유지 → 한 프로세스 안에서 track_id 재사용 없음.
         // (박스 로그가 켜져 있으면 "trkbox: clear" 한 줄 — prune 줄 없이 사라지는 트랙 표시)

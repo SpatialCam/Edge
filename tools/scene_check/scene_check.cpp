@@ -2810,6 +2810,79 @@ namespace {
         }
     }
 
+    // ---- [24] 서버 프로필 동기화: remapProfile / forgetProfile (post-freeze G) ----
+    void testProfileSyncGraph() {
+        std::printf("[24] profile sync in graph (remap to a registered id, forget -> re-identify, drop waiting photo)\n");
+        constexpr std::uint64_t kMs = 1'000'000ULL;
+        auto frameAt = [](int i) { return cv::Mat(480, 640, CV_8UC3, cv::Scalar(i % 256, 0, 0)); };
+        {   // a) remap: 해석된 트랙 → 등록 id·known, 그 뒤 Loitering STARTED 가 등록 이름으로
+            auto p = baseParams();
+            p.loiter_dwell_sec = 1.0f;
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, p, &x, &gal);
+            std::vector<Event> all;
+            int i = 0;
+            for (; i < 3; ++i) {
+                std::vector<inference::Detection> d{det(100, 100, 80, 240)};
+                for (auto& e : g.update(d, static_cast<std::uint64_t>(i + 1) * 100 * kMs, frameAt(i))) all.push_back(std::move(e));
+            }
+            std::string local;
+            for (const auto& e : all) if (e.type == EventType::UnknownDetected) local = e.profile_id;
+            const int renamed = g.remapProfile(local, "p-dad", true);
+            std::string started_pid;
+            bool started_known = false;
+            for (; i < 40; ++i) {
+                std::vector<inference::Detection> d{det(100, 100, 80, 240)};
+                for (auto& e : g.update(d, static_cast<std::uint64_t>(i + 1) * 100 * kMs, frameAt(i)))
+                    if (e.type == EventType::Loitering && started_pid.empty()) {
+                        started_pid = e.profile_id;
+                        started_known = e.profile_known;
+                    }
+            }
+            const auto& tr = g.tracker().tracks();
+            const bool track_renamed = !tr.empty() && tr.begin()->second.profile_id == "p-dad" &&
+                                       tr.begin()->second.state == graph::TrackState::ResolvedKnown;
+            CHECK(!local.empty() && renamed == 1 && track_renamed && started_pid == "p-dad" && started_known,
+                  "a: remap %s -> p-dad renamed %d track(s); STARTED carries '%s' known %d", local.c_str(), renamed,
+                  started_pid.c_str(), started_known);
+            CHECK(g.remapProfile("unknown-none", "p-x", true) == 0 && g.remapProfile(local, local, true) == 0,
+                  "a: remap of an absent id or to itself changes nothing");
+        }
+        {   // b) forget(2안): 그 트랙은 바로 다시 해석 → 새 unknown 과 UnknownDetected
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal);
+            std::vector<std::string> unknown_ids;
+            for (int i = 0; i < 8; ++i) {
+                if (i == 4) {
+                    const std::string first = unknown_ids.empty() ? std::string() : unknown_ids.front();
+                    gal.by_bucket.clear();                 // 갤러리에서 지워짐(apply 가 remove)
+                    CHECK(g.forgetProfile(first) == 1, "b: forget resets the live track");
+                    const auto& t = g.tracker().tracks().begin()->second;
+                    CHECK(t.profile_id.empty() && t.state == graph::TrackState::Pending && t.reid_samples == 0,
+                          "b: track identity cleared (samples %d)", t.reid_samples);
+                }
+                std::vector<inference::Detection> d{det(100, 100, 80, 240)};
+                for (const auto& e : g.update(d, static_cast<std::uint64_t>(i + 1) * 100 * kMs, frameAt(i)))
+                    if (e.type == EventType::UnknownDetected) unknown_ids.push_back(e.profile_id);
+            }
+            CHECK(unknown_ids.size() == 2 && unknown_ids[0] != unknown_ids[1],
+                  "b: deleted person on screen becomes a new unknown right away (%zu UnknownDetected)", unknown_ids.size());
+        }
+        {   // c) forget 은 얼굴 대기 중인 그 사람의 UnknownDetected 를 버린다(사진·임베딩 안 보냄)
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f;
+            graph::SpatioTemporalGraph::FacePhotoPolicy pol; pol.wait_sec = 100.0f;
+            g.setFaceScorer(&f, pol);
+            for (int i = 0; i < 3; ++i) {
+                std::vector<inference::Detection> d{det(100, 100, 80, 240)};
+                g.update(d, static_cast<std::uint64_t>(i + 1) * 100 * kMs, frameAt(i));
+            }
+            CHECK(g.pendingUnknowns() == 1, "c: one photo waiting");
+            g.forgetProfile("unknown-1");
+            auto ended = g.endObservation();
+            int sent = 0;
+            for (const auto& e : ended) sent += e.type == EventType::UnknownDetected && e.profile_id == "unknown-1";
+            CHECK(g.pendingUnknowns() == 0 && sent == 0, "c: the deleted person's waiting photo is dropped, not sent");
+        }
+    }
+
 }  // namespace
 
 int main() {
@@ -2836,6 +2909,7 @@ int main() {
     testReIdReviewFollowups();
     testOnsetTimes();
     testFacePhoto();
+    testProfileSyncGraph();
 #ifdef USE_GRPC
     testMapper();
 #else

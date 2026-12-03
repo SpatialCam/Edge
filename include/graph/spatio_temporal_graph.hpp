@@ -453,6 +453,17 @@ namespace edge::graph {
          */
         std::vector<Event> endObservation();
 
+        // ---- 서버 프로필 동기화 (G) — update() 와 같은 스레드에서, 프레임 사이에 ----
+        // old_id(엣지 로컬 unknown)가 new_id(서버 등록 프로필)로 합쳐짐: 화면 안 트랙, 머묾 상태(보류 Ended 포함),
+        // 장면 스냅샷의 old_id 를 new_id·known 으로 바꾼다 → 이후 이벤트는 등록 이름으로 나간다. 이미 나간 이벤트는
+        // 그대로(서버 as-of 가 old_id 를 푼다). 얼굴 사진 대기 중인 UnknownDetected 는 old_id 그대로 둔다(로컬 id 의
+        // 감지 기록이라 서버가 merged_from 으로 이미 안다). @return 바꾼 트랙 수
+        int remapProfile(const std::string& old_id, const std::string& new_id, bool known);
+        // 프로필 삭제(사용자 결정 12-03: 화면 안 트랙은 바로 다시 해석 → 새 unknown): 그 프로필의 트랙은 정체성을
+        // 초기화하고, 머묾 상태·장면 스냅샷의 id 는 비운다(지운 사람 이름으로 이벤트가 나가지 않게). 얼굴 사진 대기
+        // 중인 그 사람의 UnknownDetected 는 버린다(지운 사람의 사진·임베딩을 보내지 않음). @return 초기화한 트랙 수
+        int forgetProfile(const std::string& id);
+
         // 얼굴 사진 채점기 연결 (비소유, nullable). update() 전에 한 번. nullptr = 끔(즉시 몸 crop).
         void setFaceScorer(IFaceScorer* scorer, FacePhotoPolicy policy);
         void setFaceScorer(IFaceScorer* scorer);   // 기본 정책 (GCC: 중첩 struct 기본 인자 제약 때문에 오버로드)

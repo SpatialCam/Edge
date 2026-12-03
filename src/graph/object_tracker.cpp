@@ -379,4 +379,17 @@ namespace edge::graph {
         it->second.profile_id = profile_id;
         return true;
     }
+
+    bool ObjectTracker::resetIdentity(int track_id) {
+        const auto it = tracks_.find(track_id);
+        if (it == tracks_.end()) return false;
+        Track& t = it->second;
+        t.state = TrackState::Pending;
+        t.profile_id.clear();
+        t.reid_sum.clear();
+        t.reid_embedding.clear();
+        t.reid_samples = 0;
+        t.reid_last_try_ns = 0;
+        return true;
+    }
 }
