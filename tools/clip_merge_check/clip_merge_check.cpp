@@ -6,6 +6,8 @@
 //   d) 켬: 상한(merge_max_extra) 넘으면 새 세션
 //   e) 켬: 늦게 와서 이미 지난 요청(already_past)은 합치지 않음
 //   f) 켬: 합쳐진 요청은 requested 에 세고 completed 에는 세지 않음, merged 카운터
+//   g) 켬: 연쇄 요청도 대표 창 기준 비교 → 끝은 최대 tol 만큼만 늘어남
+//   h) 켬, tol 0: 같은 창만 합침, flush 마감에서도 extra 유지
 #include "clip/clip_recorder.hpp"
 
 #include <spdlog/spdlog.h>
@@ -136,6 +138,38 @@ int main() {
         CHECK(r.done.size() == 2 && late_alone && r.rec.stats().merged == 0,
               "e: %zu clips, late one on its own %d, merged %llu", r.done.size(), late_alone,
               (unsigned long long)r.rec.stats().merged);
+    }
+    std::printf("[g] merge on: chained requests compare with the primary window -> end grows at most tol\n");
+    {
+        Rig r(params(true));
+        r.feedUntil(20 * kSec);
+        // 끝 21.0, 21.8, 22.6, 23.4 (각각 앞 것과 0.8 s 차). 늘어난 끝과 비교하면 4건이 한 클립(23.4 까지)이 된다.
+        // 대표 창 기준: c0(21.0)+c1(21.8) / c2(22.6)+c3(23.4) → 2 클립, 첫 클립 끝은 21.8 (+ 마지막 패킷 길이)
+        for (int i = 0; i < 4; ++i) r.rec.request(req("c" + std::to_string(i), 17.0, 19.0 + 0.8 * i));
+        r.feedUntil(27 * kSec);
+        double max_end = 0;
+        std::size_t c0_extra = 99;
+        for (const auto& c : r.done)
+            if (c.req.event_id == "c0") { max_end = endSec(c); c0_extra = c.extra_event_ids.size(); }
+        CHECK(r.done.size() == 2 && c0_extra == 1 && max_end <= 21.8 + 0.07,
+              "g: %zu clips (want 2: c0+c1, c2+c3), c0 extras %zu, c0 clip ends %.2f s (<= 21.8 + 1 frame)",
+              r.done.size(), c0_extra, max_end);
+    }
+    std::printf("[h] merge on, tol 0: only identical windows merge; flush keeps extra ids\n");
+    {
+        auto p = params(true);
+        p.merge_tol_ns = 0;
+        Rig r(p);
+        r.feedUntil(20 * kSec);
+        r.rec.request(req("x", 17.0, 19.0));
+        r.rec.request(req("y", 17.0, 19.0));   // 같은 창 → 합침
+        r.rec.request(req("z", 17.0, 19.1));   // 0.1 s 차 → 따로
+        r.rec.flush();                          // 종료 중 마감에서도 extra 유지
+        bool kept = false;
+        for (const auto& c : r.done)
+            if (c.req.event_id == "x" && c.extra_event_ids == std::vector<std::string>{"y"} && c.truncated) kept = true;
+        CHECK(r.done.size() == 2 && kept, "h: %zu clips (want 2), flushed merged clip keeps extra 'y' %d",
+              r.done.size(), kept);
     }
     std::printf("\nclip_merge_check: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

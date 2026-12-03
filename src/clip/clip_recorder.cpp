@@ -56,12 +56,17 @@ namespace edge::clip {
                 auto diff = [](std::uint64_t a, std::uint64_t b) { return a > b ? a - b : b - a; };
                 for (auto& s : open_) {
                     if (s.clip.extra_event_ids.size() >= p_.merge_max_extra) continue;
-                    if (diff(s.target_ns, target) > p_.merge_tol_ns || diff(s.until_ns, until) > p_.merge_tol_ns) continue;
-                    s.until_ns = std::max(s.until_ns, until);
-                    s.clip.extra_event_ids.push_back(req.event_id);
-                    ++st_.merged;
+                    if (diff(s.target_ns, target) > p_.merge_tol_ns || diff(s.base_until_ns, until) > p_.merge_tol_ns)
+                        continue;
                     spdlog::debug("clip: {} merged into {} (start diff {:.2f}s, end diff {:.2f}s)", req.event_id,
-                                  s.clip.req.event_id, diff(s.target_ns, target) / 1e9, diff(s.until_ns, until) / 1e9);
+                                  s.clip.req.event_id, diff(s.target_ns, target) / 1e9,
+                                  diff(s.base_until_ns, until) / 1e9);
+                    s.until_ns = std::max(s.until_ns, until);
+                    if (req.event_id != s.clip.req.event_id &&
+                        std::find(s.clip.extra_event_ids.begin(), s.clip.extra_event_ids.end(), req.event_id) ==
+                            s.clip.extra_event_ids.end())
+                        s.clip.extra_event_ids.push_back(req.event_id);
+                    ++st_.merged;
                     return true;
                 }
             }
@@ -79,6 +84,7 @@ namespace edge::clip {
             Session s;
             // 끝 = 판정 + POST. Fall·STARTED 는 발생(onset)이 판정보다 일러 클립이 넘어지는·머무는 과정 전체를 덮는다.
             s.until_ns = until;
+            s.base_until_ns = until;
             s.target_ns = target;
             // 이벤트가 늦게 도착해(트랙 소멸 ENDED 는 max_missed_sec 만큼 늦음) 링이 이미 POST 를 넘었으면
             // until 이후 패킷을 잘라내고 즉시 마감 — 다음 패킷을 기다릴 필요가 없다.

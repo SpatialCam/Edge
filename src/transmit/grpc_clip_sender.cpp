@@ -70,8 +70,13 @@ namespace edge::transmit {
         h.set_fps(m.fps);
         h.set_truncated(m.truncated);
         h.set_keyframe_jpeg(m.keyframe_jpeg);
-        for (const auto& id : m.extra_event_ids)
-            if (!id.empty() && id != m.event_id) h.add_extra_event_ids(id);
+        for (std::size_t i = 0; i < m.extra_event_ids.size(); ++i) {
+            const auto& id = m.extra_event_ids[i];
+            const auto seen_end = m.extra_event_ids.begin() + static_cast<std::ptrdiff_t>(i);
+            if (id.empty() || id == m.event_id || std::find(m.extra_event_ids.begin(), seen_end, id) != seen_end)
+                continue;   // 빈 값·대표와 중복·앞에 나온 것과 중복은 보내지 않음
+            h.add_extra_event_ids(id);
+        }
         // total_bytes 는 sendOnce 가 실제 payload 로 채운다
         std::string out;
         h.SerializeToString(&out);

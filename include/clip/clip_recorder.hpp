@@ -72,8 +72,10 @@ namespace edge::clip {
             std::uint64_t stall_timeout_ns = 3'000'000'000ULL;
             // 클립 병합(post-freeze D, 사용자 결정 12-03 — 기본 꺼짐: 서버가 ClipHeader.extra_event_ids 를 연결한 뒤 켠다).
             // 새 요청의 창 [발생 − PRE, 판정 + POST] 이 열린 세션의 창과 시작·끝 모두 merge_tol_ns 안이면 새 세션을 열지
-            // 않고 그 세션에 이벤트만 더한다(같은 순간 이벤트의 중복 클립 제거). 끝은 늦은 쪽으로 늘린다 — 차이가 tol
-            // 이하라 세션은 최대 tol 만큼만 길어진다(②-A 가 병합을 기각한 "언제 닫나" 문제를 tol 로 묶음).
+            // 않고 그 세션에 이벤트만 더한다(같은 순간 이벤트의 중복 클립 제거). 끝은 늦은 쪽으로 늘린다 — 비교는
+            // 대표 요청의 원래 창 기준이라 몇 건이 합쳐져도 세션은 최대 tol 만큼만 길어진다(②-A 가 병합을 기각한 "언제
+            // 닫나" 문제를 tol 로 묶음). 합쳐진 이벤트는 자기 keyframe_jpeg 를 보내지 않는다(대표 것만). 클립의 운명
+            // (재시도·dead-letter·축출)은 대표 event_id 에 묶인다 — 대표 클립을 잃으면 합쳐진 이벤트도 함께 잃는다.
             // 시작은 바꾸지 않는다(이미 링에서 가져감): 합쳐진 이벤트는 PRE 가 최대 tol 짧을 수 있다.
             // 이미 마감된 클립·늦게 와서 바로 마감되는 요청(already_past)은 합치지 않는다.
             bool merge = false;
@@ -111,6 +113,8 @@ namespace edge::clip {
             RawClip clip;
             std::uint64_t until_ns = 0;     // event + POST
             std::uint64_t target_ns = 0;    // 요청한 시작(발생 − PRE) — 병합 비교 기준(실제 시작은 그 전 키프레임)
+            std::uint64_t base_until_ns = 0;  // 대표 요청의 끝 — 병합 비교 기준(늘어난 until_ns 와 비교하지 않음
+                                              // → 연쇄 병합으로 tol 이상 늘어나지 않음)
         };
         void complete(Session& s, bool truncated, std::vector<RawClip>& out);
         void emit(std::vector<RawClip>& out);
