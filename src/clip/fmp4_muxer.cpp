@@ -79,9 +79,9 @@ namespace edge::clip {
                 return {};
             }
             // 규칙은 common/safe_parent.hpp (클립 스풀 root 의 부모와 같은 규칙)
-            if (!edge::common::trustedParent(ps, me)) {
+            if (!edge::common::trustedParent(ps, me, ::getegid())) {
                 setErr(why, "temp parent " + parent + " is not safe (want a directory owned by this user or root, "
-                            "with the sticky bit or without group/other write)");
+                            "with the sticky bit or without other write / group write only for this user's group)");
                 return {};
             }
             const std::string dir = parent + "/spatialcam-mux-" + std::to_string(me);

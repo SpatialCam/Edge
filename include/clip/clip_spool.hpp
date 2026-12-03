@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -96,7 +97,8 @@ namespace edge::clip {
         void recover();
         bool ensureDirs();                              // ensureDirsOnce + 거부 사유를 바뀔 때만 error 로그
         bool ensureDirsOnce(std::string& why);
-        bool trustedRootParent(std::string& why) const; // root 의 부모 = common::trustedParent 규칙
+        std::filesystem::path rootParent() const;      // root 의 (절대 경로 기준) 부모
+        bool trustedDirParent(const std::filesystem::path& parent, std::string& why) const;   // common::trustedParent 규칙
         bool diskUsable(std::uint64_t now_ms);
         bool writeCommitted(const std::string& name, const std::string& ext,
                             const std::string& meta, const std::string& payload);

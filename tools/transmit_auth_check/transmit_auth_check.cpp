@@ -1400,6 +1400,51 @@ namespace {
             CHECK(spool.stats().disk_ok, "15d: same parent with the sticky bit (1777) -> disk used (disk_ok %d)",
                   spool.stats().disk_ok);
         }
+        // 15d' 부모 0775 + 내 기본 group = Ubuntu 기본(umask 002)에서 data/ 가 만들어지는 모양 → 디스크 씀(리뷰 회귀 방지).
+        //       같은 0775 라도 다른 group(내가 속한 보조 group)이면 그 group 원이 바꿀 수 있어 거부.
+        {
+            const std::string grp = g_dir + "/spool15d_grp";
+            ::mkdir(grp.c_str(), 0700);
+            ::chmod(grp.c_str(), 0775);
+            clip::ClipSpool::Params sp;
+            sp.root = grp + "/spool";
+            sp.fsync = false;
+            {
+                clip::ClipSpool spool(sp);
+                CHECK(spool.stats().disk_ok, "15d': parent 0775 owned by my own group -> disk used (disk_ok %d)",
+                      spool.stats().disk_ok);
+            }
+            gid_t groups[64];
+            const int ng = ::getgroups(64, groups);
+            gid_t other = ::getegid();
+            for (int i = 0; i < ng; ++i) if (groups[i] != ::getegid()) { other = groups[i]; break; }
+            if (other != ::getegid() && ::chown(grp.c_str(), static_cast<uid_t>(-1), other) == 0) {
+                std::error_code ec;
+                std::filesystem::remove_all(sp.root, ec);
+                clip::ClipSpool spool(sp);
+                CHECK(!spool.stats().disk_ok, "15d': parent 0775 owned by another group (%u) -> disk not used (disk_ok %d)",
+                      static_cast<unsigned>(other), spool.stats().disk_ok);
+            } else {
+                std::printf("  [skip] 15d': no supplementary group to test a foreign-group parent\n");
+                ++g_skip;
+            }
+        }
+        // 15d" root 가 링크(허용)면 링크 대상의 부모도 본다: 대상이 0777(sticky 없음) 아래면 거부
+        {
+            const std::string open = g_dir + "/spool15d_lnk_open", target = open + "/real", link = g_dir + "/spool15d_lnk";
+            ::mkdir(open.c_str(), 0700);
+            ::chmod(open.c_str(), 0777);
+            ::mkdir(target.c_str(), 0700);
+            const int sl = ::symlink(target.c_str(), link.c_str());
+            clip::ClipSpool::Params sp;
+            sp.root = link;
+            sp.fsync = false;
+            clip::ClipSpool spool(sp);
+            CHECK(sl == 0 && !spool.stats().disk_ok,
+                  "15d\": root symlink whose target sits under a 0777 parent -> disk not used (disk_ok %d)",
+                  spool.stats().disk_ok);
+            ::unlink(link.c_str());
+        }
         // 15e 거부 사유는 상태가 바뀔 때만 error 1회: 재시도(retry_disk_ms=0 → put 마다)해도 같은 줄이 쌓이지 않고,
         // 고쳐지면 디스크로 돌아간다
         {
@@ -1434,7 +1479,7 @@ namespace {
         }
         ::umask(old);
         std::error_code ec;
-        for (const char* sub : {"spool15a", "spool15b", "spool15c", "spool15c_elsewhere", "spool15d_open", "spool15e",
+        for (const char* sub : {"spool15a", "spool15b", "spool15c", "spool15c_elsewhere", "spool15d_open", "spool15d_grp", "spool15d_lnk_open", "spool15e",
                                 "spool15e_elsewhere", "spool15f"})
             std::filesystem::remove_all(g_dir + "/" + sub, ec);
     }

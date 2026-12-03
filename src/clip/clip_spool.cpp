@@ -182,14 +182,28 @@ namespace edge::clip {
 
     bool ClipSpool::ensureDirsOnce(std::string& why) {
         std::error_code ec;
+        // root 의 부모를 먼저 본다(mux 임시 디렉터리와 같은 규칙): root 를 확인한 뒤에도 하위는 경로로 다시 연다.
+        // 부모가 남에게 sticky 없이 쓰기 가능하면 그 사이에 root 를 바꿔치기할 수 있다(TOCTOU). root 를 만들거나
+        // chmod 하기 전에 본다 — 열린 부모에서 바꿔 둔 링크를 따라 다른 내 디렉터리를 좁히지 않게.
+        // 부모가 없으면 만든다(기본 data/clip_spool 의 data/ — umask 대로 만들어지고 규칙이 그대로 적용된다).
+        const fs::path parent = rootParent();
+        fs::create_directories(parent, ec);
+        if (ec) { errno = ec.value(); return false; }
+        if (!trustedDirParent(parent, why)) return false;
         // root 먼저: 하위를 만들기 전에 root 소유·권한을 확인(0700) — 하위가 잠깐이라도 열린 부모 아래 생기지 않게
         for (const auto* d : {&p_.root, &tmp_, &pending_, &dead_}) {
             const bool created = fs::create_directories(*d, ec);
             if (ec) { errno = ec.value(); return false; }
             if (!privateDir(*d, d == &p_.root, created, why)) return false;
-            // root 의 부모도 본다(mux 임시 디렉터리와 같은 규칙): root 를 확인한 뒤에도 하위는 경로로 다시 연다.
-            // 부모가 남에게 sticky 없이 쓰기 가능하면 그 사이에 root 를 바꿔치기할 수 있다(TOCTOU).
-            if (d == &p_.root && !trustedRootParent(why)) return false;
+            // root 가 링크면(root 만 허용) 실제 대상의 부모도 같은 규칙으로 본다
+            if (d == &p_.root) {
+                std::error_code e1, e2;
+                const fs::path real = fs::canonical(p_.root, e1);
+                const fs::path lexical_parent = fs::canonical(parent, e2);
+                if (!e1 && real.has_parent_path() && (e2 || real.parent_path() != lexical_parent) &&
+                    !trustedDirParent(real.parent_path(), why))
+                    return false;
+            }
         }
         // 실제로 쓸 수 있는지(읽기 전용 마운트 등)는 작은 파일로 확인. 실패해도 파일은 생겼을 수 있다(fchmod/fstat
         // 거부·write 실패) → 성공·실패 모두 지운다(남기면 다음 recover 가 tmp 잔여로 세는 것 외에 이득이 없음).
@@ -206,20 +220,29 @@ namespace edge::clip {
         return true;
     }
 
-    bool ClipSpool::trustedRootParent(std::string& why) const {
-        // 끝의 '/' 를 떼고 부모를 구한다. 상대 경로 "spool" 의 부모 = 실행 디렉터리(".").
-        fs::path root = fs::path(p_.root).lexically_normal();
-        if (!root.has_filename() && root.has_parent_path()) root = root.parent_path();
+    fs::path ClipSpool::rootParent() const {
+        // 절대 경로로 바꾼 뒤 끝의 '/' 를 떼고 부모를 구한다. 상대 경로는 실행 디렉터리 기준 — "." 이나 "spool" 도
+        // 실제 부모 디렉터리가 나온다(lexical 처리라 ".." 는 링크와 다르게 접힐 수 있음 → 링크 대상 부모는 따로 본다).
+        std::error_code ec;
+        fs::path root = fs::absolute(p_.root, ec).lexically_normal();
+        if (ec) root = fs::path(p_.root).lexically_normal();
+        if (!root.has_filename() && root.has_parent_path() && root != root.root_path()) root = root.parent_path();
         fs::path parent = root.parent_path();
         if (parent.empty()) parent = ".";
+        return parent;
+    }
+
+    bool ClipSpool::trustedDirParent(const fs::path& parent, std::string& why) const {
         struct stat ps{};
         if (::stat(parent.c_str(), &ps) != 0) {   // 링크는 따라감: 사용자가 고른 경로(외장 디스크 링크 등)
-            why = "cannot stat spool parent " + parent.string() + ": " + std::strerror(errno);
+            const int e = errno;
+            why = "cannot stat spool parent " + parent.string() + ": " + std::strerror(e);
+            errno = e;
             return false;
         }
-        if (!edge::common::trustedParent(ps, ::geteuid())) {
+        if (!edge::common::trustedParent(ps, ::geteuid(), ::getegid())) {
             why = "spool parent " + parent.string() + " is not safe (want a directory owned by this user or root, "
-                  "with the sticky bit or without group/other write)";
+                  "with the sticky bit or without other write / group write only for this user's group)";
             errno = EPERM;
             return false;
         }
