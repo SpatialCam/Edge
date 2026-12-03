@@ -38,12 +38,17 @@ namespace edge::transmit {
             // 진행 감시(post-freeze C, common/progress_watchdog.hpp): 끊긴 연결을 전체 deadline 보다 일찍 안다.
             //   stall_timeout  : 조각(64 KB) 하나의 Write 가 이만큼 막히면 끊는다. 125 KB/s 에서 조각 1개 ≈ 0.5 s
             //                    [계산] → 15 s 는 약 30배 여유. HTTP/2 흐름 제어 창이 차면 Write 가 막힌다.
-            //   finish_timeout : 마지막 조각 뒤 서버 응답(Ack)을 이만큼 기다린다(서버 저장 시간 포함). 연결이 죽었는데
-            //                    남은 bytes 가 소켓 버퍼에 다 들어간 경우 여기서 걸린다.
-            //   0 = 끔(전체 stream_timeout 만). 걸리면 Transient("stream stalled") → 업로더가 보관·재시도.
-            //   감지 상한 = max(stall, finish) = 30 s (전: 60 s). 서버 설정 변경은 필요 없다(keepalive ping 과 달리).
+            //   finish_timeout : 마지막 조각 뒤 서버 응답(Ack)을 기다리는 기본 한도(서버 저장 시간 포함). sync Write 는
+            //                    bytes 가 소켓에 넘어가면 반환하므로 HTTP/2 창·소켓 버퍼에 쌓인 잔량이 이 단계에서
+            //                    빠져나간다 → 실제 한도 = finish_timeout + payload ÷ min_rate (리뷰: 3 MB 를 125 KB/s 로
+            //                    보내면 잔량 drain 만 약 24 s [계산]). 연결이 죽었는데 남은 bytes 가 버퍼에 다 들어간
+            //                    경우 여기서 걸린다.
+            //   0 = 끔(전체 stream_timeout 만). 걸리면 Transient("stream stalled") → 업로더가 보관·재시도하고,
+            //   다음 전송은 새 채널(새 연결)로 연다 — 죽은 TCP 연결이 READY 로 남아 재시도마다 같은 정체를 겪지 않게.
+            //   감지 상한: write 단계 15 s, ack 단계 30 s + 크기 비례(1.5 MB 클립 ≈ 42 s) — 전: 60 s. 서버 설정 변경 불필요.
             std::chrono::milliseconds stall_timeout{15000};
             std::chrono::milliseconds finish_timeout{30000};
+            std::size_t min_rate_bytes_per_sec = 125000;   // finish 한도의 크기 비례 몫 (실측 최저 처리량, 8162859)
             std::chrono::milliseconds reconnect_backoff_max{1000};
             std::size_t chunk_bytes = 64 * 1024;
             ChannelSecurity security;     // GrpcClientAgent 와 같은 값

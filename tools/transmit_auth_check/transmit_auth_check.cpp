@@ -1319,6 +1319,12 @@ namespace {
         const transmit::GrpcClipSender::Params p{};
         CHECK(p.stream_timeout == std::chrono::milliseconds(60000), "clip stream_timeout %lld ms (want 60000)",
               static_cast<long long>(p.stream_timeout.count()));
+        // 진행 감시 기본값(post-freeze C): 조각 정체 15 s, ack 30 s + payload ÷ 125 KB/s
+        CHECK(p.stall_timeout == std::chrono::milliseconds(15000) && p.finish_timeout == std::chrono::milliseconds(30000) &&
+                  p.min_rate_bytes_per_sec == 125000,
+              "clip stall %lld ms / finish %lld ms / min rate %zu B/s (want 15000 / 30000 / 125000)",
+              static_cast<long long>(p.stall_timeout.count()), static_cast<long long>(p.finish_timeout.count()),
+              p.min_rate_bytes_per_sec);
     }
 
     mode_t modeOf(const std::string& p) {

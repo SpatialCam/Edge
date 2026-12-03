@@ -26,12 +26,27 @@ namespace edge::transmit {
         std::mutex cm;
         grpc::ClientContext* active = nullptr;
         bool cancelled = false;
+        // 진행 감시가 스트림을 끊었다 → 다음 전송 전에 채널을 새로 만든다(업로더 스레드 전용, sendOnce 안에서만).
+        bool reconnect = false;
 
-        explicit Impl(Params p) : params(std::move(p)) {
+        explicit Impl(Params p) : params(std::move(p)) { connect(); }
+        void connect() {
             channel = makeEdgeChannel(params.server_address, params.reconnect_backoff_max, params.security);
             stub = pb::EdgeEventService::NewStub(channel);
         }
     };
+
+    namespace {
+        // sendOnce 가 어떻게 나가든(예외 포함) active 를 지운다 — cancel() 이 죽은 ctx 를 TryCancel 하지 않게
+        struct ActiveGuard {
+            std::mutex& m;
+            grpc::ClientContext*& active;
+            ~ActiveGuard() {
+                std::lock_guard<std::mutex> lk(m);
+                active = nullptr;
+            }
+        };
+    }
 
     GrpcClipSender::GrpcClipSender(Params p) : impl_(std::make_unique<Impl>(std::move(p))) {
         spdlog::info("GrpcClipSender ready (server={}, tls={}, stream_timeout={}ms, stall={}ms, finish={}ms, chunk={}KB)",
@@ -77,6 +92,11 @@ namespace edge::transmit {
             return res;
         }
         first.mutable_header()->set_total_bytes(static_cast<std::int64_t>(payload.size()));
+        if (impl_->reconnect) {   // 직전 전송이 정체로 끊김 → 죽었을 수 있는 연결을 버리고 새 채널
+            impl_->connect();
+            impl_->reconnect = false;
+            spdlog::info("clip upload: new channel after a stalled stream");
+        }
 
         grpc::ClientContext ctx;
         ctx.set_deadline(std::chrono::system_clock::now() + impl_->params.stream_timeout);
@@ -90,6 +110,7 @@ namespace edge::transmit {
             }
             impl_->active = &ctx;
         }
+        const ActiveGuard active_guard{impl_->cm, impl_->active};
 
         pb::Ack ack;
         grpc::Status st;
@@ -119,26 +140,26 @@ namespace edge::transmit {
                 wd.arm(impl_->params.stall_timeout);
                 w->WritesDone();
             }
-            in_finish = true;
-            wd.arm(impl_->params.finish_timeout);
+            // ack 단계 한도 = 기본 + 버퍼에 남았을 수 있는 bytes 의 drain 시간(최악 = payload 전체 ÷ 최저 처리량)
+            auto finish_limit = impl_->params.finish_timeout;
+            if (finish_limit.count() > 0 && impl_->params.min_rate_bytes_per_sec > 0)
+                finish_limit += std::chrono::milliseconds(
+                    static_cast<std::int64_t>(payload.size() * 1000 / impl_->params.min_rate_bytes_per_sec));
+            wd.arm(finish_limit);
+            in_finish = true;   // arm 뒤: 그 전에 fire 했다면 write 단계 기한이라 write 로 적힌다
             st = w->Finish();
             wd.arm(std::chrono::milliseconds{0});
-        }
-
-        {
-            std::lock_guard<std::mutex> lk(impl_->cm);
-            impl_->active = nullptr;
         }
 
         // 감시자가 끊은 것: CANCELLED(→ Permanent 분류)로 두지 않고 Transient — 연결 문제라 다시 보낼 가치가 있다.
         // 종료 중 cancel() 과 겹치면 업로더가 종료 경로(무조건 retry)로 처리한다.
         if (stalled_phase != 0 && st.error_code() == grpc::StatusCode::CANCELLED) {
             const bool w_phase = stalled_phase == 1;
+            impl_->reconnect = true;
             res.outcome = clip::ClipOutcome::Transient;
             res.detail = std::string("stream stalled (no progress during ") + (w_phase ? "write" : "server ack") +
-                         " for " +
-                         std::to_string((w_phase ? impl_->params.stall_timeout : impl_->params.finish_timeout).count()) +
-                         " ms)";
+                         (w_phase ? " for " + std::to_string(impl_->params.stall_timeout.count()) + " ms)"
+                                  : " within the finish limit)");
             return res;
         }
 
