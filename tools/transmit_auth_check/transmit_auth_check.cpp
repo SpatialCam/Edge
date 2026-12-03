@@ -1571,6 +1571,162 @@ namespace {
             CHECK(n == 0 && ms < 1000.0, "16d: destroyed while armed -> returns at once (%.1f ms), no fire", ms);
         }
     }
+    // ---- 17: 종료 유예(J3) — 남은 클립 업로드를 grace 안에 마무리, 못 끝내면 디스크 스풀에 보존 ----
+    // 한 건에 delay 만큼 걸리는 가짜 sender. cancel() 이면 바로 CANCELLED(Transient)로 돌아온다.
+    struct SlowClipSender : clip::IClipSender {
+        std::chrono::milliseconds delay{100};
+        std::deque<clip::ClipOutcome> script;   // 비면 Ok
+        std::mutex m;
+        std::condition_variable cv;
+        bool cancelled = false;
+        std::atomic<int> ok{0};
+        std::string encodeMeta(const clip::ClipMeta& mm) const override { return mm.event_id; }
+        clip::ClipSendResult sendOnce(const std::string&, const std::string&) override {
+            clip::ClipSendResult r;
+            std::unique_lock<std::mutex> lk(m);
+            if (!script.empty()) {
+                r.outcome = script.front();
+                script.pop_front();
+                r.detail = "grpc 14: unavailable";
+                return r;
+            }
+            if (cv.wait_for(lk, delay, [&] { return cancelled; })) {
+                r.outcome = clip::ClipOutcome::Transient;
+                r.detail = "grpc 1: cancelled";
+                return r;
+            }
+            r.outcome = clip::ClipOutcome::Ok;
+            r.server_authenticated = true;
+            ++ok;
+            return r;
+        }
+        void cancel() override {
+            { std::lock_guard<std::mutex> lk(m); cancelled = true; }
+            cv.notify_all();
+        }
+    };
+
+    void testShutdownGrace() {
+        std::printf("[17] ClipUploader: shutdown grace (drain)\n");
+        using DE = clip::ClipUploader::DrainEnd;
+        using ms = std::chrono::milliseconds;
+        spdlog::default_logger()->set_level(spdlog::level::off);
+        auto put = [](clip::ClipSpool& sp, int n) {
+            for (int i = 0; i < n; ++i) {
+                const std::string id = "ev-" + std::to_string(i);
+                sp.put(id, 1000 + i, ".mp4", id, std::string(2048, static_cast<char>('a' + i)));
+            }
+        };
+        auto diskParams = [](const std::string& root) {
+            clip::ClipSpool::Params p;
+            p.root = root;
+            p.fsync = false;
+            p.free_bytes = [](const std::string&) { return std::uint64_t(100) << 30; };
+            return p;
+        };
+        clip::ClipUploader::Params up;
+        up.idle_tick = ms(1000);   // drain 의 notify 가 깨우는지도 본다(안 깨우면 1 s 씩 늘어짐)
+        {   // a) 유예 안에 다 보냄
+            const std::string root = g_dir + "/grace_a";
+            clip::ClipSpool spool(diskParams(root));
+            SlowClipSender s;
+            s.delay = ms(80);
+            clip::ClipUploader u(up, spool, s);
+            u.start();
+            put(spool, 3);
+            u.notify();
+            const auto r = u.drain(ms(3000), nullptr);
+            u.stop();
+            CHECK(r.end == DE::Empty && r.left == 0 && s.ok == 3 && r.waited < ms(1500),
+                  "17a: 3 clips sent within the grace (end=%d left=%zu ok=%d %lld ms)", static_cast<int>(r.end), r.left,
+                  s.ok.load(), static_cast<long long>(r.waited.count()));
+            std::filesystem::remove_all(root);
+        }
+        {   // b) 시간 초과 → 남은 것과 끊긴 것은 디스크 스풀에 남고 다음 실행이 복구(유실 0)
+            const std::string root = g_dir + "/grace_b";
+            int left_after = -1;
+            int sent = 0;
+            {
+                clip::ClipSpool spool(diskParams(root));
+                SlowClipSender s;
+                s.delay = ms(250);
+                clip::ClipUploader u(up, spool, s);
+                u.start();
+                put(spool, 5);
+                u.notify();
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto r = u.drain(ms(600), nullptr);
+                u.stop();
+                const auto total = std::chrono::duration_cast<ms>(std::chrono::steady_clock::now() - t0);
+                sent = s.ok.load();
+                left_after = static_cast<int>(spool.stats().pending + spool.stats().memory);
+                CHECK(r.end == DE::Timeout && r.waited >= ms(600) && total < ms(1000),
+                      "17b: grace over at 600 ms, stop cancels the in-flight clip at once (%lld ms total)",
+                      static_cast<long long>(total.count()));
+                CHECK(u.stats().cancelled == 1, "17b: the in-flight clip counted as cancelled (%llu)",
+                      static_cast<unsigned long long>(u.stats().cancelled));
+            }
+            clip::ClipSpool next_run(diskParams(root));
+            const int recovered = static_cast<int>(next_run.stats().pending);
+            CHECK(sent >= 1 && sent + recovered == 5 && recovered == left_after,
+                  "17b: no clip lost: sent %d + recovered by the next run %d = 5", sent, recovered);
+            std::filesystem::remove_all(root);
+        }
+        {   // c) grace 0 = 기다리지 않음(이전 동작)
+            clip::ClipSpool spool(clip::ClipSpool::Params{});
+            SlowClipSender s;
+            s.delay = ms(500);
+            clip::ClipUploader u(up, spool, s);
+            u.start();
+            put(spool, 2);
+            const auto r = u.drain(ms(0), nullptr);
+            u.stop();
+            CHECK(r.end == DE::Timeout && r.waited < ms(50) && r.left >= 1,
+                  "17c: grace 0 returns at once (%lld ms, left %zu)", static_cast<long long>(r.waited.count()), r.left);
+        }
+        {   // d) 서버에 닿지 않음(Transient) → 유예를 다 쓰지 않고 바로
+            clip::ClipSpool spool(clip::ClipSpool::Params{});
+            SlowClipSender s;
+            s.script = {clip::ClipOutcome::Transient, clip::ClipOutcome::Transient, clip::ClipOutcome::Transient};
+            clip::ClipUploader u(up, spool, s);
+            u.start();
+            put(spool, 2);
+            u.notify();
+            const auto r = u.drain(ms(5000), nullptr);
+            u.stop();
+            CHECK(r.end == DE::Unreachable && r.waited < ms(1000) && r.left == 2,
+                  "17d: server unreachable ends the grace early (end=%d %lld ms, left %zu)", static_cast<int>(r.end),
+                  static_cast<long long>(r.waited.count()), r.left);
+        }
+        {   // e) 두 번째 신호(abort) → 바로
+            clip::ClipSpool spool(clip::ClipSpool::Params{});
+            SlowClipSender s;
+            s.delay = ms(2000);
+            clip::ClipUploader u(up, spool, s);
+            u.start();
+            put(spool, 2);
+            u.notify();
+            std::atomic<bool> abort{false};
+            std::thread t([&] {
+                std::this_thread::sleep_for(ms(150));
+                abort = true;
+            });
+            const auto r = u.drain(ms(5000), &abort);
+            t.join();
+            u.stop();
+            CHECK(r.end == DE::Aborted && r.waited >= ms(140) && r.waited < ms(500),
+                  "17e: second signal ends the grace (%lld ms)", static_cast<long long>(r.waited.count()));
+        }
+        {   // f) 업로더가 안 돌면(시작 전·이미 stop) 바로
+            clip::ClipSpool spool(clip::ClipSpool::Params{});
+            SlowClipSender s;
+            clip::ClipUploader u(up, spool, s);
+            put(spool, 1);
+            const auto r = u.drain(ms(5000), nullptr);
+            CHECK(r.end == DE::NotRunning && r.waited < ms(50), "17f: not running -> returns at once");
+        }
+        spdlog::default_logger()->set_level(spdlog::level::warn);
+    }
 }  // namespace
 
 int main() {
@@ -1599,6 +1755,7 @@ int main() {
     testClipSenderDefaults();
     testSpoolPermissions();
     testProgressWatchdog();
+    testShutdownGrace();
 
     ::rmdir(g_dir.c_str());
     std::printf("\ntransmit_auth_check: %d passed, %d failed, %d skipped\n", g_pass, g_fail, g_skip);

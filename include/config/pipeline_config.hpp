@@ -58,6 +58,9 @@ struct PipelineConfig
         std::optional<int>   stall_timeout_ms;   // GrpcClipSender: 조각 Write 정체 한도 (0 = 끔)
         std::optional<int>   finish_timeout_ms;  // GrpcClipSender: 마지막 조각 뒤 서버 응답 한도 (0 = 끔)
     };
+    // 종료 때 남은 클립 업로드를 마칠 유예(ms, post-freeze J3). 0 = 바로 끊음(이전 동작). 상한 60000.
+    // 기본 10000: 4번 실측에서 종료 때 남은 클립 3개, 대기열 클립 1개 전송 중앙값 약 2.3 s(최대 4.5 s).
+    int clip_shutdown_grace_ms = 10000;
     ClipTuning clip_tuning;
     // 스풀 경로는 config 가 기본값을 갖는다: ClipSpool 기본("" = 메모리만)은 테스트용이고,
     // 운영 의도는 write-ahead(디스크 먼저). 상대 경로는 실행 디렉터리 기준 → 배포는 SSD 절대 경로 권장.

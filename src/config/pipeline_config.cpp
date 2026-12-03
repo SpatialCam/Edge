@@ -479,6 +479,8 @@ PipelineConfig PipelineConfig::from_env() {
     ct.stall_timeout_ms  = get_env_opt_int  ("CLIP_STALL_TIMEOUT_MS",   0, 600000);
     ct.finish_timeout_ms = get_env_opt_int  ("CLIP_FINISH_TIMEOUT_MS",  0, 600000);
     cfg.clip_spool_dir   = get_env("CLIP_SPOOL_DIR", cfg.clip_spool_dir);
+    cfg.clip_shutdown_grace_ms =
+        get_env_opt_int("CLIP_SHUTDOWN_GRACE_MS", 0, 60000).value_or(cfg.clip_shutdown_grace_ms);
     if (const char* ty = std::getenv("CLIP_EVENT_TYPES"))
         cfg.clip_event_types = parse_event_type_csv("CLIP_EVENT_TYPES", ty);
     {

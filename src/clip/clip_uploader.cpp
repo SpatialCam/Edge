@@ -53,6 +53,35 @@ namespace edge::clip {
                      spool_.stats().pending + spool_.stats().memory);
     }
 
+    ClipUploader::DrainResult ClipUploader::drain(std::chrono::milliseconds grace, const std::atomic<bool>* abort,
+                                                  std::chrono::milliseconds poll) {
+        DrainResult r;
+        const auto t0 = std::chrono::steady_clock::now();
+        auto left = [&] {
+            const auto s = spool_.stats();
+            return s.pending + s.memory;
+        };
+        for (;;) {
+            r.left = left();
+            r.waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+            if (r.left == 0) { r.end = DrainEnd::Empty; break; }
+            if (!running_.load()) { r.end = DrainEnd::NotRunning; break; }
+            if (grace.count() <= 0 || r.waited >= grace) { r.end = DrainEnd::Timeout; break; }
+            if (abort && abort->load()) { r.end = DrainEnd::Aborted; break; }
+            if (unreachable_.load() || gate_->holdUntil(Clock::now())) { r.end = DrainEnd::Unreachable; break; }
+            notify();   // idle 대기 중이면 바로 다음 클립으로
+            std::this_thread::sleep_for(std::min(poll, grace - r.waited));
+        }
+        if (grace.count() > 0) {
+            static constexpr const char* kWhy[] = {"all sent", "grace over", "second signal", "server unreachable",
+                                                   "uploader not running"};
+            spdlog::info("clip upload: shutdown grace {} after {:.1f}s (limit {:.1f}s), {} clip(s) left in the spool "
+                         "for the next run", kWhy[static_cast<int>(r.end)], r.waited.count() / 1000.0,
+                         grace.count() / 1000.0, r.left);
+        }
+        return r;
+    }
+
     void ClipUploader::notify() {
         {
             std::lock_guard<std::mutex> lk(wm_);
@@ -82,6 +111,8 @@ namespace edge::clip {
             return true;
         }
 
+        unreachable_ = r.outcome == ClipOutcome::Transient || r.outcome == ClipOutcome::Unauthorized ||
+                       r.outcome == ClipOutcome::Unsupported;
         switch (r.outcome) {
         case ClipOutcome::Ok: {
             spool_.done(*item);

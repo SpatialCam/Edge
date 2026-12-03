@@ -61,7 +61,15 @@
 using namespace edge;
 
 std::atomic<bool> g_running{true};
-void on_signal(int) { g_running.store(false); }
+// 두 번째 SIGINT/SIGTERM = 종료 유예(클립 업로드 마무리)를 건너뜀. 그 뒤 신호는 기본 동작(즉시 종료)으로 —
+// 종료 경로 어딘가가 멈춰도 사용자가 끝낼 수 있게. signal() 은 async-signal-safe(POSIX), 원자 변수는 lock-free.
+std::atomic<bool> g_skip_grace{false};
+void on_signal(int sig) {
+    if (!g_running.exchange(false)) {
+        g_skip_grace.store(true);
+        std::signal(sig, SIG_DFL);
+    }
+}
 
 namespace {
     // ============================================================
@@ -744,11 +752,12 @@ int main() {
         rp.ring.max_bytes = std::max<std::size_t>(16u << 20,
                                                   static_cast<std::size_t>(std::min(ring_bytes, kRingCapBytes)));
         spdlog::info("clip upload: pre={:.1f}s post={:.1f}s ring={:.1f}s/{} MB, spool max={:.1f} GB "
-                     "min_free={:.1f} GB, merge={}",
+                     "min_free={:.1f} GB, merge={}, shutdown grace={:.1f}s",
                      rp.pre_ns / 1e9, rp.post_ns / 1e9, rp.ring.window_ns / 1e9, rp.ring.max_bytes >> 20,
                      spool_max / kGiB, spool_free / kGiB,
                      rp.merge ? fmt::format("on (tol {:.1f}s, max +{})", rp.merge_tol_ns / 1e9, rp.merge_max_extra)
-                              : std::string("off"));
+                              : std::string("off"),
+                     cfg.clip_shutdown_grace_ms / 1000.0);
         clip_recorder = std::make_unique<clip::ClipRecorder>(
             rp, [k = clip_packager.get()](clip::RawClip&& c) { k->submit(std::move(c)); });
     } else {
@@ -1396,6 +1405,11 @@ int main() {
     // 다음 실행이 스풀에서 이어 보낸다.
     if (clip_recorder) clip_recorder->flush();
     if (clip_packager) clip_packager->stop();
+    // 유예(J3): 남은 클립을 마저 보낼 시간. 스풀이 비거나, 시간이 지나거나, 두 번째 신호, 서버 미도달이면 바로 다음으로.
+    // 못 보낸 것은 stop() 이 끊고 디스크 스풀에 남긴다(다음 실행이 보냄). 상한 60 s(config) — 서비스 관리자의 강제 종료
+    // 한도(systemd TimeoutStopSec 기본 90 s, docker stop 기본 10 s)보다 짧게 설정할 것(.env.example).
+    if (clip_uploader && cfg.clip_shutdown_grace_ms > 0 && !g_skip_grace.load())
+        clip_uploader->drain(std::chrono::milliseconds(cfg.clip_shutdown_grace_ms), &g_skip_grace);
     if (clip_uploader) clip_uploader->stop();
     if (clip_spool) {
         if (const auto n = clip_spool->persistMemory())
