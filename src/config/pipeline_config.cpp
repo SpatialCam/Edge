@@ -372,6 +372,7 @@ PipelineConfig PipelineConfig::from_env() {
     g.fall_aspect_standing = get_env_opt_float("GRAPH_FALL_ASPECT_STANDING", 0.1f, 10.0f);
     g.fall_aspect_fallen   = get_env_opt_float("GRAPH_FALL_ASPECT_FALLEN",   0.1f, 10.0f);
     g.fall_window_sec      = get_env_opt_float("GRAPH_FALL_WINDOW_SEC",      0.1f, 10.0f);
+    g.onset_lead_sec       = get_env_opt_float("EVENT_ONSET_LEAD_SEC",       0.0f, 2.0f);
     g.fall_descent_min     = get_env_opt_float("GRAPH_FALL_DESCENT_MIN",     0.0f, 1.0f);
     g.fall_z_consistency   = get_env_opt_float("GRAPH_FALL_Z_CONSISTENCY",   0.0f, 10.0f);
     g.scene_max_objects    = get_env_opt_int  ("GRAPH_SCENE_MAX_OBJECTS",    0, 256);

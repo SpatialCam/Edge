@@ -161,6 +161,7 @@ namespace edge::graph {
           fall_aspect_standing_(params.fall_aspect_standing),
           fall_aspect_fallen_(params.fall_aspect_fallen),
           fall_window_ns_(toNs(params.fall_window_sec)),
+          onset_lead_ns_(toNs(params.onset_lead_sec)),
           fall_descent_min_(params.fall_descent_min),
           fall_z_consistency_(params.fall_z_consistency),
           // 음수 = 0(끔), hits 는 1 이상 (갓 생성 트랙 hits=1)
@@ -1006,9 +1007,10 @@ namespace edge::graph {
                 d.anchor = cv::Point3f(seg.anchor.x, seg.anchor.y, 0.0f);
                 d.metric_3d = false;
             }
-            // 시각 = 머물기 시작한 때(구간 시작, 판정 − dwell). box·장면·대표 프레임은 판정 프레임(judged_ns).
+            // 시각 = 판정 − (dwell + onset_lead): 머물기 시작한 때보다 여유만큼 앞(고정 간격 — 판정 프레임 기준).
+            // box·장면·대표 프레임은 판정 프레임(judged_ns). episode_start_ns 는 실제 구간 시작 그대로.
             r.loitering = Event::loitering(trk.track_id, trk.class_id, trk.box,
-                                           seg.since_ns, d);
+                                           backFrom(ts_ns, loiter_dwell_ns_ + onset_lead_ns_), d);
             r.loitering->judged_ns = ts_ns;
         }
         return r;
@@ -1180,8 +1182,9 @@ namespace edge::graph {
                     d.depth_confirmed = (dz <= fall_z_consistency_) &&
                                         (trk.position.y > it->position.y);
                 }
-                // 시각 = 넘어지기 시작한 때(window 안 마지막 직립 표본 = 판정 − transition_sec). box 는 판정 프레임.
-                ev = Event::fall(trk.track_id, trk.class_id, trk.box, it->ts_ns, d);
+                // 시각 = 판정 − (window + onset_lead): 판정 window 의 시작보다 여유만큼 앞(고정 간격 — transition_sec 와
+                // 무관해 마커 위치가 늘 같다). box 는 판정 프레임.
+                ev = Event::fall(trk.track_id, trk.class_id, trk.box, backFrom(ts_ns, fall_window_ns_ + onset_lead_ns_), d);
                 ev->judged_ns = ts_ns;
                 fs.fired = true;
                 break;

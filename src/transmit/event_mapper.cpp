@@ -66,12 +66,11 @@ namespace edge::transmit {
                 // episode 키: 프로세스 접두어 + graph 번호. 두 이벤트가 시계와 무관하게 같은 값.
                 if (d.episode_seq != 0)
                     p->set_episode_id(stamp.instance_id + "-ep" + std::to_string(d.episode_seq));
-                // 시작 시각(표시용) = 이 이벤트의 wall − (이벤트 − 체류 시작). 같은 스탬프 기준
-                // 환산이라 dwell 과 일관. 시작이 이벤트보다 늦을 수 없지만 방어적으로 0 처리.
-                const std::uint64_t back_ns = ev.timestamp_ns > d.episode_start_ns
-                                                  ? ev.timestamp_ns - d.episode_start_ns : 0;
-                p->set_episode_start_wall_ms(stamp.wall_time_unix_ms -
-                                             static_cast<std::int64_t>(back_ns / 1'000'000ULL));
+                // 시작 시각(표시용) = 이 이벤트의 wall − (이벤트 − 체류 시작). 같은 스탬프 기준 환산이라 dwell 과 일관.
+                // STARTED 는 시각이 체류 시작보다 onset_lead 만큼 이르다(마커 여유) → 부호 있는 차이로 실제 시작을 낸다.
+                const std::int64_t back_ms =
+                    (static_cast<std::int64_t>(ev.timestamp_ns) - static_cast<std::int64_t>(d.episode_start_ns)) / 1'000'000LL;
+                p->set_episode_start_wall_ms(stamp.wall_time_unix_ms - back_ms);
             }
             void operator()(const graph::FallData& d) const {
                 auto* p = dto.mutable_fall();
