@@ -470,6 +470,7 @@ PipelineConfig PipelineConfig::from_env() {
     auto& ct = cfg.clip_tuning;
     ct.pre_sec           = get_env_opt_float("CLIP_PRE_SEC",            0.0f, 30.0f);
     ct.post_sec          = get_env_opt_float("CLIP_POST_SEC",           0.0f, 30.0f);
+    ct.pre_loiter_sec    = get_env_opt_float("CLIP_PRE_LOITER_SEC",     0.0f, 30.0f);
     if (const auto mg = get_env_opt_int("CLIP_MERGE", 0, 1)) ct.merge = (*mg == 1);
     ct.merge_tol_ms      = get_env_opt_int  ("CLIP_MERGE_TOL_MS",       0, 3000);
     ct.spool_max_gb      = get_env_opt_float("CLIP_SPOOL_MAX_GB",       0.01f, 10000.0f);

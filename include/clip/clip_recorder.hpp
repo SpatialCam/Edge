@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,10 @@ namespace edge::clip {
         std::uint64_t judged_ts_ns = 0;    // 판정 프레임 시각, 클립 끝 = 이것 + POST (0 = event_ts_ns)
         std::int64_t event_wall_ms = 0;    // = EventDTO.wall_time_unix_ms (같은 스탬프)
         std::string keyframe_jpeg;         // 이벤트 시점 대표 프레임 (비어도 됨)
+        // 이 요청만의 PRE (nullopt = Params.pre_ns). 이벤트 종류별 앞 구간 — 예: Loitering STARTED 는 짧게
+        // (CLIP_PRE_LOITER_SEC, post-freeze V5: 8 s 면 클립 앞 약 8.5 s 가 오는 장면이라 체류 클립이 이동으로 보였다).
+        // 링 window 는 호출자가 이 값까지 덮게 잡는다(main: max(PRE, 종류별 PRE)).
+        std::optional<std::uint64_t> pre_ns;
     };
 
     // 완성된 세션 — 아직 mux 전(패킷 목록). mux/저장은 받는 쪽(별도 워커)에서.

@@ -8,6 +8,8 @@
 //   f) 켬: 합쳐진 요청은 requested 에 세고 completed 에는 세지 않음, merged 카운터
 //   g) 켬: 연쇄 요청도 대표 창 기준 비교 → 끝은 최대 tol 만큼만 늘어남
 //   h) 켬, tol 0: 같은 창만 합침, flush 마감에서도 extra 유지
+//   i) 요청별 PRE(ClipRequest.pre_ns, post-freeze V5 — Loitering STARTED 3 s): 그 요청만 시작이 늦고, 없으면 Params.pre_ns.
+//      같은 PRE 의 같은 순간 요청끼리는 그대로 합쳐짐
 #include "clip/clip_recorder.hpp"
 
 #include <spdlog/spdlog.h>
@@ -170,6 +172,33 @@ int main() {
             if (c.req.event_id == "x" && c.extra_event_ids == std::vector<std::string>{"y"} && c.truncated) kept = true;
         CHECK(r.done.size() == 2 && kept, "h: %zu clips (want 2), flushed merged clip keeps extra 'y' %d",
               r.done.size(), kept);
+    }
+    std::printf("[i] per-request PRE (Loitering STARTED 3 s) vs Params.pre_ns 8 s\n");
+    {
+        Rig r(params(true));
+        r.feedUntil(20 * kSec);
+        auto st = req("started", 16.5, 20.0);   // STARTED: 판정 − 3.5 s, PRE 3 s → 요청 시작 13.5 s
+        st.pre_ns = 3 * kSec;
+        r.rec.request(st);
+        r.rec.request(req("fall", 17.0, 19.0)); // PRE 8 s → 요청 시작 9.0 s (시작 차 4.5 s → 합치지 않음)
+        auto st2 = req("started2", 16.6, 20.1); // 같은 순간 다른 사람의 STARTED(같은 PRE) → 합침
+        st2.pre_ns = 3 * kSec;
+        r.rec.request(st2);
+        r.feedUntil(26 * kSec);
+        double s_start = -1, f_start = -1;
+        std::size_t s_extra = 99;
+        for (const auto& c : r.done) {
+            if (c.req.event_id == "started") { s_start = c.start_ns() / 1e9; s_extra = c.extra_event_ids.size(); }
+            if (c.req.event_id == "fall") f_start = c.start_ns() / 1e9;
+        }
+        // 시작은 요청 시작 이전의 키프레임(GOP 1 s): STARTED 13.0 s, Fall 9.0 s
+        CHECK(s_start >= 12.5 - 1e-6 && s_start <= 13.5 + 1e-6, "i: STARTED clip starts %.2f s (want keyframe in [12.5, 13.5])",
+              s_start);
+        CHECK(f_start >= 8.0 - 1e-6 && f_start <= 9.0 + 1e-6, "i: Fall clip keeps PRE 8 s, starts %.2f s (want [8.0, 9.0])",
+              f_start);
+        CHECK(r.done.size() == 2 && s_extra == 1, "i: %zu clips (want 2), same-PRE STARTED pair merged (extra %zu)",
+              r.done.size(), s_extra);
+        CHECK(!clip::ClipRequest{}.pre_ns, "i: ClipRequest.pre_ns defaults to none (= Params.pre_ns)");
     }
     std::printf("\nclip_merge_check: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

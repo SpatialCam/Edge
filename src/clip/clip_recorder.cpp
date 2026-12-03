@@ -50,7 +50,8 @@ namespace edge::clip {
         {
             std::lock_guard<std::mutex> lk(m_);
             ++st_.requested;
-            const std::uint64_t target = req.event_ts_ns > p_.pre_ns ? req.event_ts_ns - p_.pre_ns : 0;
+            const std::uint64_t pre = req.pre_ns ? *req.pre_ns : p_.pre_ns;
+            const std::uint64_t target = req.event_ts_ns > pre ? req.event_ts_ns - pre : 0;
             const std::uint64_t until = std::max(req.event_ts_ns, req.judged_ts_ns) + p_.post_ns;
             if (p_.merge && ring_.newest_ns() <= until) {
                 auto diff = [](std::uint64_t a, std::uint64_t b) { return a > b ? a - b : b - a; };

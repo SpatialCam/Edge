@@ -671,6 +671,12 @@ int main() {
     std::unique_ptr<clip::ClipUploader> clip_uploader;
     std::unique_ptr<clip::ClipPackager> clip_packager;
     std::unique_ptr<clip::ClipRecorder> clip_recorder;
+    // Loitering STARTED 클립의 PRE (post-freeze V5). STARTED 시각 = 머물기 시작 − 0.5 s 라 공통 PRE 8 s 면 클립 앞 약 8.5 s 가
+    // 걸어오는 장면, 머무는 장면은 끝 약 5 s 뿐이었다(12/3 촬영본 재생, 사용자 지적 "체류와 이동이 섞임").
+    // 3 s → 클립 = 머물기 약 3.5 s 전 ~ 판정 + POST. 어디서 왔는지는 같은 도착의 Transit SETTLED 클립이 보여 준다.
+    // Fall·Transit·Loitering ENDED 는 공통 PRE 그대로.
+    constexpr float kClipPreLoiterSec = 3.0f;
+    std::uint64_t clip_pre_loiter_ns = 0;
     // 클립 분기가 실제로 떴는가(grabber.start 후 확정). x264enc 없음 → fallback 파이프라인이면 false
     // → 새 클립 요청 안 함(스풀에 남은 이전 클립 업로드는 계속).
     std::atomic<bool> clip_live{false};
@@ -714,6 +720,7 @@ int main() {
         clip::ClipRecorder::Params rp;
         if (ct.pre_sec)  rp.pre_ns  = secToNs(*ct.pre_sec);
         if (ct.post_sec) rp.post_ns = secToNs(*ct.post_sec);
+        clip_pre_loiter_ns = secToNs(ct.pre_loiter_sec.value_or(kClipPreLoiterSec));
         if (ct.merge) rp.merge = *ct.merge;
         if (ct.merge_tol_ms) rp.merge_tol_ns = static_cast<std::uint64_t>(*ct.merge_tol_ms) * 1'000'000ULL;
         // 링 window = 클립(PRE + POST) + GOP 1 s + 늦은 이벤트 여유. 트랙 소멸로 닫히는 Loitering ENDED 는
@@ -740,7 +747,8 @@ int main() {
                                                : 0.0;
         const double late_sec = std::max({6.0, static_cast<double>(graph_params.tracker.max_missed_sec) + 1.0,
                                           merge_late_sec, onset_late_sec, exit_late_sec, face_late_sec});
-        rp.ring.window_ns = rp.pre_ns + rp.post_ns + 1'000'000'000ULL + secToNs(static_cast<float>(late_sec));
+        rp.ring.window_ns = std::max(rp.pre_ns, clip_pre_loiter_ns) + rp.post_ns + 1'000'000'000ULL +
+                            secToNs(static_cast<float>(late_sec));
         // 바이트 상한 = 설정 비트레이트로 window 를 채우는 양의 2배(키프레임/장면 변화 여유), 최소 16 MiB.
         const double ring_bytes = cfg.clip.bitrate_kbps * 1000.0 / 8.0 * (rp.ring.window_ns / 1e9) * 2.0;
         // 상한 256 MiB: 극단 설정(머무름 병합·트랙 유지 시간을 수백 초로)에서 메모리를 GB 단위로 잡지 않게.
@@ -753,9 +761,10 @@ int main() {
                          rp.ring.window_ns / 1e9, ring_bytes / (1024.0 * 1024.0));
         rp.ring.max_bytes = std::max<std::size_t>(16u << 20,
                                                   static_cast<std::size_t>(std::min(ring_bytes, kRingCapBytes)));
-        spdlog::info("clip upload: pre={:.1f}s post={:.1f}s ring={:.1f}s/{} MB, spool max={:.1f} GB "
-                     "min_free={:.1f} GB, merge={}, shutdown grace={:.1f}s",
-                     rp.pre_ns / 1e9, rp.post_ns / 1e9, rp.ring.window_ns / 1e9, rp.ring.max_bytes >> 20,
+        spdlog::info("clip upload: pre={:.1f}s (loitering started {:.1f}s) post={:.1f}s ring={:.1f}s/{} MB, "
+                     "spool max={:.1f} GB min_free={:.1f} GB, merge={}, shutdown grace={:.1f}s",
+                     rp.pre_ns / 1e9, clip_pre_loiter_ns / 1e9, rp.post_ns / 1e9, rp.ring.window_ns / 1e9,
+                     rp.ring.max_bytes >> 20,
                      spool_max / kGiB, spool_free / kGiB,
                      rp.merge ? fmt::format("on (tol {:.1f}s, max +{})", rp.merge_tol_ns / 1e9, rp.merge_max_extra)
                               : std::string("off"),
@@ -777,6 +786,9 @@ int main() {
         req.judged_ts_ns = ev.judgedNs();   // 클립 = [발생 − PRE, 판정 + POST]
         req.event_wall_ms = st.wall_time_unix_ms;
         req.keyframe_jpeg = toJpeg(ev.keyframe);
+        if (ev.type == graph::EventType::Loitering &&
+            std::get<graph::LoiteringData>(ev.payload).phase == graph::LoiterPhase::Started)
+            req.pre_ns = clip_pre_loiter_ns;
         clip_recorder->request(std::move(req));
     };
 

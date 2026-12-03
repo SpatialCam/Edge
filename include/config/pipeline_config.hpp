@@ -49,6 +49,7 @@ struct PipelineConfig
     struct ClipTuning {
         std::optional<float> pre_sec;            // ClipRecorder: 이벤트 전
         std::optional<float> post_sec;           //               이벤트 후
+        std::optional<float> pre_loiter_sec;     // CLIP_PRE_LOITER_SEC: Loitering STARTED 클립만의 PRE (기본 3 s, main)
         std::optional<bool>  merge;              // CLIP_MERGE: 같은 창 클립 요청 병합 (기본 꺼짐 — 서버 연결 표 뒤에 켬)
         std::optional<int>   merge_tol_ms;       // CLIP_MERGE_TOL_MS: 창 시작·끝 허용 차
         std::optional<float> spool_max_gb;       // ClipSpool: pending 합 상한
