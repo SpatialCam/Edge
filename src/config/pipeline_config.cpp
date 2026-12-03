@@ -419,6 +419,8 @@ PipelineConfig PipelineConfig::from_env() {
     cfg.face_good     = get_env_opt_float("FACE_GOOD_SCORE", 0.0f, 1.0f);
     cfg.face_wait_sec = get_env_opt_float("FACE_WAIT_SEC", 0.0f, 120.0f);
     cfg.face_every_n  = get_env_opt_int  ("FACE_EVERY_N", 1, 30);
+    if (const auto ps = get_env_opt_int("PROFILE_SYNC_ENABLED", 0, 1)) cfg.profile_sync_enabled = (*ps == 1);
+    cfg.profile_sync_sec = get_env_opt_int("PROFILE_SYNC_SEC", 2, 3600);
     spdlog::info("reid: enabled={}, engine={}, gallery_file={}", cfg.reid_enabled,
                  cfg.reid_engine_path,
                  cfg.reid_gallery_file.empty() ? std::string("(none)") : cfg.reid_gallery_file);

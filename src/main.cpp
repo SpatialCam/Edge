@@ -34,6 +34,11 @@
 #include "transmit/logging_transmitter.hpp"
 #include "transmit/event_stamp.hpp"
 #include "inference/yunet_face_scorer.hpp"
+#include "identity/profile_sync_apply.hpp"
+#include "transmit/profile_sync_agent.hpp"
+#ifdef USE_GRPC
+#include "transmit/grpc_profile_source.hpp"
+#endif
 #ifdef USE_GRPC
 #include "transmit/event_forwarder.hpp"
 #include "transmit/event_mapper.hpp"
@@ -534,6 +539,32 @@ int main() {
     // 그 외: LoggingTransmitter(이벤트를 로그로만).
     // event_id 접두사. 메타데이터와 클립이 같은 값을 써야 서버에서 결합된다.
     const std::string camera_id = cfg.camera_id.empty() ? std::string("cam-01") : cfg.camera_id;
+    // 서버→엣지 프로필 동기화(post-freeze G). 폴링은 자기 스레드, 적용(갤러리·graph)은 orchestrator 스레드에서 프레임 사이에
+    // (갤러리·graph 는 thread-safe 아님). 바뀌면 바로 저장 — 삭제된 사람의 생체 벡터가 파일에서도 사라져야 삭제가 끝난다.
+    std::unique_ptr<transmit::ProfileSyncAgent> profile_sync;
+    identity::SyncApplyState sync_state;
+    constexpr std::size_t kReIdDim = 512;   // OSNet x1_0 출력 — 빈 갤러리에서 서버 임베딩 후퇴 경로가 받을 차원
+    auto apply_profile_sync = [&]() {
+        if (!profile_sync) return;
+        for (const auto& batch : profile_sync->drain()) {
+            const auto r = identity::applyProfileChanges(gallery, batch, sync_state, kReIdDim);
+            for (const auto& rm : r.remaps) stgraph.remapProfile(rm.first, rm.second, true);   // remaps 먼저
+            for (const auto& id : r.removed) stgraph.forgetProfile(id);                       // removed 나중
+            if (r.changed && gallery_save_enabled) {
+                std::string err;
+                const auto t0 = std::chrono::steady_clock::now();
+                const bool ok = identity::saveGallery(cfg.reid_gallery_file, gallery, &err);
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (ok)
+                    spdlog::info("profile sync: applied version {} (upserts={} remaps={} removed={} unmatched={}) -> "
+                                 "gallery saved in {:.1f} ms{}", batch.version, r.upserts, r.remaps.size(), r.removed.size(),
+                                 r.unmatched, ms, err.empty() ? "" : " (dir fsync failed: " + err + ")");
+                else
+                    spdlog::error("profile sync: gallery save failed ({}) -> removed profiles may come back after a "
+                                  "restart; will retry on the next change", err);
+            }
+        }
+    };
 #ifdef USE_GRPC
     const auto& xt = cfg.transmit_tuning;
     transmit::GrpcClientAgent::Params gp;
@@ -541,7 +572,28 @@ int main() {
     if (xt.rpc_timeout_ms) gp.rpc_timeout = std::chrono::milliseconds(*xt.rpc_timeout_ms);
     gp.security = sec.channel;
     gp.credential = sec.credential;
+    const std::string sync_address = gp.server_address;
     transmit::GrpcClientAgent grpc_agent(std::move(gp));
+    // 갤러리 로드가 실패해 저장을 끈 실행에서는 동기화도 하지 않는다(저장 못 하는 갤러리를 바꾸지 않음)
+    const bool gallery_ok = cfg.reid_gallery_file.empty() || gallery_save_enabled;
+    if (cfg.profile_sync_enabled && reid_extractor && gallery_ok) {
+        transmit::GrpcProfileChangesSource::Params sp;
+        sp.server_address = sync_address;
+        sp.security = sec.channel;
+        sp.credential = sec.credential;
+        transmit::ProfileSyncAgent::Params ap;
+        ap.camera_id = camera_id;
+        // 저장된 camera 가 다르면(다른 카메라의 갤러리 파일) 처음부터 — 적용 쪽이 그 서버 프로필을 지운다
+        ap.start_version = gallery.syncCamera() == camera_id ? gallery.syncVersion() : 0;
+        if (cfg.profile_sync_sec) ap.period = std::chrono::seconds(*cfg.profile_sync_sec);
+        profile_sync = std::make_unique<transmit::ProfileSyncAgent>(
+            ap, std::make_unique<transmit::GrpcProfileChangesSource>(std::move(sp)));
+        profile_sync->start();
+    } else {
+        spdlog::info("profile sync: OFF ({})", !cfg.profile_sync_enabled ? "PROFILE_SYNC_ENABLED=0"
+                                               : !reid_extractor       ? "Re-ID off"
+                                                                       : "gallery load failed");
+    }
 
     // 기기 인증 거부 상태 — 이벤트 전송 워커와 클립 업로더가 공유(한쪽 거부 = 양쪽 보류, 한쪽 수용 = 양쪽 해제).
     // 선언 위치 = 두 워커보다 먼저 → 나중에 소멸.
@@ -863,6 +915,7 @@ int main() {
     common::Worker<DepthResult> orchestrator(
         "orchestrator", depth_q,
         [&](DepthResult depth) {
+            apply_profile_sync();   // 프레임 사이: 받은 서버 변경을 갤러리·graph 에 (없으면 원자 플래그 확인뿐)
             if (const auto cut = input_cut_ns.load(); cut > applied_cut_ns) {
                 applied_cut_ns = cut;
                 // yolo_q 의 컷 이전 결과도 비운다 (아래 join 이 옛 yolo 를 집지 않게)
@@ -1249,6 +1302,16 @@ int main() {
     yolo_worker.stop();
     depth_worker.stop();
     orchestrator.stop();
+    // 동기화: 폴링을 멈추고 이미 받은 변경을 적용·저장(종료 직전에 온 삭제도 파일에 반영). 못 받은 것은 다음 실행이
+    // 저장된 version 부터 다시 받는다.
+    if (profile_sync) {
+        profile_sync->stop();
+        apply_profile_sync();
+        const auto ps = profile_sync->stats();
+        spdlog::info("profile sync summary: fetches={} ok={} transient={} unauth={} unimplemented={} errors={} pages={} "
+                     "version={}", ps.fetches, ps.ok, ps.transient, ps.unauth, ps.unimplemented, ps.errors,
+                     ps.pages_queued, profile_sync->sinceVersion());
+    }
     {
         // F1·F2 효과 (파편화 비교용). orchestrator 가 멈춘 뒤라 graph 를 만지는 스레드가 없다.
         const auto& ss = stgraph.settleStats();

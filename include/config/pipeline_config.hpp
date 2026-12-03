@@ -206,6 +206,11 @@ struct PipelineConfig
     std::optional<float> face_wait_sec;  // FACE_WAIT_SEC 0..120
     std::optional<int>   face_every_n;   // FACE_EVERY_N 1..30
 
+    // ---- 서버→엣지 프로필 동기화 (post-freeze G, USE_GRPC + Re-ID 일 때만) ----
+    // 결과가 서버 상태에 좌우되면 안 되는 평가 재생은 PROFILE_SYNC_ENABLED=0.
+    bool profile_sync_enabled = true;
+    std::optional<int> profile_sync_sec;   // PROFILE_SYNC_SEC 2..3600 (기본 10, proto 권장)
+
     // ---- 이벤트 영속 버퍼 (USE_REDIS 빌드에서만 소비) ----
     // false 거나 Redis 에 못 붙으면 메모리 보관만(재시작/정전 시 소실), 전송은 그대로.
     bool        event_store_enabled = true;
