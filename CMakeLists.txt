@@ -140,6 +140,8 @@ list(APPEND EDGE_SOURCES
 # (check 에서 gRPC 없이 시험).
 # UnknownDetected 얼굴 사진(post-freeze F): YuNet(OpenCV objdetect, CPU) — CUDA 무관
 list(APPEND EDGE_SOURCES src/inference/yunet_face_scorer.cpp)
+# 서버→엣지 프로필 동기화(post-freeze G): 폴링 스레드는 gRPC 무관, gRPC source 는 USE_GRPC 에서만
+list(APPEND EDGE_SOURCES src/transmit/profile_sync_agent.cpp)
 list(APPEND EDGE_SOURCES src/transmit/transmit_security.cpp src/transmit/grpc_status_policy.cpp
                          src/transmit/auth_gate.cpp)
 if(USE_GRPC)
@@ -149,6 +151,7 @@ if(USE_GRPC)
         src/transmit/grpc_channel.cpp
         src/transmit/grpc_clip_sender.cpp
         src/transmit/event_forwarder.cpp
+        src/transmit/grpc_profile_source.cpp
         ${PROTO_SRCS}
         ${GRPC_SRCS}
     )
@@ -228,6 +231,17 @@ add_executable(clip_mux_check
 )
 target_include_directories(clip_mux_check PRIVATE include ${GST_INCLUDE_DIRS})
 target_link_libraries(clip_mux_check PRIVATE ${GST_LIBRARIES} spdlog::spdlog pthread)
+
+# 프로필 동기화 폴링 스레드 자가 검증(post-freeze G): 가짜 source + 갤러리 적용. gRPC·서버 불필요.
+add_executable(profile_sync_check
+    tools/profile_sync_check/profile_sync_check.cpp
+    src/transmit/profile_sync_agent.cpp
+    src/identity/profile_sync_apply.cpp
+    src/identity/in_memory_profile_gallery.cpp
+    src/identity/unknown_id.cpp
+)
+target_include_directories(profile_sync_check PRIVATE include)
+target_link_libraries(profile_sync_check PRIVATE spdlog::spdlog pthread)
 
 # YuNet 얼굴 점수 자가 검증(post-freeze F): 점수 계산 + 모델 로드(있으면). 합성 입력만.
 add_executable(face_check
