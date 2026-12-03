@@ -361,6 +361,9 @@ int main() {
         overridden += override_if_set(rp.max_per_frame,       r.max_per_frame);
         overridden += override_if_set(rp.match_thresh,        r.match_thresh);
         overridden += override_if_set(rp.match_top_k,         r.match_top_k);
+        overridden += override_if_set(rp.observe_margin,      r.observe_margin);
+        overridden += override_if_set(rp.overlap_ioa,         r.overlap_ioa);
+        overridden += override_if_set(rp.overlap_covisible_sec, r.overlap_covisible_sec);
         if (r.gallery_max_unknown) {   // optional<int> -> size_t 라 override_if_set 대신 직접
             gallery_params.max_unknown = static_cast<std::size_t>(*r.gallery_max_unknown);
             ++overridden;
@@ -415,9 +418,11 @@ int main() {
     {
         const auto& rp = graph_params.reid;
         spdlog::info("reid policy: min_hits={}, min_box={}x{}, skip_border={}, samples={}, "
-                     "interval={}s, max_per_frame={}",
+                     "interval={}s, max_per_frame={}, match_thresh={}, observe_margin={}, overlap_ioa={}, "
+                     "overlap_covisible={}s",
                      rp.min_hits, rp.min_box_w, rp.min_box_h, rp.skip_border, rp.samples,
-                     rp.sample_interval_sec, rp.max_per_frame);
+                     rp.sample_interval_sec, rp.max_per_frame, rp.match_thresh, rp.observe_margin,
+                     rp.overlap_ioa, rp.overlap_covisible_sec);
     }
 
     // 정체성 갤러리. Unknown id = 64비트 무작위(unknown-<16 hex>) → 재시작·재설치·카메라가 달라도 겹치지
@@ -459,12 +464,13 @@ int main() {
         if (st.calls == 0 && !st.disabled_by_error && !stgraph.reidEnabled()) return;
         spdlog::info("{}: reid calls={}, ok={}, failed={}, completed={}, "
                      "mean={:.2f}ms, max={:.2f}ms, max_in_frame={}, enabled={}{} | "
-                     "identity known={}, seen_before={}, new_unknown={}",
+                     "identity known={}, seen_before={}, new_unknown={}, overlap_skipped={}, observe_skipped={}",
                      tag, st.calls, st.ok, st.failed, st.completed,
                      st.calls ? st.total_ms / static_cast<double>(st.calls) : 0.0,
                      st.max_ms, st.max_in_frame, stgraph.reidEnabled(),
                      st.disabled_by_error ? " (disabled by error)" : "",
-                     st.matched_known, st.matched_unknown, st.new_unknown);
+                     st.matched_known, st.matched_unknown, st.new_unknown, st.overlap_skipped,
+                     st.observe_skipped);
     };
     spdlog::info("SpatioTemporalGraph ready ({}x{}, loiter_classes={})",
                  cfg.width, cfg.height,

@@ -220,6 +220,23 @@ namespace edge::graph {
             float match_thresh = 0.80f;
             // 검색 후보 수. 상위 후보가 다른 활성 트랙에 점유돼 있으면 다음 후보로 넘어간다.
             int match_top_k = 5;
+            // 대표 벡터(prototype) 갱신 여유. 매칭은 match_thresh 그대로, gallery observe 는 score ≥ match_thresh + 이 값일
+            // 때만. 경계 매칭 한 번이 대표 벡터를 옮겨 다음 오매칭을 쉽게 만드는 연쇄를 끊는다(실측-Jetson s1: 아들 트랙이
+            // 아빠 프로필에 0.640 으로 붙어 observe → 다음 아들 트랙이 0.601 로 또 붙음). 0.05 → 0.85 이상만 갱신:
+            // 진단 D 의 같은 사람 서서 재입장 0.847–0.925, 다른 사람 최대 0.762.
+            float observe_margin = 0.05f;
+
+            // ---- 겹침 게이트 (표본 수집) ----
+            // 후보 박스 넓이 중 다른 대상 트랙(event_classes — 사람·동물) 박스와 겹친 비율(IoA)이 이 값을 넘는 프레임은
+            // 표본을 건너뛴다 → 두 몸이 섞인 crop 이 평균 벡터·갤러리를 오염시키지 않게. 표본이 안 차면 해석도 자연히
+            // 미뤄진다(긴 겹침 = 미해석으로 남음). 이벤트는 미루지 않는다(그 사이 profile 은 빈 값/기존 값).
+            // 0 = 끔(기본) — 임계는 두 사람 겹침 영상 측정 뒤 정한다(진단 D 는 한 사람 영상뿐).
+            float overlap_ioa = 0.0f;
+            // 미관측(missed) 트랙의 얼린 박스는 후보와 이 시간 이상 수명이 겹친(함께 보였던) 트랙만 센다.
+            // 이유(실측-Jetson 진단 D): 문간에서 같은 사람의 트랙이 끊겨 새로 생기면 새 트랙이 자기 직전 조각의 얼린
+            // 박스와 겹친다(6번 재입장: 표본 3장 모두 IoA 0.26–0.72) — 그것까지 세면 재입장 해석이 막힌다.
+            // 직전 조각은 후보가 생기기 전에 사라졌으므로 빠지고, NMS 로 잠깐 빠진 옆 사람(함께 보였던)은 남는다.
+            float overlap_covisible_sec = 0.5f;
         };
 
         // Re-ID 계측 (main 이 주기 로그). 시간은 extract() 호출 wall time.
@@ -236,6 +253,8 @@ namespace edge::graph {
             long long matched_known = 0;    // 등록 프로필로 해석
             long long matched_unknown = 0;  // 기존 unknown-N 으로 재인식 (파편화 흡수)
             long long new_unknown = 0;      // 새 unknown-N 생성 (= UnknownDetected 이벤트)
+            long long overlap_skipped = 0;  // 겹침 게이트로 건너뛴 표본 기회 (재시도 간격마다 1)
+            long long observe_skipped = 0;  // 매칭됐지만 margin 미만이라 대표 벡터를 갱신하지 않음
         };
 
         struct Params {
@@ -536,6 +555,8 @@ namespace edge::graph {
         void resolveProfile(int track_id, const cv::Mat& frame, std::uint64_t ts_ns,
                             std::vector<Event>& out);
         bool atBorder(const cv::Rect& b) const;
+        // 겹침 게이트: t 박스 중 다른 대상 트랙과 겹친 최대 비율(IoA)과 그 트랙 id (없으면 {0, -1})
+        std::pair<float, int> maxOverlap(const Track& t) const;
         void checkAnomalies(std::uint64_t ts_ns, std::vector<Event>& out);
         std::optional<spatial::Point3D> smoothPosition(const Track& trk,
                                                        std::deque<PosSample>& hist,

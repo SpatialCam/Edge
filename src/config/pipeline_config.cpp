@@ -399,6 +399,9 @@ PipelineConfig PipelineConfig::from_env() {
     r.max_per_frame       = get_env_opt_int  ("REID_MAX_PER_FRAME",       0, 16);
     r.match_thresh        = get_env_opt_float("REID_MATCH_THRESH",        0.0f, 1.0f);
     r.match_top_k         = get_env_opt_int  ("REID_MATCH_TOP_K",         1, 50);
+    r.observe_margin      = get_env_opt_float("REID_OBSERVE_MARGIN",      0.0f, 1.0f);
+    r.overlap_ioa         = get_env_opt_float("REID_OVERLAP_IOA",         0.0f, 1.0f);   // 0 = 끔
+    r.overlap_covisible_sec = get_env_opt_float("REID_OVERLAP_COVISIBLE_SEC", 0.0f, 60.0f);
     r.gallery_max_unknown = get_env_opt_int  ("REID_GALLERY_MAX_UNKNOWN", 1, 100000);
     r.prototype_window    = get_env_opt_int  ("REID_PROTOTYPE_WINDOW",    1, 1000);
     cfg.reid_gallery_file = get_env("REID_GALLERY_FILE", "");

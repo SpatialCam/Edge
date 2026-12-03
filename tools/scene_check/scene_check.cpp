@@ -2043,6 +2043,137 @@ namespace {
         }
     }
 
+    // ================= 20: Re-ID 겹침 게이트 · observe margin =================
+    // 겹친 두 몸의 crop 이 표본이 되지 않게(게이트), 경계 매칭이 대표 벡터를 옮기지 않게(margin).
+    struct ScoreGallery : graph::IProfileGallery {
+        float score = 0.0f;
+        int observes = 0, adds = 0;
+        std::vector<graph::ProfileMatch> rank(const std::vector<float>&, std::size_t) const override {
+            return {graph::ProfileMatch{"profile-x", score, true}};
+        }
+        std::string addUnknown(const std::vector<float>&, std::uint64_t) override {
+            ++adds;
+            return "unknown-" + std::to_string(adds);
+        }
+        bool observe(const std::string&, const std::vector<float>&, std::uint64_t) override {
+            ++observes;
+            return true;
+        }
+        std::size_t size() const override { return 1; }
+    };
+
+    void testReIdOverlapGate() {
+        std::printf("[20] Re-ID overlap gate (co-visible only) and observe margin\n");
+        const cv::Mat frame(kH, kW, CV_8UC3, cv::Scalar(0, 0, 0));
+        CHECK(graph::SpatioTemporalGraph::ReIdPolicy{}.overlap_ioa == 0.0f, "20: overlap gate is off by default");
+
+        // A·B 가 1.0 s 동안 겹쳐 서 있다(서로 IoA 0.5) → B 만 사라진다(얼린 박스, 0.35 s 뒤 prune).
+        // 게이트 0.3: 겹친 동안 둘 다 표본 없음, B 가 얼어 있는 동안도 A 는 막힘(함께 보였던 트랙), prune 뒤 A 해석.
+        auto runPair = [&](float ioa, int& a_unknown_at, graph::SpatioTemporalGraph::ReIdStats& st) {
+            auto p = baseParams();
+            p.reid.overlap_ioa = ioa;
+            FakeExtractor ex;
+            FakeGallery gal;
+            graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
+            int a = -1;
+            a_unknown_at = -1;
+            for (int i = 0; i < 20; ++i) {
+                std::vector<inference::Detection> d;
+                d.push_back(det(100, 100, 100, 250));                     // A
+                if (i < 10) d.push_back(det(150, 100, 100, 250));         // B (A 와 폭 50 px 겹침)
+                for (auto& e : g.update(d, (i + 1) * kStep, frame))
+                    if (e.type == EventType::UnknownDetected && e.track_id == d[0].track_id && a_unknown_at < 0)
+                        a_unknown_at = i;
+                a = d[0].track_id;
+            }
+            (void)a;
+            st = g.reidStats();
+        };
+        {
+            int at = -1;
+            graph::SpatioTemporalGraph::ReIdStats st;
+            runPair(0.3f, at, st);
+            // B 마지막 관측 = 프레임 9 (1.0 s), prune = 0.35 s 초과인 프레임 13 → A 는 프레임 13 에 해석
+            CHECK(at == 13, "20a: A resolves only after the co-visible B is pruned (frame %d, want 13)", at);
+            CHECK(st.overlap_skipped == 2 * 10 + 3, "20a: skipped samples A+B x10 + A x3 while B frozen (%lld, want 23)",
+                  st.overlap_skipped);
+        }
+        {
+            int at = -1;
+            graph::SpatioTemporalGraph::ReIdStats st;
+            runPair(0.6f, at, st);   // IoA 0.5 ≤ 0.6 → 막지 않음
+            CHECK(at == 0 && st.overlap_skipped == 0, "20b: IoA 0.5 under threshold 0.6 is not gated (frame %d, skipped %lld)",
+                  at, st.overlap_skipped);
+            runPair(0.0f, at, st);   // 끔
+            CHECK(at == 0 && st.overlap_skipped == 0, "20b: gate off = previous behaviour (frame %d, skipped %lld)", at,
+                  st.overlap_skipped);
+        }
+        // 20c 직전 조각은 막지 않음: 같은 사람 트랙이 끊겨(IoU 0.21 < 0.3) 옆에 새 트랙이 생기면 새 트랙은 자기 옛 박스와
+        //     IoA 0.35 로 겹치지만, 옛 트랙은 새 트랙이 생기기 전에 사라졌으므로(수명 안 겹침) 세지 않는다.
+        {
+            auto p = baseParams();
+            p.reid.overlap_ioa = 0.3f;
+            FakeExtractor ex;
+            FakeGallery gal;
+            graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
+            int a1 = -1, a2 = -1;
+            for (int i = 0; i < 8; ++i) {
+                std::vector<inference::Detection> d;
+                d.push_back(i < 5 ? det(100, 100, 100, 250) : det(165, 100, 100, 250));
+                g.update(d, (i + 1) * kStep, frame);
+                (i < 5 ? a1 : a2) = d[0].track_id;
+            }
+            const auto& st = g.reidStats();
+            CHECK(a1 != a2, "20c: the box jump makes a new track (a1=%d a2=%d)", a1, a2);
+            CHECK(st.completed == 2 && st.overlap_skipped == 0,
+                  "20c: predecessor fragment does not gate the new track (completed %lld, skipped %lld)", st.completed,
+                  st.overlap_skipped);
+        }
+        // 20d 사람·동물 겹침도 막는다(누운 사람이 같은 자리에서 개로도 검출되는 경우) — 동물은 Re-ID 대상이 아니므로 해석 없음
+        {
+            auto p = baseParams();
+            p.reid.overlap_ioa = 0.3f;
+            FakeExtractor ex;
+            FakeGallery gal;
+            graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
+            for (int i = 0; i < 3; ++i) {
+                std::vector<inference::Detection> d{det(100, 300, 250, 120), det(110, 305, 240, 115, kDog)};
+                g.update(d, (i + 1) * kStep, frame);
+            }
+            CHECK(g.reidStats().completed == 0 && g.reidStats().overlap_skipped == 3,
+                  "20d: person overlapped by a dog box is not sampled (completed %lld, skipped %lld)",
+                  g.reidStats().completed, g.reidStats().overlap_skipped);
+        }
+        // 20e observe margin: 매칭은 match_thresh(0.80) 그대로, 대표 벡터 갱신은 0.85 이상만
+        {
+            auto once = [&](float score, float margin, ScoreGallery& gal) {
+                auto p = baseParams();
+                p.reid.observe_margin = margin;
+                FakeExtractor ex;
+                graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
+                gal.score = score;
+                std::vector<inference::Detection> d{det(100, 100, 100, 250)};
+                g.update(d, kStep, frame);
+                return g.reidStats();
+            };
+            CHECK(graph::SpatioTemporalGraph::ReIdPolicy{}.observe_margin == 0.05f, "20e: default margin 0.05");
+            ScoreGallery g1, g2, g3, g4;
+            const auto s1 = once(0.82f, 0.05f, g1);
+            CHECK(s1.matched_known == 1 && g1.observes == 0 && s1.observe_skipped == 1,
+                  "20e: 0.82 matches but keeps the prototype (matched %lld, observes %d, skipped %lld)", s1.matched_known,
+                  g1.observes, s1.observe_skipped);
+            const auto s2 = once(0.86f, 0.05f, g2);
+            CHECK(s2.matched_known == 1 && g2.observes == 1 && s2.observe_skipped == 0,
+                  "20e: 0.86 matches and updates (observes %d)", g2.observes);
+            const auto s3 = once(0.82f, 0.0f, g3);
+            CHECK(s3.matched_known == 1 && g3.observes == 1, "20e: margin 0 = previous behaviour (observes %d)",
+                  g3.observes);
+            const auto s4 = once(0.79f, 0.05f, g4);
+            CHECK(s4.matched_known == 0 && s4.new_unknown == 1 && g4.observes == 0 && g4.adds == 1,
+                  "20e: 0.79 < match_thresh 0.80 -> new unknown (new %lld, adds %d)", s4.new_unknown, g4.adds);
+        }
+    }
+
 }  // namespace
 
 int main() {
@@ -2065,6 +2196,7 @@ int main() {
     testPlacesReview3();
     testBoxRadius();
     testBoxRadiusF1Scope();
+    testReIdOverlapGate();
 #ifdef USE_GRPC
     testMapper();
 #else

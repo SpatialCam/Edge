@@ -259,14 +259,23 @@ namespace edge::graph {
             if (rp.max_per_frame == 0)
                 spdlog::warn("graph: reid max_per_frame=0 — Re-ID never runs");
             rp.match_top_k = std::max(1, rp.match_top_k);
+            rp.observe_margin = std::max(0.0f, rp.observe_margin);
+            rp.overlap_covisible_sec = std::max(0.0f, rp.overlap_covisible_sec);
             spdlog::info("graph: reid ON (classes={}, min_hits={}, min_box={}x{}, "
                          "skip_border={}, samples={}, interval={}s, max_per_frame={})",
                          rp.classes.size(), rp.min_hits, rp.min_box_w, rp.min_box_h,
                          rp.skip_border, rp.samples,
                          static_cast<double>(reid_interval_ns_) / 1e9, rp.max_per_frame);
+            if (rp.overlap_ioa > 0.0f)
+                spdlog::info("graph: reid overlap gate ON (skip a sample when IoA > {}, missed tracks only if co-visible >= {}s)",
+                             rp.overlap_ioa, rp.overlap_covisible_sec);
+            else
+                spdlog::info("graph: reid overlap gate OFF (REID_OVERLAP_IOA=0)");
             if (gallery_)
-                spdlog::info("graph: gallery ON (match_thresh={}, top_k={}, profiles={})",
-                             rp.match_thresh, rp.match_top_k, gallery_->size());
+                spdlog::info("graph: gallery ON (match_thresh={}, top_k={}, observe_margin={} -> prototype update at >= {}, "
+                             "profiles={})",
+                             rp.match_thresh, rp.match_top_k, rp.observe_margin,
+                             rp.match_thresh + rp.observe_margin, gallery_->size());
             else
                 spdlog::info("graph: gallery OFF — embeddings collected, identity not resolved");
         } else {
@@ -356,6 +365,30 @@ namespace edge::graph {
                b.y + b.height >= frame_height_ - exit_margin_px_;
     }
 
+    std::pair<float, int> SpatioTemporalGraph::maxOverlap(const Track& t) const {
+        const double area = static_cast<double>(t.box.area());
+        if (area <= 0.0) return {0.0f, -1};
+        const auto covisible_ns = toNs(reid_policy_.overlap_covisible_sec);
+        float best = 0.0f;
+        int who = -1;
+        for (const auto& kv : tracker_.tracks()) {
+            const Track& o = kv.second;
+            if (o.track_id == t.track_id || !isSettleClass(o.class_id)) continue;   // 사람·동물만 (가구 제외)
+            if (o.missed_frames > 0) {
+                // 얼린 박스: 후보와 함께 보였던 트랙만. 직전 조각(후보가 생기기 전에 사라짐)은 수명이 안 겹친다.
+                const std::uint64_t lo = std::max(t.first_seen_ns, o.first_seen_ns);
+                const std::uint64_t hi = std::min(t.last_seen_ns, o.last_seen_ns);
+                if (hi <= lo || hi - lo < covisible_ns) continue;
+            }
+            const float ioa = static_cast<float>((t.box & o.box).area() / area);
+            if (ioa > best) {
+                best = ioa;
+                who = o.track_id;
+            }
+        }
+        return {best, who};
+    }
+
     void SpatioTemporalGraph::resolveIdentities(const cv::Mat& frame, std::uint64_t ts_ns,
                                                 std::vector<Event>& out) {
         const ReIdPolicy& rp = reid_policy_;
@@ -369,6 +402,12 @@ namespace edge::graph {
             cv::Rect box;
         };
         std::vector<Cand> cands;
+        struct Gated {
+            int id;
+            int other;
+            float ioa;
+        };
+        std::vector<Gated> gated;
         for (const auto& kv : tracker_.tracks()) {
             const Track& t = kv.second;
             if (rp.classes.count(t.class_id) == 0) continue;
@@ -381,7 +420,21 @@ namespace edge::graph {
                 elapsed(ts_ns, t.reid_last_try_ns) < reid_interval_ns_) continue;
             if (t.box.width < rp.min_box_w || t.box.height < rp.min_box_h) continue;
             if (rp.skip_border && atBorder(t.box)) continue;
+            if (rp.overlap_ioa > 0.0f) {
+                const auto [ioa, other] = maxOverlap(t);
+                if (ioa > rp.overlap_ioa) {
+                    gated.push_back({t.track_id, other, ioa});
+                    continue;
+                }
+            }
             cands.push_back({t.track_id, t.reid_samples, t.box.area(), t.box});
+        }
+        // 겹침으로 건너뛴 트랙: 시도 시각을 찍어 재시도 간격을 지킨다(로그·계수도 간격마다 1번). 루프 밖 = 순회 중 수정 없음.
+        for (const Gated& gt : gated) {
+            tracker_.markReIdAttempt(gt.id, ts_ns);
+            ++reid_stats_.overlap_skipped;
+            spdlog::debug("graph: reid trk={} sample skipped - overlaps trk={} (IoA {:.2f} > {})", gt.id, gt.other,
+                          gt.ioa, rp.overlap_ioa);
         }
         if (cands.empty()) return;
 
@@ -484,15 +537,20 @@ namespace edge::graph {
             break;
         }
 
-        // ---- 3a) 매칭: 프로필 대표값에 반영 + 트랙 해석 ----
+        // ---- 3a) 매칭: 트랙 해석 + (여유 있는 점수일 때만) 프로필 대표값에 반영 ----
         if (pick) {
-            gallery_->observe(pick->profile_id, t.reid_embedding, ts_ns);
+            // 경계 매칭은 해석만 하고 대표 벡터는 그대로 — 틀린 매칭 한 번이 프로필을 다른 사람 쪽으로 옮기지 않게.
+            const float observe_min = rp.match_thresh + rp.observe_margin;
+            const bool update = pick->score >= observe_min;
+            if (update) gallery_->observe(pick->profile_id, t.reid_embedding, ts_ns);
+            else ++reid_stats_.observe_skipped;
             tracker_.markResolved(track_id,
                                   pick->known ? TrackState::ResolvedKnown : TrackState::ResolvedUnknown,
                                   pick->profile_id);
             ++(pick->known ? reid_stats_.matched_known : reid_stats_.matched_unknown);
-            spdlog::info("graph: reid trk={} -> {} ({}, score={:.3f})", track_id,
-                         pick->profile_id, pick->known ? "known" : "seen-before", pick->score);
+            spdlog::info("graph: reid trk={} -> {} ({}, score={:.3f}){}", track_id,
+                         pick->profile_id, pick->known ? "known" : "seen-before", pick->score,
+                         update ? std::string() : fmt::format(" prototype kept (< {:.3f})", observe_min));
             return;
         }
 

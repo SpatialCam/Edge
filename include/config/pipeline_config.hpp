@@ -155,6 +155,9 @@ struct PipelineConfig
         // 갤러리 매칭 (기본값 단일 출처 = SpatioTemporalGraph::ReIdPolicy)
         std::optional<float> match_thresh;
         std::optional<int>   match_top_k;
+        std::optional<float> observe_margin;         // prototype 갱신 = score ≥ match_thresh + 이 값
+        std::optional<float> overlap_ioa;            // 겹침 게이트 (0 = 끔)
+        std::optional<float> overlap_covisible_sec;  // missed 트랙을 셀 최소 수명 겹침
         // 갤러리 저장소 (기본값 단일 출처 = InMemoryProfileGallery::Params)
         std::optional<int>   gallery_max_unknown;
         std::optional<int>   prototype_window;

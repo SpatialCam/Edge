@@ -397,6 +397,27 @@ namespace {
             CHECK(!c.graph_tuning.place_seat_top_frac, "PLACE_SEAT_TOP_FRAC out of range ignored");
         }
         ::unsetenv("PLACE_SEAT_TOP_FRAC");
+        // Re-ID 겹침 게이트·observe margin 파싱 (범위 밖은 무시 → 기본값)
+        ::setenv("REID_OVERLAP_IOA", "0.3", 1);
+        ::setenv("REID_OBSERVE_MARGIN", "0.05", 1);
+        ::setenv("REID_OVERLAP_COVISIBLE_SEC", "0.5", 1);
+        {
+            const auto c = config::PipelineConfig::from_env();
+            const auto& r = c.reid_tuning;
+            CHECK(r.overlap_ioa && *r.overlap_ioa == 0.3f && r.observe_margin && *r.observe_margin == 0.05f &&
+                      r.overlap_covisible_sec && *r.overlap_covisible_sec == 0.5f,
+                  "REID_OVERLAP_IOA / REID_OBSERVE_MARGIN / REID_OVERLAP_COVISIBLE_SEC parsed");
+        }
+        ::setenv("REID_OVERLAP_IOA", "1.5", 1);
+        ::setenv("REID_OBSERVE_MARGIN", "-0.1", 1);
+        {
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(!c.reid_tuning.overlap_ioa && !c.reid_tuning.observe_margin,
+                  "REID_OVERLAP_IOA / REID_OBSERVE_MARGIN out of range ignored");
+        }
+        ::unsetenv("REID_OVERLAP_IOA");
+        ::unsetenv("REID_OBSERVE_MARGIN");
+        ::unsetenv("REID_OVERLAP_COVISIBLE_SEC");
         ::unsetenv("VIDEO_SOURCE");
         ::unsetenv("VIDEO_FILE");
     }
