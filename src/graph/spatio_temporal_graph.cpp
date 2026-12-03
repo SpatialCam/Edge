@@ -172,7 +172,8 @@ namespace edge::graph {
           gallery_(gallery),
           reid_policy_(std::move(params.reid)),
           // 음수 간격은 uint64 변환이 정의되지 않으므로 0 으로 막는다
-          reid_interval_ns_(toNs(std::max(0.0f, reid_policy_.sample_interval_sec))) {
+          reid_interval_ns_(toNs(std::max(0.0f, reid_policy_.sample_interval_sec))),
+          reid_min_track_ns_(toNs(std::max(0.0f, reid_policy_.min_track_sec))) {
         // 임계 관계 sanity — 깨지면 정착 지터만으로 Transit 이 나거나
         // 정착/이동 경계가 뒤집힌다. 동작은 시키되 경고로 드러낸다.
         if (transit_dist_rel_ <= loiter_radius_rel_)
@@ -261,21 +262,28 @@ namespace edge::graph {
             rp.match_top_k = std::max(1, rp.match_top_k);
             rp.observe_margin = std::max(0.0f, rp.observe_margin);
             rp.overlap_covisible_sec = std::max(0.0f, rp.overlap_covisible_sec);
-            spdlog::info("graph: reid ON (classes={}, min_hits={}, min_box={}x{}, "
+            spdlog::info("graph: reid ON (classes={}, min_hits={}, min_track={}s, min_box={}x{}, "
                          "skip_border={}, samples={}, interval={}s, max_per_frame={})",
-                         rp.classes.size(), rp.min_hits, rp.min_box_w, rp.min_box_h,
-                         rp.skip_border, rp.samples,
+                         rp.classes.size(), rp.min_hits, static_cast<double>(reid_min_track_ns_) / 1e9,
+                         rp.min_box_w, rp.min_box_h, rp.skip_border, rp.samples,
                          static_cast<double>(reid_interval_ns_) / 1e9, rp.max_per_frame);
-            if (rp.overlap_ioa > 0.0f)
+            // IoA 는 1 을 넘지 못한다 → 1 이상은 절대 막지 않으므로 ON 으로 적지 않는다
+            if (rp.overlap_ioa > 0.0f && rp.overlap_ioa < 1.0f)
                 spdlog::info("graph: reid overlap gate ON (skip a sample when IoA > {}, missed tracks only if co-visible >= {}s)",
                              rp.overlap_ioa, rp.overlap_covisible_sec);
+            else if (rp.overlap_ioa >= 1.0f)
+                spdlog::warn("graph: reid overlap gate OFF (>= 1 never gates): overlap_ioa={}", rp.overlap_ioa);
             else
                 spdlog::info("graph: reid overlap gate OFF (REID_OVERLAP_IOA=0)");
-            if (gallery_)
+            if (gallery_) {
                 spdlog::info("graph: gallery ON (match_thresh={}, top_k={}, observe_margin={} -> prototype update at >= {}, "
                              "profiles={})",
                              rp.match_thresh, rp.match_top_k, rp.observe_margin,
                              rp.match_thresh + rp.observe_margin, gallery_->size());
+                if (rp.match_thresh + rp.observe_margin > 1.0f)   // cosine 은 1 을 넘지 못한다
+                    spdlog::warn("graph: match_thresh({}) + observe_margin({}) > 1 — prototype is never updated",
+                                 rp.match_thresh, rp.observe_margin);
+            }
             else
                 spdlog::info("graph: gallery OFF — embeddings collected, identity not resolved");
         } else {
@@ -374,6 +382,7 @@ namespace edge::graph {
         for (const auto& kv : tracker_.tracks()) {
             const Track& o = kv.second;
             if (o.track_id == t.track_id || !isSettleClass(o.class_id)) continue;   // 사람·동물만 (가구 제외)
+            if (o.hits < scene_min_hits_) continue;   // 1~2 프레임 오검출 깜빡임은 막지 않는다 (present 와 같은 기준)
             if (o.missed_frames > 0) {
                 // 얼린 박스: 후보와 함께 보였던 트랙만. 직전 조각(후보가 생기기 전에 사라짐)은 수명이 안 겹친다.
                 const std::uint64_t lo = std::max(t.first_seen_ns, o.first_seen_ns);
@@ -415,6 +424,7 @@ namespace edge::graph {
             // 엉뚱한 배경/다른 사람이 잡힌다 (ghost loitering 과 같은 이유).
             if (t.missed_frames > 0) continue;
             if (t.hits < rp.min_hits) continue;
+            if (elapsed(ts_ns, t.first_seen_ns) < reid_min_track_ns_) continue;   // warm-up (시간 기준)
             if (t.reid_samples >= rp.samples) continue;  // 완료
             if (t.reid_last_try_ns != 0 &&
                 elapsed(ts_ns, t.reid_last_try_ns) < reid_interval_ns_) continue;
@@ -430,6 +440,7 @@ namespace edge::graph {
             cands.push_back({t.track_id, t.reid_samples, t.box.area(), t.box});
         }
         // 겹침으로 건너뛴 트랙: 시도 시각을 찍어 재시도 간격을 지킨다(로그·계수도 간격마다 1번). 루프 밖 = 순회 중 수정 없음.
+        // 의도된 대가: 겹침이 풀린 직후에도 다음 시도는 최대 sample_interval 만큼 늦어진다.
         for (const Gated& gt : gated) {
             tracker_.markReIdAttempt(gt.id, ts_ns);
             ++reid_stats_.overlap_skipped;
@@ -543,7 +554,12 @@ namespace edge::graph {
             const float observe_min = rp.match_thresh + rp.observe_margin;
             const bool update = pick->score >= observe_min;
             if (update) gallery_->observe(pick->profile_id, t.reid_embedding, ts_ns);
-            else ++reid_stats_.observe_skipped;
+            else {
+                // 대표 벡터는 그대로, last_seen 만 갱신 — 안 하면 경계 점수(0.80–0.85)로만 맞는 사람이 Top-N 축출
+                // (last_seen 이 가장 오래된 Unknown 부터)에서 먼저 빠져 UnknownDetected 가 다시 난다.
+                gallery_->touch(pick->profile_id, ts_ns);
+                ++reid_stats_.observe_skipped;
+            }
             tracker_.markResolved(track_id,
                                   pick->known ? TrackState::ResolvedKnown : TrackState::ResolvedUnknown,
                                   pick->profile_id);

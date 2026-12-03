@@ -14,6 +14,9 @@
 //  10) 없어진 REID_UNKNOWN_SEQ_FILE / _LEASE: 값이 있으면 키마다 warn 1회, 없으면 조용, .seq 안 만듦
 //  11) 생성기 예외 → Unknown 안 만듦, 재생성 로그 1..3 후 "used up"(4/3 없음), 숫자로만 된 16자리 무작위 id 는
 //      예전 카운터에 안 섞임
+//  12) 설정 파싱: 파일 파이프라인, PLACE_SEAT_TOP_FRAC, REID_OVERLAP_IOA([0, 1) — 1.0 은 무시)·REID_OBSERVE_MARGIN·
+//      REID_MIN_TRACK_SEC(0..60)
+//  13) 갤러리 touch: last_seen 만 갱신(대표 벡터 그대로) → Top-N 축출에서 살아남음, 없는 id 는 false / 클립 기본값 고정
 //   (5 의 fork 실패는 kill/waitpid 로 가지 않고 실패 처리 — kill(-1) 은 같은 사용자 프로세스 전부를 죽인다)
 //
 // 실행: ./identity_check [작업 폴더 기준, 기본 /tmp]   (실패 시 exit 1)
@@ -415,8 +418,43 @@ namespace {
             CHECK(!c.reid_tuning.overlap_ioa && !c.reid_tuning.observe_margin,
                   "REID_OVERLAP_IOA / REID_OBSERVE_MARGIN out of range ignored");
         }
-        ::unsetenv("REID_OVERLAP_IOA");
+        // REID_OVERLAP_IOA 유효 범위는 [0, 1): IoA 는 1 을 넘지 못해 1.0 은 절대 막지 않는다 → warn 1회 후 무시(기본 = 끔)
         ::unsetenv("REID_OBSERVE_MARGIN");
+        ::setenv("REID_OVERLAP_IOA", "1.0", 1);
+        {
+            LogCapture cap;
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(!c.reid_tuning.overlap_ioa && cap.count("can never gate") == 1,
+                  "REID_OVERLAP_IOA=1.0 warned once and ignored (warns %zu)", cap.count("can never gate"));
+        }
+        ::setenv("REID_OVERLAP_IOA", "0.99", 1);
+        {
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(c.reid_tuning.overlap_ioa && *c.reid_tuning.overlap_ioa == 0.99f, "REID_OVERLAP_IOA=0.99 parsed");
+        }
+        // REID_MIN_TRACK_SEC (0..60 s). 범위 밖은 무시 → 기본값(ReIdPolicy 1.5 s)
+        ::setenv("REID_MIN_TRACK_SEC", "2.5", 1);
+        {
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(c.reid_tuning.min_track_sec && *c.reid_tuning.min_track_sec == 2.5f, "REID_MIN_TRACK_SEC=2.5 parsed");
+        }
+        ::setenv("REID_MIN_TRACK_SEC", "0", 1);
+        {
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(c.reid_tuning.min_track_sec && *c.reid_tuning.min_track_sec == 0.0f, "REID_MIN_TRACK_SEC=0 (off) parsed");
+        }
+        ::setenv("REID_MIN_TRACK_SEC", "61", 1);
+        {
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(!c.reid_tuning.min_track_sec, "REID_MIN_TRACK_SEC=61 out of range ignored");
+        }
+        ::setenv("REID_MIN_TRACK_SEC", "-1", 1);
+        {
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(!c.reid_tuning.min_track_sec, "REID_MIN_TRACK_SEC=-1 out of range ignored");
+        }
+        ::unsetenv("REID_MIN_TRACK_SEC");
+        ::unsetenv("REID_OVERLAP_IOA");
         ::unsetenv("REID_OVERLAP_COVISIBLE_SEC");
         ::unsetenv("VIDEO_SOURCE");
         ::unsetenv("VIDEO_FILE");
@@ -457,6 +495,37 @@ namespace {
         }
     }
 
+    // 경계 매칭(match_thresh ≤ score < match_thresh + observe_margin)은 observe 대신 touch: last_seen 만 갱신.
+    void t13_touchAndDefaults() {
+        std::printf("[13] gallery touch (last_seen only) keeps a borderline-matched unknown from LRU eviction; clip defaults\n");
+        InMemoryProfileGallery::Params p;
+        p.max_unknown = 2;
+        InMemoryProfileGallery g(p);
+        const auto u1 = g.addUnknown(vec(0), 1), u2 = g.addUnknown(vec(1), 2);
+        const auto before = g.rank(vec(0), 1);
+        CHECK(g.touch(u1, 10), "touch on an existing id returns true");
+        const auto after = g.rank(vec(0), 1);
+        const auto& p1 = g.profiles().front();   // u1 (첫 프로필)
+        CHECK(!before.empty() && !after.empty() && after[0].profile_id == u1 && after[0].score == before[0].score &&
+                  p1.id == u1 && p1.observations == 1 && p1.last_seen_ns == 10,
+              "touch leaves the prototype alone, only last_seen moves (obs %d, last_seen %llu)", p1.observations,
+              static_cast<unsigned long long>(p1.last_seen_ns));
+        CHECK(g.touch(u1, 5) && g.profiles().front().last_seen_ns == 10, "touch with an older ts does not move last_seen back");
+        CHECK(!g.touch("unknown-ffffffffffffffff", 11) && g.size() == 2, "touch on an unknown id returns false, adds nothing");
+        // u3 추가 → Unknown 3 > 2: last_seen 이 가장 오래된 u2(2)가 빠진다. touch 가 없었다면 u1(1)이 빠졌다.
+        const auto u3 = g.addUnknown(vec(2), 11);
+        const auto left = ids(g);
+        CHECK(g.size() == 2 && left.count(u1) && left.count(u3) && !left.count(u2), "touched u1 kept, u2 evicted (size %zu)",
+              g.size());
+
+        // 클립 인코딩 기본값 고정 (8162859: 30 fps / 1200 kbps). 나머지 기본값(ReIdPolicy·fall)은 scene_check [21f].
+        // GrpcClipSender::Params{}.stream_timeout(60000 ms)은 고정하지 않는다: grpc_clip_sender 를 링크하는 타깃은
+        // grpc_auth_probe(시험이 아닌 probe)뿐이다.
+        const config::PipelineConfig cfg{};
+        CHECK(cfg.clip.fps == 30 && cfg.clip.bitrate_kbps == 1200, "clip defaults fps %d (want 30), bitrate %d kbps (want 1200)",
+              cfg.clip.fps, cfg.clip.bitrate_kbps);
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -484,6 +553,7 @@ int main(int argc, char** argv) {
     t10_seqKeys();
     t11_generatorFailures();
     t12_filePipeline();
+    t13_touchAndDefaults();
 
     std::printf("\nidentity_check: %d passed, %d failed\n", g_pass, g_fail);
     // 성공이면 작업 폴더 정리 (실패면 남겨 조사). 셸 없이 지운다 — system() 반환값 무시 경고·경로 따옴표 문제 없음.

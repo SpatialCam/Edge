@@ -353,6 +353,7 @@ int main() {
         const auto& r = cfg.reid_tuning;
         auto& rp = graph_params.reid;
         overridden += override_if_set(rp.min_hits,            r.min_hits);
+        overridden += override_if_set(rp.min_track_sec,       r.min_track_sec);
         overridden += override_if_set(rp.min_box_w,           r.min_box_w);
         overridden += override_if_set(rp.min_box_h,           r.min_box_h);
         overridden += override_if_set(rp.skip_border,         r.skip_border);
@@ -417,10 +418,10 @@ int main() {
     }
     {
         const auto& rp = graph_params.reid;
-        spdlog::info("reid policy: min_hits={}, min_box={}x{}, skip_border={}, samples={}, "
+        spdlog::info("reid policy: min_hits={}, min_track={}s, min_box={}x{}, skip_border={}, samples={}, "
                      "interval={}s, max_per_frame={}, match_thresh={}, observe_margin={}, overlap_ioa={}, "
                      "overlap_covisible={}s",
-                     rp.min_hits, rp.min_box_w, rp.min_box_h, rp.skip_border, rp.samples,
+                     rp.min_hits, rp.min_track_sec, rp.min_box_w, rp.min_box_h, rp.skip_border, rp.samples,
                      rp.sample_interval_sec, rp.max_per_frame, rp.match_thresh, rp.observe_margin,
                      rp.overlap_ioa, rp.overlap_covisible_sec);
     }

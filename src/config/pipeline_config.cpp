@@ -390,6 +390,7 @@ PipelineConfig PipelineConfig::from_env() {
     cfg.reid_engine_path = get_env("REID_ENGINE_PATH", "models/osnet_x1_0.fp16.engine");
     auto& r = cfg.reid_tuning;
     r.min_hits            = get_env_opt_int  ("REID_MIN_HITS",            1, 1000);
+    r.min_track_sec       = get_env_opt_float("REID_MIN_TRACK_SEC",       0.0f, 60.0f);   // 0 = 끔
     r.min_box_w           = get_env_opt_int  ("REID_MIN_BOX_W",           1, 4096);
     r.min_box_h           = get_env_opt_int  ("REID_MIN_BOX_H",           1, 4096);
     if (const auto sb = get_env_opt_int("REID_SKIP_BORDER", 0, 1)) r.skip_border = (*sb == 1);
@@ -401,6 +402,12 @@ PipelineConfig PipelineConfig::from_env() {
     r.match_top_k         = get_env_opt_int  ("REID_MATCH_TOP_K",         1, 50);
     r.observe_margin      = get_env_opt_float("REID_OBSERVE_MARGIN",      0.0f, 1.0f);
     r.overlap_ioa         = get_env_opt_float("REID_OVERLAP_IOA",         0.0f, 1.0f);   // 0 = 끔
+    // 유효 범위는 [0, 1): 게이트는 IoA > 값 인데 IoA 는 1 을 넘지 못해 1.0 은 절대 막지 않는다 → 켠 줄 알게 두지 않고 무시
+    if (r.overlap_ioa && *r.overlap_ioa >= 1.0f) {
+        spdlog::warn("REID_OVERLAP_IOA={} can never gate (IoA > 1 is impossible), valid range is [0, 1) -> default",
+                     *r.overlap_ioa);
+        r.overlap_ioa.reset();
+    }
     r.overlap_covisible_sec = get_env_opt_float("REID_OVERLAP_COVISIBLE_SEC", 0.0f, 60.0f);
     r.gallery_max_unknown = get_env_opt_int  ("REID_GALLERY_MAX_UNKNOWN", 1, 100000);
     r.prototype_window    = get_env_opt_int  ("REID_PROTOTYPE_WINDOW",    1, 1000);

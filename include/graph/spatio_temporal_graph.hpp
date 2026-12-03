@@ -187,12 +187,17 @@ namespace edge::graph {
         struct ReIdPolicy {
             // 대상 클래스. OSNet 은 사람 Re-ID 모델 → person 만.
             std::set<int> classes{0};
-            // 트랙 안정화: 이 hits 미만 트랙은 오검출/ID 미확정일 수 있어 보류.
-            // 45 = 30 fps 에서 1.5 s. 해석에는 min_hits + 표본 간격 2번(1 s)이 필요 → 약 75 프레임 미만 트랙은 해석 안 됨.
-            // 근거(실측-Jetson 진단 D 12-03, skip_border=false): 문간 옷이 사람으로 잡힌 정적 오검출 트랙 25·29 프레임,
-            // 서 있는 실제 사람 트랙은 최소 115 프레임 → 짧은 오검출·겹친 조각이 정체성(UnknownDetected)을 얻지 않게.
-            // 대가: 첫 해석이 약 1.3 s 늦어지고 그 사이 이벤트는 profile 이 빈다. (이전 기본 5)
-            int min_hits = 45;
+            // 트랙 안정화: 이 hits 미만 트랙은 오검출/ID 미확정일 수 있어 보류. 프레임 수 기준(처리율에 따라 시간이
+            // 달라짐) — 시간 기준 warm-up 은 아래 min_track_sec 가 맡는다.
+            int min_hits = 5;
+            // Re-ID warm-up(시간 기준, TRACKER_MAX_MISSED_SEC 와 같은 원칙): 트랙 나이(ts − first_seen)가 이 값 이상일
+            // 때부터 표본을 모은다. 프레임 수(min_hits 45)로 두면 30 fps 에서만 1.5 s 이고 5 fps 에서는 9 s 가 된다.
+            // 해석에는 warm-up + 표본 간격 2번(1 s)이 필요 → 약 2.5 s 미만 트랙은 해석 안 됨.
+            // 근거(실측-Jetson 진단 D 12-03, 30 fps, skip_border=false): 문간 옷이 사람으로 잡힌 정적 오검출 트랙
+            // 25·29 프레임(약 0.83·0.97 s), 서 있는 실제 사람 트랙은 최소 115 프레임(약 3.8 s) → 짧은 오검출·겹친 조각이
+            // 정체성(UnknownDetected)을 얻지 않게. 대가: 첫 해석이 약 1.3 s 늦어지고 그 사이 이벤트는 profile 이 빈다.
+            // 0 = 끔(min_hits 만).
+            float min_track_sec = 1.5f;
             // 최소 박스(px). OSNet 학습 crop(Market1501 128x64)보다 많이 작으면
             // upscale 된 흐린 특징이 된다. 품질 게이트이지 기하 제약 아님.
             int min_box_w = 32;
@@ -348,7 +353,7 @@ namespace edge::graph {
             // 이벤트당 상한. 0 = present 끔. 서버 저장/전송 크기 보호(1개 ≈ 20~60B).
             int scene_max_objects = 16;
             // 이 hits 미만 트랙 제외 = 1~2 프레임짜리 오검출 깜빡임 거르기. 주체 이벤트 판정과 달리
-            // 동반 대상은 상태 기계를 거치지 않아 오검출이 그대로 실린다. Re-ID min_hits(45) 보다 낮게:
+            // 동반 대상은 상태 기계를 거치지 않아 오검출이 그대로 실린다. Re-ID min_hits(5)·min_track_sec(1.5 s) 보다 낮게:
             // 막 들어온 사람도 장면에는 넣는다(5fps 에서 ≈0.6s, 30fps 에서 ≈0.1s).
             int scene_min_hits = 3;
 
@@ -555,7 +560,8 @@ namespace edge::graph {
         void resolveProfile(int track_id, const cv::Mat& frame, std::uint64_t ts_ns,
                             std::vector<Event>& out);
         bool atBorder(const cv::Rect& b) const;
-        // 겹침 게이트: t 박스 중 다른 대상 트랙과 겹친 최대 비율(IoA)과 그 트랙 id (없으면 {0, -1})
+        // 겹침 게이트: t 박스 중 다른 대상 트랙과 겹친 최대 비율(IoA)과 그 트랙 id (없으면 {0, -1}).
+        // hits < scene_min_hits 인 트랙(1~2 프레임 오검출 깜빡임)은 세지 않는다 — 장면(present)과 같은 기준.
         std::pair<float, int> maxOverlap(const Track& t) const;
         void checkAnomalies(std::uint64_t ts_ns, std::vector<Event>& out);
         std::optional<spatial::Point3D> smoothPosition(const Track& trk,
@@ -656,6 +662,7 @@ namespace edge::graph {
         IProfileGallery* gallery_ = nullptr;  // 비소유
         ReIdPolicy reid_policy_;
         std::uint64_t reid_interval_ns_ = 0;
+        std::uint64_t reid_min_track_ns_ = 0;   // min_track_sec (음수 = 0)
         ReIdStats reid_stats_;
     };
 }

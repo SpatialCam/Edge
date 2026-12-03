@@ -45,6 +45,11 @@ namespace edge::graph {
         virtual bool observe(const std::string& profile_id, const std::vector<float>& unit_vec,
                              std::uint64_t ts_ns) = 0;
 
+        // 매칭됐지만 대표 임베딩은 그대로 둘 때(경계 점수, ReIdPolicy::observe_margin): last_seen 만 갱신한다.
+        // 안 하면 경계 점수로만 맞는 사람이 "오래 안 본 프로필"로 남아 Top-N 축출에서 먼저 빠진다.
+        // 기본 구현 = 아무것도 안 함(false) — last_seen 을 쓰지 않는 구현·테스트 대역용. 없는 id 면 false.
+        virtual bool touch(const std::string& /*profile_id*/, std::uint64_t /*ts_ns*/) { return false; }
+
         virtual std::size_t size() const = 0;
     };
 }

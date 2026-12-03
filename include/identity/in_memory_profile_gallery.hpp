@@ -59,6 +59,8 @@ namespace edge::identity {
         std::string addUnknown(const std::vector<float>& unit_vec, std::uint64_t ts_ns) override;
         bool observe(const std::string& profile_id, const std::vector<float>& unit_vec,
                      std::uint64_t ts_ns) override;
+        // last_seen 만 갱신 (prototype·observations 그대로) → Top-N 축출 순서에만 반영
+        bool touch(const std::string& profile_id, std::uint64_t ts_ns) override;
         std::size_t size() const override { return profiles_.size(); }
 
         // ---- 구현 전용 (graph 는 모름) ----

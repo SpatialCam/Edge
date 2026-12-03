@@ -39,6 +39,9 @@
 //  19) ② 적용 범위 f1(GRAPH_RADIUS_BOX_SCOPE=f1): a) F1 이득은 그대로(100 px 흔들림 떠남 아님) b) F2 같은 자리는 고정 2R(128) —
 //      180 px 실제 이동은 all 이면 이어 붙고 f1 이면 다른 자리 c) Transit 2D 는 고정 0.15W — 220 px 는 all 이면 기각, f1 이면 Transit
 //      d) k 0 · 작은 박스 · 12a Z 흐름은 범위와 무관하게 이벤트 동일
+//  20) Re-ID 겹침 게이트(함께 보였던 트랙만) · observe margin(경계 매칭은 touch 만)
+//  21) Re-ID 리뷰 후속: a) 얼린 박스의 함께 보인 시간 경계 0.4 s / 0.5 s b) 1~2 프레임 깜빡임 트랙은 막지 않음
+//      c) 게이트에 막힌 트랙의 Fall 은 그 프레임에 바로, profile 빈 값 e) warm-up 은 시간 기준(10·20·5 fps) f) 기본값 고정
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -137,6 +140,7 @@ namespace {
         p.loiter_dwell_sec = 1000.0f;   // 기본은 Loitering 끔 (시나리오별로 켬)
         p.settle_sec = 0.2f;
         p.reid.min_hits = 1;
+        p.reid.min_track_sec = 0.0f;    // 시간 기준 warm-up 끔 — 기존 시나리오의 해석 프레임 유지 ([21e] 에서만 켬)
         p.reid.samples = 1;
         p.reid.sample_interval_sec = 0.0f;
         p.reid.max_per_frame = 16;
@@ -2047,9 +2051,13 @@ namespace {
     // 겹친 두 몸의 crop 이 표본이 되지 않게(게이트), 경계 매칭이 대표 벡터를 옮기지 않게(margin).
     struct ScoreGallery : graph::IProfileGallery {
         float score = 0.0f;
-        int observes = 0, adds = 0;
+        int observes = 0, adds = 0, touches = 0;
         std::vector<graph::ProfileMatch> rank(const std::vector<float>&, std::size_t) const override {
             return {graph::ProfileMatch{"profile-x", score, true}};
+        }
+        bool touch(const std::string&, std::uint64_t) override {
+            ++touches;
+            return true;
         }
         std::string addUnknown(const std::vector<float>&, std::uint64_t) override {
             ++adds;
@@ -2069,8 +2077,11 @@ namespace {
 
         // A·B 가 1.0 s 동안 겹쳐 서 있다(서로 IoA 0.5) → B 만 사라진다(얼린 박스, 0.35 s 뒤 prune).
         // 게이트 0.3: 겹친 동안 둘 다 표본 없음, B 가 얼어 있는 동안도 A 는 막힘(함께 보였던 트랙), prune 뒤 A 해석.
+        // min_hits 3: 상대 트랙이 hits 3(scene_min_hits) 미만인 프레임 0·1 은 깜빡임으로 보고 막지 않으므로([21b]),
+        // 후보가 되는 시점(프레임 2, hits 3)을 상대가 세어지기 시작하는 시점과 맞춘다(운영 기본 min_hits 5 ≥ 3 과 같은 관계).
         auto runPair = [&](float ioa, int& a_unknown_at, graph::SpatioTemporalGraph::ReIdStats& st) {
             auto p = baseParams();
+            p.reid.min_hits = 3;
             p.reid.overlap_ioa = ioa;
             FakeExtractor ex;
             FakeGallery gal;
@@ -2095,17 +2106,18 @@ namespace {
             runPair(0.3f, at, st);
             // B 마지막 관측 = 프레임 9 (1.0 s), prune = 0.35 s 초과인 프레임 13 → A 는 프레임 13 에 해석
             CHECK(at == 13, "20a: A resolves only after the co-visible B is pruned (frame %d, want 13)", at);
-            CHECK(st.overlap_skipped == 2 * 10 + 3, "20a: skipped samples A+B x10 + A x3 while B frozen (%lld, want 23)",
+            // 후보는 프레임 2(hits 3)부터: 프레임 2..9 는 A·B 둘 다(8 × 2), 프레임 10..12 는 얼린 B 때문에 A 만(3)
+            CHECK(st.overlap_skipped == 2 * 8 + 3, "20a: skipped samples A+B x8 + A x3 while B frozen (%lld, want 19)",
                   st.overlap_skipped);
         }
         {
             int at = -1;
             graph::SpatioTemporalGraph::ReIdStats st;
-            runPair(0.6f, at, st);   // IoA 0.5 ≤ 0.6 → 막지 않음
-            CHECK(at == 0 && st.overlap_skipped == 0, "20b: IoA 0.5 under threshold 0.6 is not gated (frame %d, skipped %lld)",
+            runPair(0.6f, at, st);   // IoA 0.5 ≤ 0.6 → 막지 않음. 프레임 2 = min_hits 3 도달
+            CHECK(at == 2 && st.overlap_skipped == 0, "20b: IoA 0.5 under threshold 0.6 is not gated (frame %d, skipped %lld)",
                   at, st.overlap_skipped);
             runPair(0.0f, at, st);   // 끔
-            CHECK(at == 0 && st.overlap_skipped == 0, "20b: gate off = previous behaviour (frame %d, skipped %lld)", at,
+            CHECK(at == 2 && st.overlap_skipped == 0, "20b: gate off = previous behaviour (frame %d, skipped %lld)", at,
                   st.overlap_skipped);
         }
         // 20c 직전 조각은 막지 않음: 같은 사람 트랙이 끊겨(IoU 0.21 < 0.3) 옆에 새 트랙이 생기면 새 트랙은 자기 옛 박스와
@@ -2132,14 +2144,16 @@ namespace {
         // 20d 사람·동물 겹침도 막는다(누운 사람이 같은 자리에서 개로도 검출되는 경우) — 동물은 Re-ID 대상이 아니므로 해석 없음
         {
             auto p = baseParams();
+            p.reid.min_hits = 3;   // 개 트랙이 hits 3 이 되는 프레임 2 부터 후보 (프레임 0·1 의 개는 깜빡임 취급 — [21b])
             p.reid.overlap_ioa = 0.3f;
             FakeExtractor ex;
             FakeGallery gal;
             graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
-            for (int i = 0; i < 3; ++i) {
+            for (int i = 0; i < 5; ++i) {
                 std::vector<inference::Detection> d{det(100, 300, 250, 120), det(110, 305, 240, 115, kDog)};
                 g.update(d, (i + 1) * kStep, frame);
             }
+            // 프레임 2·3·4 (사람 hits 3..5, 개 hits ≥ 3) 에서 한 번씩 건너뜀
             CHECK(g.reidStats().completed == 0 && g.reidStats().overlap_skipped == 3,
                   "20d: person overlapped by a dog box is not sampled (completed %lld, skipped %lld)",
                   g.reidStats().completed, g.reidStats().overlap_skipped);
@@ -2148,6 +2162,7 @@ namespace {
         {
             auto once = [&](float score, float margin, ScoreGallery& gal) {
                 auto p = baseParams();
+                p.reid.match_thresh = 0.80f;   // 기본값이 바뀌어도 이 시험의 경계(0.80 / 0.85)는 그대로
                 p.reid.observe_margin = margin;
                 FakeExtractor ex;
                 graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
@@ -2159,18 +2174,213 @@ namespace {
             CHECK(graph::SpatioTemporalGraph::ReIdPolicy{}.observe_margin == 0.05f, "20e: default margin 0.05");
             ScoreGallery g1, g2, g3, g4;
             const auto s1 = once(0.82f, 0.05f, g1);
-            CHECK(s1.matched_known == 1 && g1.observes == 0 && s1.observe_skipped == 1,
-                  "20e: 0.82 matches but keeps the prototype (matched %lld, observes %d, skipped %lld)", s1.matched_known,
-                  g1.observes, s1.observe_skipped);
+            // 경계 매칭(0.80 ≤ 0.82 < 0.85): observe 대신 touch 1번 — last_seen 만 갱신(Top-N 축출 순서)
+            CHECK(s1.matched_known == 1 && g1.observes == 0 && g1.touches == 1 && s1.observe_skipped == 1,
+                  "20e: 0.82 matches, keeps the prototype, touches last_seen (matched %lld, observes %d, touches %d, "
+                  "skipped %lld)", s1.matched_known, g1.observes, g1.touches, s1.observe_skipped);
             const auto s2 = once(0.86f, 0.05f, g2);
-            CHECK(s2.matched_known == 1 && g2.observes == 1 && s2.observe_skipped == 0,
-                  "20e: 0.86 matches and updates (observes %d)", g2.observes);
+            CHECK(s2.matched_known == 1 && g2.observes == 1 && g2.touches == 0 && s2.observe_skipped == 0,
+                  "20e: 0.86 matches and updates (observes %d, touches %d)", g2.observes, g2.touches);
             const auto s3 = once(0.82f, 0.0f, g3);
-            CHECK(s3.matched_known == 1 && g3.observes == 1, "20e: margin 0 = previous behaviour (observes %d)",
-                  g3.observes);
+            CHECK(s3.matched_known == 1 && g3.observes == 1 && g3.touches == 0,
+                  "20e: margin 0 = previous behaviour (observes %d, touches %d)", g3.observes, g3.touches);
             const auto s4 = once(0.79f, 0.05f, g4);
-            CHECK(s4.matched_known == 0 && s4.new_unknown == 1 && g4.observes == 0 && g4.adds == 1,
-                  "20e: 0.79 < match_thresh 0.80 -> new unknown (new %lld, adds %d)", s4.new_unknown, g4.adds);
+            CHECK(s4.matched_known == 0 && s4.new_unknown == 1 && g4.observes == 0 && g4.touches == 0 && g4.adds == 1,
+                  "20e: 0.79 < match_thresh 0.80 -> new unknown (new %lld, adds %d, touches %d)", s4.new_unknown, g4.adds,
+                  g4.touches);
+        }
+    }
+
+    // ================= 21: Re-ID 리뷰 후속 (겹침 게이트 경계 · 깜빡임 · Fall 불변 · 시간 기준 warm-up · 기본값) =================
+    void testReIdReviewFollowups() {
+        std::printf("[21] Re-ID review follow-ups (co-visible boundary, flicker, fall while gated, warm-up in seconds, defaults)\n");
+        const cv::Mat frame(kH, kW, CV_8UC3, cv::Scalar(0, 0, 0));
+        // 겹친 한 쌍: x 160 / 210, 폭 100 → 50 px 겹침 = IoA 0.5, IoU 0.33(각자 자기 검출과 IoU 1.0 이라 트랙은 안 섞임). bucket 1 / 2
+        auto detL = [] { return det(160, 100, 100, 250); };
+        auto detR = [] { return det(210, 100, 100, 250); };
+
+        // 21a 얼린 박스의 함께 보인 시간 경계(0.5 s). B 는 프레임 0 부터(혼자라 프레임 0 에 해석 완료), A 는 프레임 5 에 등장,
+        //     B 는 b_last 까지 보인다. 함께 보인 시간 = (b_last − 5) × 0.1 s. B 가 보이는 동안은 시간과 무관하게 A 가 막힌다.
+        auto runLate = [&](int b_last, int& a_at, long long& skipped) {
+            auto p = baseParams();   // min_hits 1, samples 1, interval 0 → 막히지 않은 첫 프레임에 해석
+            p.reid.overlap_ioa = 0.3f;
+            FakeExtractor ex;
+            FakeGallery gal;
+            graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
+            a_at = -1;
+            for (int i = 0; i < 20; ++i) {
+                std::vector<inference::Detection> d;
+                if (i >= 5) d.push_back(detL());        // A (있으면 d[0])
+                if (i <= b_last) d.push_back(detR());   // B
+                for (auto& e : g.update(d, (i + 1) * kStep, frame))
+                    if (i >= 5 && a_at < 0 && e.type == EventType::UnknownDetected && e.track_id == d[0].track_id)
+                        a_at = i;
+            }
+            skipped = g.reidStats().overlap_skipped;
+        };
+        {
+            int at = -1;
+            long long sk = -1;
+            runLate(9, at, sk);
+            // 프레임 5..9 는 보이는 B 가 막음(5). 프레임 10: B 얼림, 함께 보인 0.4 s < 0.5 s → 세지 않음 → A 해석
+            CHECK(at == 10 && sk == 5, "21a: frozen track co-visible 0.4 s does not gate (frame %d want 10, skipped %lld want 5)",
+                  at, sk);
+            runLate(10, at, sk);
+            // 프레임 5..10 은 보이는 B(6). 함께 보인 0.5 s ≥ 0.5 s → 얼린 프레임 11·12·13 도 막음(3). 프레임 14(0.4 s > 0.35 s) prune
+            CHECK(at == 14 && sk == 9, "21a: frozen track co-visible 0.5 s gates until pruned (frame %d want 14, skipped %lld want 9)",
+                  at, sk);
+        }
+
+        // 21b 깜빡임 트랙(hits < scene_min_hits 3)은 막지 않는다. A 는 min_hits 5 → 프레임 4 부터 후보.
+        //     F 는 f_first..4 프레임에만 검출(A 와 IoA 0.5). F 자신은 hits < 5 라 후보가 아니다.
+        auto runFlicker = [&](int f_first, int& a_at, long long& skipped) {
+            auto p = baseParams();
+            p.reid.min_hits = 5;
+            p.reid.overlap_ioa = 0.3f;
+            FakeExtractor ex;
+            FakeGallery gal;
+            graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
+            a_at = -1;
+            for (int i = 0; i < 10; ++i) {
+                std::vector<inference::Detection> d;
+                d.push_back(detL());                                // A
+                if (i >= f_first && i <= 4) d.push_back(detR());    // F
+                for (auto& e : g.update(d, (i + 1) * kStep, frame))
+                    if (a_at < 0 && e.type == EventType::UnknownDetected && e.track_id == d[0].track_id) a_at = i;
+            }
+            skipped = g.reidStats().overlap_skipped;
+        };
+        {
+            int at = -1;
+            long long sk = -1;
+            runFlicker(3, at, sk);
+            // 프레임 4: A hits 5(후보), F hits 2 < 3 → 세지 않음 → A 는 프레임 4 에 해석
+            CHECK(at == 4 && sk == 0, "21b: a 2-frame flicker track does not gate (frame %d want 4, skipped %lld want 0)", at, sk);
+            runFlicker(2, at, sk);
+            // 대조: 프레임 4 에 F hits 3 → 막음(1). 프레임 5: F 얼림, 함께 보인 0.2 s < 0.5 s → A 해석
+            CHECK(at == 5 && sk == 1, "21b control: a 3-hit track gates (frame %d want 5, skipped %lld want 1)", at, sk);
+        }
+
+        // 21c 불변: 겹침 게이트가 표본을 막는 동안에도 Fall 은 그 프레임에 바로 나가고 profile 은 빈 값(미해석).
+        //     A: 서 있음(프레임 0..5, h/w 2.5) → 무너짐(6, 1.2) → 넘어짐(7, 0.5, 중심 하강 90 px = 0.125 H).
+        //     O: A 의 세 박스를 모두 품는 큰 사람 박스(고정) → A 의 IoA 1.0. IoU 는 0.25–0.28 < 0.3 이라 트랙이 섞이지 않는다.
+        //     O 쪽 IoA 는 0.25–0.28 ≤ 0.3 → O 는 막히지 않는다.
+        struct FallGated {
+            std::optional<Event> fall;
+            int fall_at = -1;
+            long long skipped = 0;
+            int a_samples = -1;
+            std::uint64_t a_last_try = 0;
+        };
+        auto runFallGated = [&](float ioa) {
+            auto p = baseParams();
+            p.reid.min_hits = 3;   // 프레임 2 부터 후보 = O 가 hits 3 으로 세어지기 시작하는 프레임
+            p.reid.overlap_ioa = ioa;
+            FakeExtractor ex;
+            FakeGallery gal;
+            graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
+            FallGated r;
+            int a = -1;
+            for (int i = 0; i < 8; ++i) {
+                const cv::Rect ab = i < 6 ? cv::Rect(100, 100, 100, 250)
+                                          : (i == 6 ? cv::Rect(75, 180, 150, 180) : cv::Rect(40, 260, 220, 110));
+                std::vector<inference::Detection> d{det(ab.x, ab.y, ab.width, ab.height), det(20, 80, 300, 320)};
+                auto evs = g.update(d, (i + 1) * kStep, frame);
+                a = d[0].track_id;
+                for (auto& e : evs)
+                    if (e.type == EventType::Fall && e.track_id == a && !r.fall) {
+                        r.fall = std::move(e);
+                        r.fall_at = i;
+                    }
+            }
+            r.skipped = g.reidStats().overlap_skipped;
+            const auto it = g.tracker().tracks().find(a);
+            if (it != g.tracker().tracks().end()) {
+                r.a_samples = it->second.reid_samples;
+                r.a_last_try = it->second.reid_last_try_ns;
+            }
+            return r;
+        };
+        {
+            const FallGated r = runFallGated(0.3f);
+            // 프레임 7: h/w 0.5 ≤ 0.8, 0.2 s 전(프레임 5) 직립 표본 대비 하강 0.125 ≥ 0.05 → 그 프레임에 Fall
+            CHECK(r.fall && r.fall_at == 7 && frameIndex(r.fall->timestamp_ns) == 7,
+                  "21c: Fall is emitted on the fall frame while gated (frame %d, want 7)", r.fall_at);
+            CHECK(r.fall && r.fall->profile_id.empty() && !r.fall->profile_known,
+                  "21c: Fall of a gated (unresolved) track carries an empty profile ('%s')",
+                  r.fall ? r.fall->profile_id.c_str() : "-");
+            // A 는 프레임 2..7 매 프레임 막힘(6) — 넘어진 프레임 7(ts 8·kStep)에도 게이트가 걸려 있었다
+            CHECK(r.a_samples == 0 && r.skipped == 6 && r.a_last_try == 8 * kStep,
+                  "21c: the gate held through the fall frame (samples %d, skipped %lld want 6, last try frame %d want 7)",
+                  r.a_samples, r.skipped, frameIndex(r.a_last_try));
+            const FallGated c = runFallGated(0.0f);
+            // 대조(게이트 끔): A 는 프레임 2 에 해석 → 같은 프레임 7 의 Fall 에 unknown 프로필이 실린다
+            CHECK(c.fall && c.fall_at == 7 && c.fall->profile_id.rfind("unknown-", 0) == 0 && c.skipped == 0,
+                  "21c control: gate off -> same Fall frame, profile filled (frame %d, profile '%s')", c.fall_at,
+                  c.fall ? c.fall->profile_id.c_str() : "-");
+        }
+
+        // 21e 시간 기준 warm-up: 트랙 나이(ts − first_seen) ≥ min_track_sec 인 첫 프레임에 표본(samples 1 → 바로 해석).
+        //     프레임 간격이 달라도 같은 시각에 해석된다 — 프레임 수(min_hits)가 아니라 시간.
+        auto runWarm = [&](float min_track_sec, std::uint64_t step_ns, int& at, std::uint64_t& age_ns, long long& calls) {
+            auto p = baseParams();   // min_hits 1
+            p.reid.min_track_sec = min_track_sec;
+            FakeExtractor ex;
+            FakeGallery gal;
+            graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
+            const std::uint64_t t0 = 1'000'000'000ULL;
+            const int frames = static_cast<int>(3'000'000'000ULL / step_ns);   // 3 s
+            at = -1;
+            age_ns = 0;
+            for (int i = 0; i < frames; ++i) {
+                std::vector<inference::Detection> d{det(100, 100, 100, 250)};
+                for (auto& e : g.update(d, t0 + i * step_ns, frame))
+                    if (at < 0 && e.type == EventType::UnknownDetected) {
+                        at = i;
+                        age_ns = e.timestamp_ns - t0;
+                    }
+            }
+            calls = g.reidStats().calls;
+        };
+        {
+            int at = -1;
+            std::uint64_t age = 0;
+            long long calls = -1;
+            runWarm(1.5f, 100'000'000ULL, at, age, calls);
+            // 10 fps: 프레임 14 는 나이 1.4 s < 1.5 s, 프레임 15 가 1.5 s → 해석. 그 전에는 extract 호출 없음(calls 1)
+            CHECK(at == 15 && age == 1'500'000'000ULL && calls == 1,
+                  "21e: 10 fps resolves at age 1.5 s (frame %d want 15, age %llu ms, calls %lld)", at,
+                  static_cast<unsigned long long>(age / 1'000'000ULL), calls);
+            runWarm(1.5f, 50'000'000ULL, at, age, calls);
+            // 20 fps: 프레임 30 이 나이 1.5 s — 프레임 수는 2배, 시각은 같다
+            CHECK(at == 30 && age == 1'500'000'000ULL && calls == 1,
+                  "21e: 20 fps resolves at the same age 1.5 s (frame %d want 30, age %llu ms, calls %lld)", at,
+                  static_cast<unsigned long long>(age / 1'000'000ULL), calls);
+            runWarm(1.5f, 200'000'000ULL, at, age, calls);
+            // 5 fps: 프레임 7 은 1.4 s, 프레임 8 이 1.6 s = 1.5 s 를 넘긴 첫 프레임 (min_hits 45 였다면 9 s)
+            CHECK(at == 8 && age == 1'600'000'000ULL && calls == 1,
+                  "21e: 5 fps resolves on the first frame past 1.5 s (frame %d want 8, age %llu ms, calls %lld)", at,
+                  static_cast<unsigned long long>(age / 1'000'000ULL), calls);
+            int at0 = -1, atn = -1;
+            runWarm(0.0f, 100'000'000ULL, at0, age, calls);
+            runWarm(-1.0f, 100'000'000ULL, atn, age, calls);
+            // 0 = 끔, 음수는 0 으로 막음 → 첫 프레임(min_hits 1)에 해석
+            CHECK(at0 == 0 && atn == 0, "21e: min_track_sec 0 / negative = no warm-up (frame %d / %d, want 0 / 0)", at0, atn);
+        }
+
+        // 21f 기본값 고정 (8162859 · b15aa5d · 리뷰 후속 C). 바꾸려면 근거(측정)와 함께 이 시험도 고친다.
+        //     클립 fps / bitrate(PipelineConfig) 는 identity_check [13] 에서 고정한다(이 타깃은 config 를 링크하지 않음).
+        {
+            const graph::SpatioTemporalGraph::ReIdPolicy rp{};
+            CHECK(rp.min_hits == 5 && rp.min_track_sec == 1.5f && !rp.skip_border && rp.match_thresh == 0.80f &&
+                      rp.observe_margin == 0.05f && rp.overlap_ioa == 0.0f && rp.overlap_covisible_sec == 0.5f,
+                  "21f: ReIdPolicy defaults (min_hits %d, min_track %.2f, skip_border %d, match %.2f, margin %.2f, ioa %.2f, "
+                  "covisible %.2f)", rp.min_hits, rp.min_track_sec, rp.skip_border, rp.match_thresh, rp.observe_margin,
+                  rp.overlap_ioa, rp.overlap_covisible_sec);
+            const graph::SpatioTemporalGraph::Params gp{};
+            CHECK(gp.fall_aspect_fallen == 0.8f && gp.fall_window_sec == 1.0f,
+                  "21f: fall defaults (fallen %.2f want 0.80, window %.2f want 1.00)", gp.fall_aspect_fallen,
+                  gp.fall_window_sec);
         }
     }
 
@@ -2197,6 +2407,7 @@ int main() {
     testBoxRadius();
     testBoxRadiusF1Scope();
     testReIdOverlapGate();
+    testReIdReviewFollowups();
 #ifdef USE_GRPC
     testMapper();
 #else

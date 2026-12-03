@@ -117,6 +117,15 @@ namespace edge::identity {
         return false;
     }
 
+    bool InMemoryProfileGallery::touch(const std::string& profile_id, std::uint64_t ts_ns) {
+        for (auto& p : profiles_) {
+            if (p.id != profile_id) continue;
+            p.last_seen_ns = std::max(p.last_seen_ns, ts_ns);
+            return true;
+        }
+        return false;
+    }
+
     bool InMemoryProfileGallery::upsertKnown(const std::string& id, const std::string& label,
                                              const std::vector<float>& unit_vec,
                                              std::uint64_t ts_ns) {
