@@ -28,6 +28,7 @@ namespace edge::identity {
 
     InMemoryProfileGallery::InMemoryProfileGallery(Params params) : params_(params) {
         params_.prototype_window = std::max(1, params_.prototype_window);
+        params_.max_subs = std::max<std::size_t>(1, params_.max_subs);
     }
 
     bool InMemoryProfileGallery::acceptDim(const std::vector<float>& v) {
@@ -36,14 +37,41 @@ namespace edge::identity {
         return v.size() == dim_;
     }
 
-    void InMemoryProfileGallery::accumulate(Profile& p, const std::vector<float>& v) const {
-        if (p.sum.empty()) p.sum.assign(v.size(), 0.0f);
+    void InMemoryProfileGallery::accumulate(Sub& s, const std::vector<float>& v) const {
+        if (s.sum.empty()) s.sum.assign(v.size(), 0.0f);
         // window 개까지는 단순 합(= 평균 방향), 그 뒤엔 지수 감쇠.
-        const float decay = (p.observations >= params_.prototype_window)
+        const float decay = (s.observations >= params_.prototype_window)
             ? 1.0f - 1.0f / static_cast<float>(params_.prototype_window) : 1.0f;
-        for (std::size_t i = 0; i < v.size(); ++i) p.sum[i] = p.sum[i] * decay + v[i];
+        for (std::size_t i = 0; i < v.size(); ++i) s.sum[i] = s.sum[i] * decay + v[i];
+        s.observations += 1;
+        normalizeInto(s.sum, s.prototype);
+    }
+
+    void InMemoryProfileGallery::observeInto(Profile& p, const std::vector<float>& v, std::uint64_t ts_ns) const {
+        if (p.subs.empty()) p.subs.emplace_back();
+        Sub* best = &p.subs.front();
+        float best_score = -2.0f;
+        for (auto& s : p.subs) {
+            if (s.prototype.empty()) continue;
+            const float sc = dot(v, s.prototype);
+            if (sc > best_score) { best_score = sc; best = &s; }
+        }
+        accumulate(*best, v);
+        best->last_matched_ns = std::max(best->last_matched_ns, ts_ns);
         p.observations += 1;
-        normalizeInto(p.sum, p.prototype);
+    }
+
+    void InMemoryProfileGallery::trimSubs(Profile& p) const {
+        while (p.subs.size() > params_.max_subs) {
+            // 가장 오래 매칭 안 된 것(같으면 관측이 적은 것)부터 버림
+            auto drop = std::min_element(p.subs.begin(), p.subs.end(), [](const Sub& a, const Sub& b) {
+                return a.last_matched_ns != b.last_matched_ns ? a.last_matched_ns < b.last_matched_ns
+                                                              : a.observations < b.observations;
+            });
+            spdlog::debug("gallery: {} drops a sub-prototype ({} obs) over the cap {}", p.id, drop->observations,
+                          params_.max_subs);
+            p.subs.erase(drop);
+        }
     }
 
     std::vector<graph::ProfileMatch> InMemoryProfileGallery::rank(
@@ -51,7 +79,12 @@ namespace edge::identity {
         std::vector<graph::ProfileMatch> out;
         if (k == 0 || unit_vec.empty() || unit_vec.size() != dim_) return out;
         out.reserve(profiles_.size());
-        for (const auto& p : profiles_) out.push_back({p.id, dot(unit_vec, p.prototype), p.known});
+        for (const auto& p : profiles_) {
+            float best = -1.0f;   // 하위 벡터 중 최고 점수
+            for (const auto& s : p.subs)
+                if (!s.prototype.empty()) best = std::max(best, dot(unit_vec, s.prototype));
+            out.push_back({p.id, best, p.known});
+        }
         // 점수 내림차순, 동점이면 id (결정적)
         std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
             return a.score != b.score ? a.score > b.score : a.profile_id < b.profile_id;
@@ -97,7 +130,7 @@ namespace edge::identity {
         p.id = std::move(id);
         p.known = false;
         p.first_seen_ns = p.last_seen_ns = ts_ns;
-        accumulate(p, unit_vec);
+        observeInto(p, unit_vec, ts_ns);
         profiles_.push_back(std::move(p));
         const std::string issued = profiles_.back().id;
         evictUnknownIfNeeded();
@@ -110,7 +143,7 @@ namespace edge::identity {
         if (!acceptDim(unit_vec)) return false;
         for (auto& p : profiles_) {
             if (p.id != profile_id) continue;
-            accumulate(p, unit_vec);
+            observeInto(p, unit_vec, ts_ns);
             p.last_seen_ns = std::max(p.last_seen_ns, ts_ns);
             return true;
         }
@@ -135,7 +168,7 @@ namespace edge::identity {
             // 승격/갱신: 관측 이력은 유지하고 등록 벡터를 한 번 더 반영
             p.known = true;
             p.label = label;
-            accumulate(p, unit_vec);
+            observeInto(p, unit_vec, ts_ns);
             if (ts_ns) p.last_seen_ns = std::max(p.last_seen_ns, ts_ns);
             return true;
         }
@@ -144,8 +177,24 @@ namespace edge::identity {
         p.known = true;
         p.label = label;
         p.first_seen_ns = p.last_seen_ns = ts_ns;
-        accumulate(p, unit_vec);
+        observeInto(p, unit_vec, ts_ns);
         profiles_.push_back(std::move(p));
+        return true;
+    }
+
+    bool InMemoryProfileGallery::absorb(const std::string& target_id, const std::string& source_id) {
+        if (target_id == source_id) return false;
+        auto t = std::find_if(profiles_.begin(), profiles_.end(), [&](const Profile& p) { return p.id == target_id; });
+        auto s = std::find_if(profiles_.begin(), profiles_.end(), [&](const Profile& p) { return p.id == source_id; });
+        if (t == profiles_.end() || s == profiles_.end()) return false;
+        for (auto& sub : s->subs) t->subs.push_back(std::move(sub));
+        t->observations += s->observations;
+        t->last_seen_ns = std::max(t->last_seen_ns, s->last_seen_ns);
+        if (s->first_seen_ns && (!t->first_seen_ns || s->first_seen_ns < t->first_seen_ns))
+            t->first_seen_ns = s->first_seen_ns;
+        trimSubs(*t);
+        spdlog::info("gallery: {} absorbed {} -> {} sub-prototype(s)", target_id, source_id, t->subs.size());
+        profiles_.erase(s);   // t 는 이 뒤로 쓰지 않음(erase 가 무효화할 수 있음)
         return true;
     }
 
@@ -170,11 +219,19 @@ namespace edge::identity {
     }
 
     bool InMemoryProfileGallery::restore(Profile p) {
-        if (p.id.empty() || p.sum.empty() || !acceptDim(p.sum)) return false;
+        if (p.id.empty() || p.subs.empty() || p.subs.size() > params_.max_subs) return false;
+        for (const auto& s : p.subs)
+            if (s.sum.empty() || !acceptDim(s.sum)) return false;
         for (const auto& q : profiles_)
             if (q.id == p.id) return false;
-        normalizeInto(p.sum, p.prototype);
-        p.observations = std::max(1, p.observations);
+        int total = 0;
+        for (auto& s : p.subs) {
+            normalizeInto(s.sum, s.prototype);
+            s.observations = std::max(1, s.observations);
+            s.last_matched_ns = 0;
+            total += s.observations;
+        }
+        p.observations = total;
         profiles_.push_back(std::move(p));
         return true;
     }

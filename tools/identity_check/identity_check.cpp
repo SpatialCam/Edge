@@ -17,6 +17,8 @@
 //  12) 설정 파싱: 파일 파이프라인, PLACE_SEAT_TOP_FRAC, REID_OVERLAP_IOA([0, 1) — 1.0 은 무시)·REID_OBSERVE_MARGIN·
 //      REID_MIN_TRACK_SEC(0..60)
 //  13) 갤러리 touch: last_seen 만 갱신(대표 벡터 그대로) → Top-N 축출에서 살아남음, 없는 id 는 false / 클립 기본값 고정
+//  14) 멀티 프로토타입(G): absorb → 하위 벡터 2개, 점수 = 최고 하위 벡터, observe 는 가장 닮은 하위 벡터에만,
+//      상한 초과 시 가장 오래 매칭 안 된 것 버림, 하위 1개뿐이면 v1 로 저장(롤백), 여러 개면 v2 왕복, 깨진 v2 거부
 //   (5 의 fork 실패는 kill/waitpid 로 가지 않고 실패 처리 — kill(-1) 은 같은 사용자 프로세스 전부를 죽인다)
 //
 // 실행: ./identity_check [작업 폴더 기준, 기본 /tmp]   (실패 시 exit 1)
@@ -33,6 +35,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -218,7 +221,7 @@ namespace {
         InMemoryProfileGallery g;
         InMemoryProfileGallery::Profile legacy;
         legacy.id = "unknown-3";
-        legacy.sum = vec(0);
+        legacy.subs.push_back({vec(0), {}, 1, 0});
         CHECK(g.restore(legacy), "restore legacy");
         CHECK(g.upsertKnown("seungjun", "성준", vec(1)), "known");
         g.setLegacyNextUnknown(7);
@@ -526,6 +529,86 @@ namespace {
               cfg.clip.fps, cfg.clip.bitrate_kbps);
     }
 
+    void t14_multiPrototype() {
+        std::printf("[14] multi-prototype profiles (absorb, best-sub rank, nearest-sub observe, cap, v1/v2 file)\n");
+        auto mix = [](float a, int i, float b, int j) {
+            std::vector<float> v(8, 0.0f);
+            v[static_cast<std::size_t>(i)] = a;
+            v[static_cast<std::size_t>(j)] = b;
+            double n = 0;
+            for (float x : v) n += static_cast<double>(x) * x;
+            for (float& x : v) x = static_cast<float>(x / std::sqrt(n));
+            return v;
+        };
+        InMemoryProfileGallery g;
+        const auto black = g.addUnknown(vec(0), 1), green = g.addUnknown(vec(1), 2), other = g.addUnknown(vec(5), 3);
+        CHECK(!g.absorb(black, black) && !g.absorb(black, "unknown-ffffffffffffffff") && g.size() == 3,
+              "absorb rejects the same id and a missing id");
+        CHECK(g.absorb(black, green) && g.size() == 2, "absorb removes the source (size %zu)", g.size());
+        const auto& pb = g.profiles().front();
+        CHECK(pb.id == black && pb.subs.size() == 2 && pb.observations == 2 && pb.last_seen_ns == 2,
+              "target has 2 subs, obs 2, last_seen = later (subs %zu, obs %d, last_seen %llu)", pb.subs.size(),
+              pb.observations, static_cast<unsigned long long>(pb.last_seen_ns));
+        const auto r0 = g.rank(vec(0), 1), r1 = g.rank(vec(1), 1);
+        CHECK(!r0.empty() && !r1.empty() && r0[0].profile_id == black && r1[0].profile_id == black &&
+                  r0[0].score > 0.99f && r1[0].score > 0.99f,
+              "both outfits match the merged profile at full score (%.3f, %.3f) - not an averaged 0.71",
+              r0.empty() ? -1.0 : r0[0].score, r1.empty() ? -1.0 : r1[0].score);
+        // 초록에 가까운 관측 → 초록 하위 벡터에만 반영, 검정 하위 벡터 그대로
+        CHECK(g.observe(black, mix(0.2f, 0, 1.0f, 1), 20), "observe the merged profile");
+        const auto& pb2 = g.profiles().front();
+        CHECK(pb2.subs[0].observations == 1 && pb2.subs[1].observations == 2 && pb2.subs[0].prototype[0] > 0.999f,
+              "only the nearest sub learns (black obs %d, green obs %d)", pb2.subs[0].observations,
+              pb2.subs[1].observations);
+        // 근접 쌍: 남(other 쪽에 가까운 사람)의 질의는 합친 프로필로 끌려가지 않는다
+        const auto rq = g.rank(mix(0.3f, 0, 1.0f, 5), 2);
+        CHECK(rq.size() == 2 && rq[0].profile_id == other, "a query near another person still ranks that person first");
+
+        // v2 왕복 + 하위 1개뿐이면 v1
+        CHECK(identity::saveGallery(path("t14.yaml"), g), "save multi");
+        const std::string y = readAll(path("t14.yaml"));
+        CHECK(y.find("version: 2") != std::string::npos && y.find("subs:") != std::string::npos,
+              "a profile with 2 subs is saved as v2");
+        InMemoryProfileGallery r;
+        const auto lr = identity::loadGallery(path("t14.yaml"), r);
+        const auto rr = r.rank(vec(1), 1);
+        CHECK(lr.ok && r.size() == 2 && r.profiles().front().subs.size() == 2 && !rr.empty() && rr[0].profile_id == black &&
+                  std::fabs(rr[0].score - g.rank(vec(1), 1)[0].score) < 1e-5f,
+              "v2 round trip keeps subs and scores (%s)", lr.error.c_str());
+        InMemoryProfileGallery single;
+        single.addUnknown(vec(2), 1);
+        CHECK(identity::saveGallery(path("t14s.yaml"), single) &&
+                  readAll(path("t14s.yaml")).find("version: 1") != std::string::npos &&
+                  readAll(path("t14s.yaml")).find("subs:") == std::string::npos,
+              "single-sub galleries stay v1 (old edges can still read them)");
+
+        // 상한: max_subs 3, 4개 합침 → 3개, 가장 오래 매칭 안 된 것이 빠짐
+        InMemoryProfileGallery::Params cp;
+        cp.max_subs = 3;
+        InMemoryProfileGallery c(cp);
+        const auto t = c.addUnknown(vec(0), 100);
+        std::vector<std::string> src;
+        for (int i = 1; i <= 3; ++i) src.push_back(c.addUnknown(vec(i), static_cast<std::uint64_t>(10 * i)));
+        for (const auto& id : src) c.absorb(t, id);
+        const auto& pc = c.profiles().front();
+        bool dropped_oldest = true;
+        for (const auto& sub : pc.subs) if (sub.prototype[1] > 0.5f) dropped_oldest = false;   // vec(1) 이 ts 10 (가장 오래)
+        CHECK(c.size() == 1 && pc.subs.size() == 3 && dropped_oldest, "cap 3: %zu subs, least recently matched dropped %d",
+              pc.subs.size(), dropped_oldest);
+
+        // 깨진 v2: subs 없음 / 상한 초과 → 전부 거부
+        const std::string head = "%YAML:1.0\n---\nformat: spatialcam-gallery\nversion: 2\ndim: 8\nnext_unknown: 0\nprofiles:\n";
+        writeRaw(path("t14bad.yaml"), head + "   - { id: a, known: 0, label: \"\" }\n");
+        InMemoryProfileGallery b1;
+        CHECK(!identity::loadGallery(path("t14bad.yaml"), b1).ok && b1.size() == 0, "v2 profile without subs is rejected");
+        std::string many = head + "   - { id: a, known: 0, label: \"\", subs: [";
+        for (int i = 0; i < 9; ++i) many += std::string(i ? ", " : "") + "{ observations: 1, sum: [ 1., 0., 0., 0., 0., 0., 0., 0. ] }";
+        writeRaw(path("t14bad2.yaml"), many + "] }\n");
+        InMemoryProfileGallery b2;
+        const auto l2 = identity::loadGallery(path("t14bad2.yaml"), b2);
+        CHECK(!l2.ok && b2.size() == 0, "9 subs (> max 8) is rejected (%s)", l2.error.c_str());
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -554,6 +637,7 @@ int main(int argc, char** argv) {
     t11_generatorFailures();
     t12_filePipeline();
     t13_touchAndDefaults();
+    t14_multiPrototype();
 
     std::printf("\nidentity_check: %d passed, %d failed\n", g_pass, g_fail);
     // 성공이면 작업 폴더 정리 (실패면 남겨 조사). 셸 없이 지운다 — system() 반환값 무시 경고·경로 따옴표 문제 없음.

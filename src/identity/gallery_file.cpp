@@ -14,7 +14,11 @@
 namespace edge::identity {
     namespace {
         constexpr const char* kFormat = "spatialcam-gallery";
-        constexpr int kVersion = 1;
+        // v1: 프로필마다 sum 하나. v2: 프로필마다 subs: [ {observations, sum}, ... ] (멀티 프로토타입).
+        // 저장은 하위 벡터가 2개 이상인 프로필이 있을 때만 v2 — 아니면 v1 그대로 써서 예전 엣지로 롤백해도 읽힌다.
+        // (예전 엣지는 v2 를 "unsupported version" 으로 거부하고 빈 갤러리로 돌되 저장하지 않는다 → 파일은 안 덮어씀.)
+        constexpr int kVersionSingle = 1;
+        constexpr int kVersionMulti = 2;
 
         bool fileExists(const std::string& path) {
             if (FILE* f = std::fopen(path.c_str(), "rb")) {
@@ -61,8 +65,9 @@ namespace edge::identity {
                 r.error = "not a spatialcam gallery file";
                 return r;
             }
-            if (static_cast<int>(fs["version"]) != kVersion) {
-                r.error = "unsupported version " + std::to_string(static_cast<int>(fs["version"]));
+            const int version = static_cast<int>(fs["version"]);
+            if (version != kVersionSingle && version != kVersionMulti) {
+                r.error = "unsupported version " + std::to_string(version);
                 return r;
             }
             const int dim = static_cast<int>(fs["dim"]);
@@ -79,8 +84,24 @@ namespace edge::identity {
                 p.id = static_cast<std::string>(n["id"]);
                 p.known = static_cast<int>(n["known"]) != 0;
                 p.label = static_cast<std::string>(n["label"]);
-                p.observations = static_cast<int>(n["observations"]);
-                n["sum"] >> p.sum;
+                if (version == kVersionSingle) {
+                    InMemoryProfileGallery::Sub sub;
+                    sub.observations = static_cast<int>(n["observations"]);
+                    n["sum"] >> sub.sum;
+                    p.subs.push_back(std::move(sub));
+                } else {
+                    const cv::FileNode subs = n["subs"];
+                    if (!subs.isSeq() || subs.empty()) {
+                        r.error = "profile '" + p.id + "' has no subs list";
+                        return r;
+                    }
+                    for (const auto& sn : subs) {
+                        InMemoryProfileGallery::Sub sub;
+                        sub.observations = static_cast<int>(sn["observations"]);
+                        sn["sum"] >> sub.sum;
+                        p.subs.push_back(std::move(sub));
+                    }
+                }
                 if (p.id.empty()) {
                     r.error = "profile with empty id";
                     return r;
@@ -89,11 +110,17 @@ namespace edge::identity {
                     r.error = "duplicate id '" + p.id + "'";
                     return r;
                 }
-                if (dim <= 0 || static_cast<int>(p.sum.size()) != dim) {
-                    r.error = "profile '" + p.id + "' has " + std::to_string(p.sum.size()) +
-                              " values, expected dim " + std::to_string(dim);
+                if (p.subs.size() > gallery.params().max_subs) {
+                    r.error = "profile '" + p.id + "' has " + std::to_string(p.subs.size()) + " subs, max " +
+                              std::to_string(gallery.params().max_subs);
                     return r;
                 }
+                for (const auto& sub : p.subs)
+                    if (dim <= 0 || static_cast<int>(sub.sum.size()) != dim) {
+                        r.error = "profile '" + p.id + "' has " + std::to_string(sub.sum.size()) +
+                                  " values, expected dim " + std::to_string(dim);
+                        return r;
+                    }
                 staged.push_back(std::move(p));
             }
         } catch (const std::exception& e) {   // cv::Exception 포함 (깨진 YAML 등)
@@ -132,8 +159,10 @@ namespace edge::identity {
                 if (error) *error = "cannot open " + tmp + " for writing";
                 return false;
             }
+            const bool multi = std::any_of(gallery.profiles().begin(), gallery.profiles().end(),
+                                           [](const auto& p) { return p.subs.size() > 1; });
             fs << "format" << kFormat;
-            fs << "version" << kVersion;
+            fs << "version" << (multi ? kVersionMulti : kVersionSingle);
             fs << "dim" << static_cast<int>(gallery.dim());
             fs << "next_unknown" << gallery.legacyNextUnknown();   // 예전 카운터 보존 (롤백 안전)
             fs << "profiles" << "[";
@@ -142,8 +171,19 @@ namespace edge::identity {
                 fs << "id" << p.id;
                 fs << "known" << (p.known ? 1 : 0);
                 fs << "label" << p.label;
-                fs << "observations" << p.observations;
-                fs << "sum" << p.sum;
+                if (!multi) {
+                    fs << "observations" << (p.subs.empty() ? 0 : p.subs.front().observations);
+                    fs << "sum" << (p.subs.empty() ? std::vector<float>{} : p.subs.front().sum);
+                } else {
+                    fs << "subs" << "[";
+                    for (const auto& sub : p.subs) {
+                        fs << "{";
+                        fs << "observations" << sub.observations;
+                        fs << "sum" << sub.sum;
+                        fs << "}";
+                    }
+                    fs << "]";
+                }
                 fs << "}";
             }
             fs << "]";
