@@ -22,7 +22,10 @@ namespace edge::identity {
      *    서버 출처 프로필만 지운다(sweep). 다시 온 프로필은 쌓아 둔 하위 벡터를 그대로 유지하고, 화면 안 트랙도 그대로다
      *    (먼저 다 지우면 등록된 사람이 새 unknown 이 되고 로컬 누적이 사라진다 — 리뷰 G2-2). 로컬 unknown·파일 편집 Known 은 둔다.
      *  - camera 가 저장된 값과 다르면(갤러리 파일을 다른 카메라로 옮김) 그 카메라의 서버 프로필은 바로 지운다(호출자가 since=0).
-     *  - 거부(아무것도 안 바꿈): camera_id 빈 batch, reset 이 아닌데 version 이 저장값보다 작음.
+     *  - reset 이 끝날 때까지(마지막 페이지 전) version 은 저장하지 않는다: 그 사이 종료·크래시하면 다음 실행이 옛 version 으로
+     *    물어 reset 을 다시 받는다(진행 상태 SyncApplyState 는 메모리에만 있으므로 — 리뷰 G5-1).
+     *  - 거부(아무것도 안 바꿈): camera_id 빈 batch, reset 진행 중이 아닌데 version 이 저장값보다 작음(resync=true →
+     *    호출자가 agent.requestResync()).
      *  - merged_from 은 로컬 unknown(Known 아님, 서버 출처 아님)만 채택·흡수한다(proto: "엣지 로컬 Unknown id").
      * 호출 순서 계약: 결과의 remaps 를 먼저(graph.remapProfile), removed 를 나중에(graph.forgetProfile) 적용.
      * 결과의 remaps/removed 는 호출자가 graph 에 그대로 넘긴다(remapProfile / forgetProfile). changed 면 바로 저장
@@ -56,6 +59,7 @@ namespace edge::identity {
         std::vector<std::string> removed;                          // 지운 id → graph.forgetProfile
         int upserts = 0, created_from_embedding = 0, unmatched = 0, ignored_merged = 0;
         bool rejected = false;  // camera 없음 / version 역행 → 적용 안 함
+        bool resync = false;    // 역행: since=0 부터 다시 받아야 함
         bool changed = false;   // 갤러리 또는 sync version 이 바뀜 → 바로 저장
     };
 

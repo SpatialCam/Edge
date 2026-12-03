@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -28,6 +29,8 @@ namespace edge::transmit {
         };
         virtual ~IProfileChangesSource() = default;
         virtual Page fetch(const std::string& camera_id, std::int64_t since_version, int max_changes) = 0;
+        // 진행 중인 fetch 를 끊는다(다른 스레드에서, 종료용). 끊긴 fetch 는 실패 status 로 돌아온다. 기본: 아무것도 안 함.
+        virtual void cancel() {}
     };
 
     /**
@@ -41,6 +44,9 @@ namespace edge::transmit {
      *   UNAUTHENTICATED = 자격 증명(60 s), UNIMPLEMENTED = 서버 미구현(300 s, 첫 1회만 warn — 보관 중 프로필로 계속 동작),
      *   그 외 = 60 s warn.
      * - 시작 since = 갤러리에 저장된 version. 저장된 camera 가 지금 camera 와 다르면 0(다른 카메라의 갤러리 파일).
+     * - since=0 응답은 서버 전체 목록이므로 그 순서의 첫 페이지를 reset 으로 표시한다(적용 쪽이 안 온 서버 프로필을 정리).
+     * - requestResync(): 적용 쪽이 batch 를 거부했을 때 — 받은함을 비우고 since=0 부터 다시(전체 목록 = reset).
+     * - 받은함에 넣으면 on_queued 를 부른다(lock 밖, agent 스레드) — 입력이 끊겨 프레임이 없어도 orchestrator 를 깨우게.
      */
     class ProfileSyncAgent {
     public:
@@ -64,6 +70,9 @@ namespace edge::transmit {
 
         void start();
         void stop();
+        // 받은함에 페이지를 넣은 뒤 부를 함수(입력 끊김 중에도 적용되게 orchestrator 깨우기). 그 대상보다 먼저 stop() 할 것.
+        void setOnQueued(std::function<void()> f);
+        void requestResync();
         // 받은 페이지를 순서대로 꺼낸다(orchestrator 스레드). 비었으면 빈 벡터 — 원자 플래그로 싸게 확인.
         std::vector<identity::SyncBatch> drain();
         std::int64_t sinceVersion() const { return since_.load(); }
@@ -77,6 +86,8 @@ namespace edge::transmit {
         std::unique_ptr<IProfileChangesSource> src_;
         std::atomic<std::int64_t> since_{0};
         std::atomic<bool> has_inbox_{false};
+        bool resync_ = false;          // m_ 아래
+        std::function<void()> on_queued_;   // m_ 아래
         mutable std::mutex m_;
         std::condition_variable cv_;
         bool stop_ = false;

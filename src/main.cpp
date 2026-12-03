@@ -544,26 +544,42 @@ int main() {
     std::unique_ptr<transmit::ProfileSyncAgent> profile_sync;
     identity::SyncApplyState sync_state;
     constexpr std::size_t kReIdDim = 512;   // OSNet x1_0 출력 — 빈 갤러리에서 서버 임베딩 후퇴 경로가 받을 차원
+    bool sync_save_pending = false;   // 저장 실패 → 다음 drain 에서 다시(변경이 없어도)
     auto apply_profile_sync = [&]() {
         if (!profile_sync) return;
-        for (const auto& batch : profile_sync->drain()) {
+        const auto batches = profile_sync->drain();
+        if (batches.empty() && !sync_save_pending) return;
+        bool changed = sync_save_pending;
+        int upserts = 0, unmatched = 0;
+        std::size_t remaps = 0, removed = 0;
+        for (const auto& batch : batches) {
             const auto r = identity::applyProfileChanges(gallery, batch, sync_state, kReIdDim);
+            if (r.resync) {   // 역행: 남은 페이지는 어긋난 since 기준 → 버리고 since=0(전체 목록)부터
+                profile_sync->requestResync();
+                break;
+            }
             for (const auto& rm : r.remaps) stgraph.remapProfile(rm.first, rm.second, true);   // remaps 먼저
             for (const auto& id : r.removed) stgraph.forgetProfile(id);                       // removed 나중
-            if (r.changed && gallery_save_enabled) {
-                std::string err;
-                const auto t0 = std::chrono::steady_clock::now();
-                const bool ok = identity::saveGallery(cfg.reid_gallery_file, gallery, &err);
-                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                if (ok)
-                    spdlog::info("profile sync: applied version {} (upserts={} remaps={} removed={} unmatched={}) -> "
-                                 "gallery saved in {:.1f} ms{}", batch.version, r.upserts, r.remaps.size(), r.removed.size(),
-                                 r.unmatched, ms, err.empty() ? "" : " (dir fsync failed: " + err + ")");
-                else
-                    spdlog::error("profile sync: gallery save failed ({}) -> removed profiles may come back after a "
-                                  "restart; will retry on the next change", err);
-            }
+            changed = changed || r.changed;
+            upserts += r.upserts;
+            unmatched += r.unmatched;
+            remaps += r.remaps.size();
+            removed += r.removed.size();
         }
+        if (!changed || !gallery_save_enabled) return;
+        // 페이지 여러 개(reset)도 저장은 drain 1회에 한 번(fsync+rename 은 수 ms~)
+        std::string err;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = identity::saveGallery(cfg.reid_gallery_file, gallery, &err);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        sync_save_pending = !ok;
+        if (ok)
+            spdlog::info("profile sync: applied {} page(s) -> version {} (upserts={} remaps={} removed={} unmatched={}), "
+                         "gallery saved in {:.1f} ms{}", batches.size(), gallery.syncVersion(), upserts, remaps, removed,
+                         unmatched, ms, err.empty() ? "" : " (dir fsync failed: " + err + ")");
+        else
+            spdlog::error("profile sync: gallery save failed ({}) -> removed profiles may come back after a restart; "
+                          "retrying with the next frame", err);
     };
 #ifdef USE_GRPC
     const auto& xt = cfg.transmit_tuning;
@@ -795,6 +811,18 @@ int main() {
     common::BoundedQueue<DepthResult> depth_q(
         2,
         common::BoundedQueue<DepthResult>::DropPolicy::DropOldest);
+    // 동기화 페이지가 오면 orchestrator 를 깨운다 — 입력이 끊겨 프레임이 없어도 삭제가 미뤄지지 않게(리뷰 G5-3).
+    // 드물다(서버 변경 때만). 이 guard 는 depth_q 보다 뒤에 선언 → 먼저 소멸해 콜백을 끊는다(어떤 반환 경로든).
+    struct SyncWakeGuard {
+        transmit::ProfileSyncAgent* a;
+        ~SyncWakeGuard() { if (a) a->stop(); }   // join 까지 → 복사해 둔 콜백도 끝난 뒤(정상 경로는 이미 stop)
+    } sync_wake_guard{profile_sync.get()};
+    if (profile_sync)
+        profile_sync->setOnQueued([&depth_q] {
+            DepthResult wake;
+            wake.wake_only = true;
+            depth_q.push(std::move(wake));
+        });
 
     // detection_queue: inference -> display
     common::BoundedQueue<inference::InferenceOutput> detection_queue(

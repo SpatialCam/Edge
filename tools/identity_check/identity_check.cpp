@@ -754,6 +754,7 @@ namespace {
             mb.changes = {};
             const auto p1 = identity::applyProfileChanges(m, mb, ms, 8);
             CHECK(m.has("p-a") && m.has("p-c") && p1.removed.empty(), "reset page 1: nothing removed yet");
+            CHECK(m.syncVersion() == 4, "reset page 1: stored version stays 4 until the last page (crash-safe)");
             mb.reset = false;
             mb.has_more = false;
             mb.version = 2;
@@ -763,6 +764,7 @@ namespace {
             for (const auto& pr : m.profiles()) if (pr.id == "p-a") subs = pr.subs.size();
             CHECK(m.has("p-a") && subs == 2 && !m.has("p-c") && p2.removed == std::vector<std::string>{"p-c"},
                   "last page: p-a kept with its 2 subs, only p-c (not re-sent) removed");
+            CHECK(m.syncVersion() == 2, "last page stores the reset's version");
         }
         {   // 거부: camera 없음 / reset 아닌 version 역행. 변화 없는 재수신은 저장 안 함
             SyncBatch vb;
@@ -774,7 +776,7 @@ namespace {
             vb.camera_id = "cam-2";
             vb.version = g.syncVersion();
             const auto r_same = identity::applyProfileChanges(g, vb, st, 8);
-            CHECK(r_old.rejected && r_cam.rejected && !r_same.changed && !r_same.rejected,
+            CHECK(r_old.rejected && r_old.resync && r_cam.rejected && !r_cam.resync && !r_same.changed && !r_same.rejected,
                   "older version and empty camera are rejected; a no-change replay does not ask to save");
         }
         {   // merged_from 에 로컬 unknown 이 아닌 것(서버 프로필·파일 편집 Known)은 흡수하지 않음

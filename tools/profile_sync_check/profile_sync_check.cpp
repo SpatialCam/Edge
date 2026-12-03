@@ -10,7 +10,9 @@
 
 #include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <deque>
 #include <mutex>
@@ -154,6 +156,58 @@ int main() {
         const auto t0 = Clock::now();
         a.stop();
         CHECK(ms(t0, Clock::now()) < 200, "stop returns at once (%.0f ms)", ms(t0, Clock::now()));
+    }
+    std::printf("[g] since=0 marks reset; resync; wake callback; cancel on stop\n");
+    {
+        auto src = std::make_unique<FakeSource>();
+        auto* s = src.get();
+        s->script = {ok(4, 1, true), ok(6, 0, false), ok(7, 1, false)};
+        transmit::ProfileSyncAgent a(fast(0), std::move(src));
+        std::atomic<int> wakes{0};
+        a.setOnQueued([&] { ++wakes; });
+        a.start();
+        CHECK(waitUntil([&] { return a.sinceVersion() == 6; }, 1000ms), "since 6");
+        auto got = a.drain();
+        CHECK(got.size() == 2 && got[0].reset && !got[1].reset && got[1].changes.empty() && !got[1].has_more,
+              "since=0 first page marked reset; the empty last page of the sequence is still queued (%zu)", got.size());
+        CHECK(wakes.load() == 2, "wake callback per queued page (%d)", wakes.load());
+        CHECK(waitUntil([&] { return a.sinceVersion() == 7; }, 1000ms), "since 7");
+        a.requestResync();
+        CHECK(a.drain().empty(), "resync empties the inbox");
+        CHECK(waitUntil([&] { std::lock_guard<std::mutex> lk(s->m); return s->since_seen.back() == 0; }, 300ms),
+              "resync asks since=0 at once");
+        auto again = a.drain();
+        CHECK(waitUntil([&] { auto d = a.drain(); again.insert(again.end(), d.begin(), d.end()); return !again.empty(); },
+                        500ms) && again[0].reset, "the resync answer is a reset");
+        a.stop();
+    }
+    {
+        struct Blocking : transmit::IProfileChangesSource {
+            std::mutex m;
+            std::condition_variable cv;
+            bool cancelled = false, entered = false;
+            Page fetch(const std::string&, std::int64_t, int) override {
+                std::unique_lock<std::mutex> lk(m);
+                entered = true;
+                cv.wait_for(lk, 5s, [&] { return cancelled; });
+                Page p;
+                p.status = 1;   // CANCELLED
+                return p;
+            }
+            void cancel() override {
+                std::lock_guard<std::mutex> lk(m);
+                cancelled = true;
+                cv.notify_all();
+            }
+        };
+        auto src = std::make_unique<Blocking>();
+        auto* b = src.get();
+        transmit::ProfileSyncAgent a(fast(), std::move(src));
+        a.start();
+        waitUntil([&] { std::lock_guard<std::mutex> lk(b->m); return b->entered; }, 500ms);
+        const auto t0 = Clock::now();
+        a.stop();
+        CHECK(ms(t0, Clock::now()) < 300, "stop cancels an in-flight fetch (%.0f ms)", ms(t0, Clock::now()));
     }
     std::printf("[f] drain -> apply to the gallery\n");
     {

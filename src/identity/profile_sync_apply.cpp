@@ -89,10 +89,12 @@ namespace edge::identity {
             return r;
         }
         const bool camera_moved = !g.syncCamera().empty() && g.syncCamera() != batch.camera_id;
-        if (!batch.reset && !camera_moved && batch.version < g.syncVersion()) {
-            spdlog::error("profile sync: version {} is older than the stored {} without reset -> not applied",
+        if (!batch.reset && !st.in_reset && !camera_moved && batch.version < g.syncVersion()) {
+            spdlog::error("profile sync: version {} is older than the stored {} without reset -> not applied, resync",
                           batch.version, g.syncVersion());
             r.rejected = true;
+            r.resync = true;
+            st = {};
             return r;
         }
         std::vector<std::string> server_ids;
@@ -131,7 +133,13 @@ namespace edge::identity {
                 }
             st = {};
         }
-        if (batch.version != g.syncVersion() || batch.camera_id != g.syncCamera()) {
+        // reset 진행 중에는 version 을 저장하지 않는다(위 주석). camera 는 바로(camera_moved 정리가 끝났으므로).
+        if (st.in_reset) {
+            if (batch.camera_id != g.syncCamera()) {
+                g.setSync(camera_moved ? 0 : g.syncVersion(), batch.camera_id);
+                r.changed = true;
+            }
+        } else if (batch.version != g.syncVersion() || batch.camera_id != g.syncCamera()) {
             g.setSync(batch.version, batch.camera_id);
             r.changed = true;
         }

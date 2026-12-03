@@ -25,6 +25,7 @@ namespace edge::transmit {
         explicit GrpcProfileChangesSource(Params p);
         ~GrpcProfileChangesSource() override;
         Page fetch(const std::string& camera_id, std::int64_t since_version, int max_changes) override;
+        void cancel() override;   // 진행 중 RPC TryCancel + 이후 fetch 는 바로 CANCELLED
 
     private:
         struct Impl;
