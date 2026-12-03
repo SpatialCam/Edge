@@ -101,14 +101,17 @@ namespace edge::clip {
 
         std::string payload, ext;
         ClipMeta m;
+        bool verify_failed = false;
         if (mp4) {
             // 구조 검사(샘플 위치·NAL 길이 사슬) — 어긋나면 디코더가 프레임을 잃는다(12-03 fMP4 결함). 검사 비용은
-            // 샘플 수에 비례(클립 1개 ≈ 300 샘플). 틀려도 보낸다(있는 것을 전달) — 대신 error 로 드러낸다.
+            // 샘플 수에 비례(클립 1개 ≈ 300 샘플). 틀려도 보낸다(있는 것을 전달) — 대신 error 와 통계
+            // (verify_failed, 주기 요약 줄)로 드러낸다: error 한 줄은 긴 로그에 묻히기 쉽다.
             std::string why;
-            const auto n = verifyMp4Samples(*mp4, &why);
-            if (!n || *n != c.packets.size())
+            const auto chk = verifyMp4Samples(*mp4, &why);
+            verify_failed = !chk || chk->samples != c.packets.size();
+            if (verify_failed)
                 spdlog::error("clip: {} mp4 structure check failed ({}; samples {} of {} packets)", c.req.event_id,
-                              n ? "count mismatch" : why, n ? *n : 0, c.packets.size());
+                              chk ? "count mismatch" : why, chk ? chk->samples : 0, c.packets.size());
             payload = std::move(*mp4);
             ext = ".mp4";
             m.content_type = "video/mp4";
@@ -139,6 +142,7 @@ namespace edge::clip {
             std::lock_guard<std::mutex> sl(sm_);
             ++st_.packaged;
             ++(mp4 ? st_.mp4 : st_.raw_fallback);
+            if (verify_failed) ++st_.verify_failed;
             switch (r) {
             case ClipSpool::PutResult::Disk:    ++st_.spooled_disk; break;
             case ClipSpool::PutResult::Memory:  ++st_.spooled_memory; break;

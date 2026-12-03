@@ -216,6 +216,16 @@ add_executable(clip_check
 target_include_directories(clip_check PRIVATE include ${GST_INCLUDE_DIRS} ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(clip_check PRIVATE ${GST_LIBRARIES} ${OpenCV_LIBS} spdlog::spdlog pthread)
 
+# 클립 mux 자가 검증(자동): videotestsrc → x264enc 로 만든 진짜 H.264 패킷 → muxMp4 → verifyMp4Samples,
+# 손상시킨 파일 거부, 임시 디렉터리 권한·부모 검사. 카메라·모델·CUDA·서버·.env 불필요
+# (gst-plugins-base videotestsrc + -ugly x264enc + -good mp4mux + -bad h264parse 필요 — edge_capture 와 같음).
+add_executable(clip_mux_check
+    tools/clip_mux_check/clip_mux_check.cpp
+    src/clip/fmp4_muxer.cpp
+)
+target_include_directories(clip_mux_check PRIVATE include ${GST_INCLUDE_DIRS})
+target_link_libraries(clip_mux_check PRIVATE ${GST_LIBRARIES} spdlog::spdlog pthread)
+
 # MJPEG 프레임 가드 자가 검증: JPEG 파일 주입(깨진/1080p/720p) → FrameGrabber → drop 개수. 카메라·Jetson 불필요
 # (HW 디코더 대신 jpegdec). gst-plugins-good(multifilesrc, jpegdec) + -bad(jpegparse) 필요.
 add_executable(mjpeg_guard_check

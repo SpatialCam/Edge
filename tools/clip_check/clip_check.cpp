@@ -58,7 +58,8 @@ int main(int argc, char** argv) {
             spdlog::error("FAIL {}: {}", argv[2], f ? why : std::string("cannot read"));
             return 1;
         }
-        spdlog::info("ok {}: {} bytes, {} samples, NAL chains ok", argv[2], bytes.size(), *n);
+        spdlog::info("ok {}: {} bytes, {} samples, duration {:.3f} s, NAL chains ok", argv[2], bytes.size(),
+                     n->samples, n->duration_sec);
         return 0;
     }
     common::load_dotenv();
@@ -120,12 +121,13 @@ int main(int argc, char** argv) {
     writeFile(out + ".mp4", *mp4);
     std::string why;
     const auto n = clip::verifyMp4Samples(*mp4, &why);
-    if (!n || *n != c.packets.size()) {
+    if (!n || n->samples != c.packets.size()) {
         spdlog::error("FAIL {}.mp4 structure: {} (samples {} / packets {})", out, n ? "sample count differs" : why,
-                      n ? *n : 0, c.packets.size());
+                      n ? n->samples : 0, c.packets.size());
         return 1;
     }
-    spdlog::info("wrote {}.mp4 ({} bytes, mux {:.1f} ms, {} samples = packets, NAL chains ok) and {}.h264 — "
-                 "open the .mp4 in a browser", out, mp4->size(), mux_ms, *n, out);
+    spdlog::info("wrote {}.mp4 ({} bytes, mux {:.1f} ms, {} samples = packets, duration {:.3f} s, NAL chains ok) "
+                 "and {}.h264 — open the .mp4 in a browser", out, mp4->size(), mux_ms, n->samples, n->duration_sec,
+                 out);
     return 0;
 }

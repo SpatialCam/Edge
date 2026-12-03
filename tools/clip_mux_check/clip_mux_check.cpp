@@ -1,0 +1,440 @@
+// 클립 mux 자가 검증 (자동) — 카메라·모델·CUDA·서버·.env 불필요. GStreamer 만 쓴다(videotestsrc, x264enc,
+// h264parse, mp4mux). clip_check 는 카메라가 있어야 돌고 사람이 결과를 봐야 해서, mux·검사 코드의 회귀를 따로 잡는다.
+//
+// 검증 항목:
+//   1) 패킷 준비: videotestsrc → x264enc(byte-stream, AU 단위) 90 프레임 = 3 s, 첫 패킷 키프레임
+//   2) muxMp4 성공, verifyMp4Samples: 샘플 수 = 패킷 수, 길이 3.0 s ± 1 프레임
+//   3) 배치: ftyp 로 시작, moov 가 mdat 앞, moof 없음 (faststart — 12-03 fMP4 결함의 반대 조건)
+//   4) 임시 디렉터리 $TMPDIR/spatialcam-mux-<euid>: mode 0700, mux 뒤 비어 있음
+//   5) 손상 거부(좋은 파일의 복사본마다 한 곳만): stsz 항목 +1 / chunk offset +4 / mdat 중간에서 잘림 /
+//      끝에 moof 추가 / 첫 샘플의 IDR(NAL 5)을 non-IDR(1)로. + moov 를 largesize(16바이트 머리)로 바꾼 파일은 통과
+//   6) 키프레임으로 시작하지 않는 패킷·빈 입력은 거부, H.264 가 아닌 입력은 5 s 기한을 다 쓰지 않고 실패
+//   7) 임시 디렉터리의 부모(TOCTOU): 0777(sticky 없음) → 부모를 이유로 실패하고 아무것도 만들지 않음,
+//      1777(sticky) → 성공, 부모가 없음 → 실패
+//
+// TMPDIR 은 시험 동안 mkdtemp 로 만든 디렉터리(0700, 내 소유)로 돌린다 → /tmp 를 건드리지 않고, 같은 기기에서 도는
+// edge_capture 의 임시 파일과 섞이지 않는다. 끝나면 지우고 TMPDIR 을 되돌린다.
+//
+// 실행: ./clip_mux_check   (실패 시 exit 1)
+
+#include "clip/fmp4_muxer.hpp"
+
+#include <gst/gst.h>
+#include <gst/app/gstappsink.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+using namespace edge;
+
+namespace {
+
+    int g_pass = 0, g_fail = 0;
+
+#define CHECK(cond, ...)                                                        \
+    do {                                                                        \
+        if (cond) { ++g_pass; }                                                 \
+        else {                                                                  \
+            ++g_fail;                                                           \
+            std::printf("  FAIL %s:%d: %s — ", __FILE__, __LINE__, #cond);      \
+            std::printf(__VA_ARGS__);                                           \
+            std::printf("\n");                                                  \
+        }                                                                       \
+    } while (0)
+
+    constexpr int kFrames = 90;
+    constexpr int kFps = 30;
+
+    std::vector<clip::PacketPtr> g_packets;
+    std::string g_good;   // 정상 MP4 — 손상 시험은 이것의 복사본을 고친다
+
+    bool contains(const std::string& s, const std::string& needle) { return s.find(needle) != std::string::npos; }
+
+    std::uint32_t rd32(const std::string& b, std::size_t o) {
+        return (std::uint32_t(std::uint8_t(b[o])) << 24) | (std::uint32_t(std::uint8_t(b[o + 1])) << 16) |
+               (std::uint32_t(std::uint8_t(b[o + 2])) << 8) | std::uint32_t(std::uint8_t(b[o + 3]));
+    }
+    void wr32(std::string& b, std::size_t o, std::uint32_t v) {
+        b[o] = char(v >> 24); b[o + 1] = char(v >> 16); b[o + 2] = char(v >> 8); b[o + 3] = char(v);
+    }
+    std::string be32(std::uint32_t v) {
+        std::string s(4, '\0');
+        wr32(s, 0, v);
+        return s;
+    }
+
+    std::string muxDir() {
+        const char* t = std::getenv("TMPDIR");
+        return std::string((t && *t) ? t : "/tmp") + "/spatialcam-mux-" + std::to_string(::geteuid());
+    }
+    // 디렉터리 항목 수(. 과 .. 제외). 열 수 없으면 -1.
+    int countEntries(const std::string& dir) {
+        DIR* d = ::opendir(dir.c_str());
+        if (!d) return -1;
+        int n = 0;
+        while (const dirent* e = ::readdir(d))
+            if (std::strcmp(e->d_name, ".") != 0 && std::strcmp(e->d_name, "..") != 0) ++n;
+        ::closedir(d);
+        return n;
+    }
+    // 권한 비트(sticky 포함). 없으면 -1.
+    int modeOf(const std::string& p) {
+        struct stat st{};
+        if (::lstat(p.c_str(), &st) != 0) return -1;
+        return S_ISDIR(st.st_mode) ? int(st.st_mode & 07777) : -1;
+    }
+
+    // ---- 진짜 H.264 패킷 (카메라 없이) ----
+    // tune=zerolatency 는 sliced-threads 라 프레임 1장이 slice NAL 여러 개일 수 있다(아래 non-IDR 시험이 전부 바꾸는 이유).
+    bool makePackets(std::vector<clip::PacketPtr>& out, std::string& why) {
+        const std::string desc =
+            "videotestsrc num-buffers=" + std::to_string(kFrames) + " is-live=false "
+            "! video/x-raw,width=320,height=240,framerate=" + std::to_string(kFps) + "/1 "
+            "! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=30 bframes=0 "
+            "! video/x-h264,stream-format=byte-stream,alignment=au "
+            "! appsink name=sink sync=false";
+        GError* err = nullptr;
+        GstElement* pipe = gst_parse_launch(desc.c_str(), &err);
+        if (err || !pipe) {
+            why = std::string("parse: ") + (err ? err->message : "unknown");
+            if (err) g_error_free(err);
+            if (pipe) gst_object_unref(pipe);
+            return false;
+        }
+        GstElement* sink = gst_bin_get_by_name(GST_BIN(pipe), "sink");
+        gst_element_set_state(pipe, GST_STATE_PLAYING);
+
+        const std::uint64_t frame_ns = 1'000'000'000ULL / kFps;
+        for (;;) {
+            GstSample* s = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), 5 * GST_SECOND);
+            if (!s) break;   // EOS 또는 오류 — 아래에서 구분
+            GstBuffer* b = gst_sample_get_buffer(s);
+            GstMapInfo m;
+            if (b && gst_buffer_map(b, &m, GST_MAP_READ)) {
+                auto p = std::make_shared<capture::EncodedPacket>();
+                p->data.assign(m.data, m.data + m.size);
+                // PTS 를 그대로 steady 시각으로 쓴다(+1 s: 0 이 아닌 기준에서 시작해도 mux 가 0 부터 다시 매기는지).
+                const std::uint64_t pts = GST_BUFFER_PTS_IS_VALID(b) ? GST_BUFFER_PTS(b) : out.size() * frame_ns;
+                p->pts_steady_ns = pts + 1'000'000'000ULL;
+                p->duration_ns = GST_BUFFER_DURATION_IS_VALID(b) ? GST_BUFFER_DURATION(b) : 0;
+                p->keyframe = !GST_BUFFER_FLAG_IS_SET(b, GST_BUFFER_FLAG_DELTA_UNIT);
+                gst_buffer_unmap(b, &m);
+                out.push_back(std::move(p));
+            }
+            gst_sample_unref(s);
+        }
+        const bool eos = gst_app_sink_is_eos(GST_APP_SINK(sink));
+        if (!eos) {
+            why = "encoder pipeline did not reach EOS";
+            if (GstBus* bus = gst_element_get_bus(pipe)) {
+                if (GstMessage* msg = gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR)) {
+                    GError* e = nullptr;
+                    gst_message_parse_error(msg, &e, nullptr);
+                    if (e) { why += std::string(": ") + e->message; g_error_free(e); }
+                    gst_message_unref(msg);
+                }
+                gst_object_unref(bus);
+            }
+        }
+        gst_element_set_state(pipe, GST_STATE_NULL);
+        gst_object_unref(sink);
+        gst_object_unref(pipe);
+        return eos;
+    }
+
+    // ---- MP4 읽기 (시험 쪽 — 검사 대상 코드와 따로 짠다) ----
+    struct Top { std::string type; std::size_t off = 0, size = 0; };
+    // 최상위 box 목록 (32비트 크기만 — mux 출력은 작다). 크기가 이상하면 거기서 멈춘다.
+    std::vector<Top> topBoxes(const std::string& b) {
+        std::vector<Top> v;
+        for (std::size_t off = 0; off + 8 <= b.size();) {
+            const std::size_t size = rd32(b, off);
+            if (size < 8 || size > b.size() - off) break;
+            v.push_back({b.substr(off + 4, 4), off, size});
+            off += size;
+        }
+        return v;
+    }
+
+    struct Layout {
+        std::size_t moov_off = 0, moov_size = 0, mdat_off = 0, mdat_size = 0;
+        std::size_t stsz = 0, stco = 0;        // box 시작 위치
+        bool co64 = false;
+        std::uint32_t n_samples = 0, n_chunks = 0;
+        std::size_t first_pos = 0, first_size = 0;   // 첫 샘플
+    };
+    // moov 안에서 type 문자열로 box 를 찾는다(시험용 — moov 는 작고 mdat 보다 앞이라 우연히 겹칠 일이 없다).
+    std::size_t findInMoov(const std::string& b, const Layout& L, const char* type) {
+        const std::size_t p = b.find(type, L.moov_off + 8);
+        if (p == std::string::npos || p + 4 > L.moov_off + L.moov_size) return std::string::npos;
+        return p - 4;
+    }
+    bool parseLayout(const std::string& b, Layout& L, std::string& why) {
+        bool moov = false, mdat = false;
+        for (const auto& t : topBoxes(b)) {
+            if (t.type == "moov" && !moov) { L.moov_off = t.off; L.moov_size = t.size; moov = true; }
+            if (t.type == "mdat" && !mdat) { L.mdat_off = t.off; L.mdat_size = t.size; mdat = true; }
+        }
+        if (!moov || !mdat) { why = "moov or mdat not found at top level"; return false; }
+        L.stsz = findInMoov(b, L, "stsz");
+        L.stco = findInMoov(b, L, "stco");
+        if (L.stco == std::string::npos) { L.stco = findInMoov(b, L, "co64"); L.co64 = true; }
+        if (L.stsz == std::string::npos || L.stco == std::string::npos) { why = "stsz or stco/co64 not found"; return false; }
+        if (rd32(b, L.stsz + 12) != 0) { why = "stsz uses a fixed sample size"; return false; }
+        L.n_samples = rd32(b, L.stsz + 16);
+        L.n_chunks = rd32(b, L.stco + 12);
+        if (L.n_samples == 0 || L.n_chunks == 0) { why = "empty sample tables"; return false; }
+        if (L.co64 && rd32(b, L.stco + 16) != 0) { why = "co64 offset above 4 GB"; return false; }
+        L.first_pos = rd32(b, L.stco + 16 + (L.co64 ? 4 : 0));   // co64 는 아래 32비트
+        L.first_size = rd32(b, L.stsz + 20);
+        if (L.first_pos > b.size() || L.first_size > b.size() - L.first_pos) { why = "first sample outside the file"; return false; }
+        return true;
+    }
+    // chunk offset 표의 i 번째에 delta 를 더한다 (co64 는 아래 32비트 — 파일이 작아 올림 없음)
+    void shiftChunk(std::string& b, const Layout& L, std::size_t stco, std::uint32_t i, std::uint32_t delta) {
+        const std::size_t o = stco + 16 + std::size_t(i) * (L.co64 ? 8 : 4) + (L.co64 ? 4 : 0);
+        wr32(b, o, rd32(b, o) + delta);
+    }
+
+    // 거부되어야 하는 파일: nullopt + 사유. expect 가 있으면 사유에 그 말이 들어 있어야 한다.
+    void expectRejected(const std::string& bytes, const char* what, const char* expect) {
+        std::string why;
+        const auto r = clip::verifyMp4Samples(bytes, &why);
+        CHECK(!r, "%s: accepted with %zu samples", what, r ? r->samples : std::size_t(0));
+        CHECK(!why.empty() && (!expect || contains(why, expect)), "%s: reason '%s' (want '%s')", what, why.c_str(),
+              expect ? expect : "any");
+    }
+
+    void testPackets() {
+        std::printf("[1] H.264 packets from videotestsrc ! x264enc\n");
+        std::string why;
+        const bool ok = makePackets(g_packets, why);
+        CHECK(ok, "%s", why.c_str());
+        CHECK(g_packets.size() == std::size_t(kFrames), "got %zu packets, want %d", g_packets.size(), kFrames);
+        CHECK(!g_packets.empty() && g_packets.front()->keyframe, "first packet is not a keyframe");
+    }
+
+    void testMuxAndVerify() {
+        std::printf("[2] muxMp4 + verifyMp4Samples\n");
+        std::string err;
+        const auto t0 = std::chrono::steady_clock::now();
+        auto mp4 = clip::muxMp4(g_packets, &err);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(mp4.has_value(), "mux failed: %s", err.c_str());
+        if (!mp4) return;
+        g_good = std::move(*mp4);
+        std::printf("    %zu packets -> %zu bytes, mux %.1f ms\n", g_packets.size(), g_good.size(), ms);
+
+        std::string why;
+        const auto chk = clip::verifyMp4Samples(g_good, &why);
+        CHECK(chk.has_value(), "verify failed: %s", why.c_str());
+        if (!chk) return;
+        CHECK(chk->samples == g_packets.size(), "samples %zu, packets %zu", chk->samples, g_packets.size());
+        const double want = double(kFrames) / kFps;
+        CHECK(std::fabs(chk->duration_sec - want) <= 1.0 / kFps + 1e-3, "duration %.4f s, want %.1f s +- 1 frame",
+              chk->duration_sec, want);
+    }
+
+    void testLayout() {
+        std::printf("[3] faststart layout\n");
+        CHECK(g_good.size() >= 8 && g_good.compare(4, 4, "ftyp") == 0, "does not start with ftyp");
+        std::size_t covered = 0;
+        int moov = -1, mdat = -1, moof = 0, i = 0;
+        for (const auto& t : topBoxes(g_good)) {
+            if (t.type == "moov" && moov < 0) moov = i;
+            if (t.type == "mdat" && mdat < 0) mdat = i;
+            if (t.type == "moof") ++moof;
+            covered = t.off + t.size;
+            ++i;
+        }
+        CHECK(covered == g_good.size(), "top-level boxes cover %zu of %zu bytes", covered, g_good.size());
+        CHECK(moov >= 0 && mdat >= 0 && moov < mdat, "moov index %d, mdat index %d (want moov first)", moov, mdat);
+        CHECK(moof == 0, "%d moof box(es) — fragmented output", moof);
+    }
+
+    void testTempDir() {
+        std::printf("[4] private temp dir\n");
+        const std::string dir = muxDir();
+        CHECK(modeOf(dir) == 0700, "%s mode %o, want 700", dir.c_str(), unsigned(modeOf(dir)));
+        CHECK(countEntries(dir) == 0, "%s has %d entries after mux, want 0", dir.c_str(), countEntries(dir));
+    }
+
+    void testCorruptions() {
+        std::printf("[5] corrupted files are rejected\n");
+        Layout L;
+        std::string why;
+        const bool ok = !g_good.empty() && parseLayout(g_good, L, why);
+        CHECK(ok, "cannot read the good file: %s", why.c_str());
+        if (!ok) return;
+        CHECK(L.n_samples == g_packets.size(), "stsz count %u, packets %zu", L.n_samples, g_packets.size());
+
+        {   // 샘플 크기 하나가 1 바이트 큼 → NAL 길이 사슬이 샘플을 채우지 못한다
+            std::string b = g_good;
+            wr32(b, L.stsz + 20, rd32(b, L.stsz + 20) + 1);
+            expectRejected(b, "stsz entry +1", nullptr);
+        }
+        {   // chunk 위치가 4 바이트 밀림 → NAL 길이 자리에 payload 가 읽힌다 (12-03 결함과 같은 모양)
+            std::string b = g_good;
+            shiftChunk(b, L, L.stco, 0, 4);
+            expectRejected(b, "chunk offset +4", nullptr);
+        }
+        {   // 업로드가 중간에 끊긴 파일
+            std::string b = g_good.substr(0, L.mdat_off + L.mdat_size / 2);
+            expectRejected(b, "truncated in mdat", nullptr);
+        }
+        {   // fragment 가 섞인 출력 (크기 8 짜리 빈 moof 면 충분 — 최상위 순회가 끝까지 가는지도 본다)
+            std::string b = g_good + be32(8) + "moof";
+            expectRejected(b, "moof appended", "moof");
+        }
+        {   // 첫 샘플의 IDR slice 를 전부 non-IDR 로 (NAL 머리의 type 5 → 1, forbidden_zero_bit·nal_ref_idc 유지)
+            std::string b = g_good;
+            int idr = 0;
+            bool walked = true;
+            for (std::size_t q = L.first_pos, end = L.first_pos + L.first_size; q < end;) {
+                if (end - q < 5) { walked = false; break; }
+                const std::size_t len = rd32(b, q);   // h264parse 의 avc 출력은 길이 4 바이트
+                if (len == 0 || len > end - q - 4) { walked = false; break; }
+                const std::uint8_t h = std::uint8_t(b[q + 4]);
+                if ((h & 0x1F) == 5) { b[q + 4] = char((h & 0xE0) | 1); ++idr; }
+                q += 4 + len;
+            }
+            CHECK(walked && idr > 0, "first sample: NAL walk %s, %d IDR NAL(s)", walked ? "ok" : "broken", idr);
+            expectRejected(b, "first sample non-IDR", "IDR");
+        }
+        {   // moov 를 largesize 머리(크기 필드 1 + 64비트 크기)로 다시 쓴 파일은 같은 내용이므로 통과해야 한다.
+            // 머리가 8 바이트 늘어 mdat 가 밀리므로 chunk offset 을 전부 +8.
+            std::string b = g_good.substr(0, L.moov_off) + be32(1) + "moov" + be32(0) +
+                            be32(std::uint32_t(L.moov_size + 8)) + g_good.substr(L.moov_off + 8, L.moov_size - 8) +
+                            g_good.substr(L.moov_off + L.moov_size);
+            for (std::uint32_t i = 0; i < L.n_chunks; ++i) shiftChunk(b, L, L.stco + 8, i, 8);
+            std::string w;
+            const auto r = clip::verifyMp4Samples(b, &w);
+            CHECK(r && r->samples == g_packets.size(), "largesize moov: %s (samples %zu)", w.c_str(),
+                  r ? r->samples : std::size_t(0));
+        }
+    }
+
+    void testBadInput() {
+        std::printf("[6] bad input\n");
+        {
+            const bool pre = g_packets.size() > 1 && !g_packets[1]->keyframe;
+            CHECK(pre, "second packet is a keyframe — cannot build a non-keyframe start");
+            if (pre) {
+                const std::vector<clip::PacketPtr> tail(g_packets.begin() + 1, g_packets.end());
+                std::string err;
+                const auto r = clip::muxMp4(tail, &err);
+                CHECK(!r && contains(err, "keyframe"), "non-keyframe start: %s, error '%s'", r ? "muxed" : "refused",
+                      err.c_str());
+            }
+            std::string err;
+            const auto r = clip::muxMp4({}, &err);
+            CHECK(!r && !err.empty(), "empty input: %s", r ? "muxed" : "refused without a reason");
+        }
+        {   // H.264 가 아닌 bytes: 파이프라인이 오류를 내거나 빈 출력으로 끝난다 — 어느 쪽이든 실패여야 하고,
+            // 전체 기한(5 s)을 다 기다리지 않아야 한다.
+            std::vector<clip::PacketPtr> junk;
+            for (int i = 0; i < 3; ++i) {
+                auto p = std::make_shared<capture::EncodedPacket>();
+                p->data.assign(std::size_t(4096), std::uint8_t(0x55));
+                p->pts_steady_ns = 1'000'000'000ULL + std::uint64_t(i) * 33'333'333ULL;
+                p->duration_ns = 33'333'333ULL;
+                p->keyframe = (i == 0);
+                junk.push_back(std::move(p));
+            }
+            std::string err;
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto r = clip::muxMp4(junk, &err);
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            CHECK(!r && !err.empty(), "junk input: %s (%zu bytes)", r ? "muxed" : "failed without a reason",
+                  r ? r->size() : std::size_t(0));
+            CHECK(sec < 3.0, "junk input took %.2f s ('%s') — waited for the deadline", sec, err.c_str());
+            CHECK(countEntries(muxDir()) == 0, "temp file left after a failed mux (%d entries)", countEntries(muxDir()));
+        }
+    }
+
+    void testTempParent(const std::string& base) {
+        std::printf("[7] temp parent (TOCTOU)\n");
+        const std::string open_dir = base + "/open", sticky_dir = base + "/sticky", missing = base + "/missing";
+        // chmod 로 맞춘다 — mkdir 의 mode 는 umask 에 깎인다
+        const bool made = ::mkdir(open_dir.c_str(), 0700) == 0 && ::chmod(open_dir.c_str(), 0777) == 0 &&
+                          ::mkdir(sticky_dir.c_str(), 0700) == 0 && ::chmod(sticky_dir.c_str(), 01777) == 0;
+        CHECK(made && modeOf(open_dir) == 0777 && modeOf(sticky_dir) == 01777, "cannot prepare test dirs under %s",
+              base.c_str());
+        if (!made) return;
+        const std::string sub = "/spatialcam-mux-" + std::to_string(::geteuid());
+
+        {   // 남이 쓸 수 있고 sticky 가 없는 부모: 우리 디렉터리를 바꿔치기할 수 있다 → 쓰지 않는다
+            ::setenv("TMPDIR", open_dir.c_str(), 1);
+            std::string err;
+            const auto r = clip::muxMp4(g_packets, &err);
+            CHECK(!r && contains(err, "parent") && contains(err, open_dir), "0777 parent: %s, error '%s'",
+                  r ? "muxed" : "refused", err.c_str());
+            CHECK(countEntries(open_dir) == 0, "0777 parent: %d entries created inside", countEntries(open_dir));
+        }
+        {   // sticky(/tmp 와 같은 1777): 남이 우리 항목을 지우거나 바꾸지 못한다 → 쓴다
+            ::setenv("TMPDIR", sticky_dir.c_str(), 1);
+            std::string err, why;
+            const auto r = clip::muxMp4(g_packets, &err);
+            CHECK(r.has_value(), "1777 parent: mux failed: %s", err.c_str());
+            const auto chk = r ? clip::verifyMp4Samples(*r, &why) : std::nullopt;
+            CHECK(chk && chk->samples == g_packets.size(), "1777 parent: verify %s", why.c_str());
+            CHECK(modeOf(sticky_dir + sub) == 0700 && countEntries(sticky_dir + sub) == 0,
+                  "1777 parent: mux dir mode %o, %d entries", unsigned(modeOf(sticky_dir + sub)),
+                  countEntries(sticky_dir + sub));
+        }
+        {   // 부모가 없음
+            ::setenv("TMPDIR", missing.c_str(), 1);
+            std::string err;
+            const auto r = clip::muxMp4(g_packets, &err);
+            CHECK(!r && contains(err, "parent"), "missing parent: %s, error '%s'", r ? "muxed" : "refused", err.c_str());
+        }
+    }
+
+}
+
+int main(int argc, char** argv) {
+    gst_init(&argc, &argv);
+
+    // 시험용 TMPDIR: mkdtemp 는 0700·내 소유 → "소유자가 나 + group/other 쓰기 없음" 경로로 통과한다.
+    const char* old = std::getenv("TMPDIR");
+    const std::optional<std::string> saved = old ? std::optional<std::string>(old) : std::nullopt;
+    std::string base = std::string((old && *old) ? old : "/tmp") + "/clip_mux_check-XXXXXX";
+    if (!::mkdtemp(base.data())) {
+        std::printf("clip_mux_check: mkdtemp %s failed\n", base.c_str());
+        return 1;
+    }
+    ::setenv("TMPDIR", base.c_str(), 1);
+
+    testPackets();
+    if (g_fail == 0) {
+        testMuxAndVerify();
+        testLayout();
+        testTempDir();
+        testCorruptions();
+        testBadInput();
+        testTempParent(base);
+    }
+
+    if (saved) ::setenv("TMPDIR", saved->c_str(), 1);
+    else ::unsetenv("TMPDIR");
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+
+    std::printf("\nclip_mux_check: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

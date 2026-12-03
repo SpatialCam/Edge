@@ -638,11 +638,12 @@ int main() {
         const auto s = clip_spool->stats();
         const auto u = clip_uploader->stats();
         spdlog::info("{}: clip requested={}, completed={}, truncated={}, no_data={}, busy={}, open={}, "
-                     "ring={:.1f}s/{} KB | packaged={} (raw={}), mux max={:.0f}ms | spool pending={} "
+                     "ring={:.1f}s/{} KB | packaged={} (raw={}, verify_failed={}), mux max={:.0f}ms | spool pending={} "
                      "({:.1f} MB, memory={}, dead={}, evicted={}, disk={}) | uploaded={} ({:.1f} MB), "
                      "transient={}, unsupported={}, unauthorized={}, dead={}, last_lag={:.2f}s",
                      tag, r.requested, r.completed, r.truncated, r.no_data, r.rejected_busy, r.open,
-                     r.ring_span_sec, r.ring_bytes / 1024, k.packaged, k.raw_fallback, k.max_mux_ms,
+                     r.ring_span_sec, r.ring_bytes / 1024, k.packaged, k.raw_fallback, k.verify_failed,
+                     k.max_mux_ms,
                      s.pending, s.pending_bytes / 1e6, s.memory, s.dead, s.evicted, s.disk_ok ? "ok" : "DOWN",
                      u.sent, u.sent_bytes / 1e6, u.transient, u.unsupported, u.unauthorized, u.dead,
                      u.last_lag_ms / 1000.0);

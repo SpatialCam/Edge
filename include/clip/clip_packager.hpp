@@ -40,6 +40,8 @@ namespace edge::clip {
 
         struct Stats {
             std::uint64_t packaged = 0, mp4 = 0, raw_fallback = 0, queue_dropped = 0;
+            // mux 는 됐지만 구조 검사(verifyMp4Samples·샘플 수 = 패킷 수)에 걸린 MP4. 클립은 그대로 보낸다 — 0 이 정상.
+            std::uint64_t verify_failed = 0;
             std::uint64_t spooled_disk = 0, spooled_memory = 0, spool_dropped = 0;
             double last_mux_ms = 0.0, max_mux_ms = 0.0;
         };
