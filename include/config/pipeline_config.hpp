@@ -49,6 +49,8 @@ struct PipelineConfig
     struct ClipTuning {
         std::optional<float> pre_sec;            // ClipRecorder: 이벤트 전
         std::optional<float> post_sec;           //               이벤트 후
+        std::optional<bool>  merge;              // CLIP_MERGE: 같은 창 클립 요청 병합 (기본 꺼짐 — 서버 연결 표 뒤에 켬)
+        std::optional<int>   merge_tol_ms;       // CLIP_MERGE_TOL_MS: 창 시작·끝 허용 차
         std::optional<float> spool_max_gb;       // ClipSpool: pending 합 상한
         std::optional<float> spool_min_free_gb;  //            파일시스템 여유 하한
         std::optional<int>   dead_max;           //            dead-letter 개수 상한

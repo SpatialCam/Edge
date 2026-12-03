@@ -132,6 +132,7 @@ namespace edge::clip {
         m.fps = p_.fps;
         m.truncated = c.truncated;
         m.keyframe_jpeg = std::move(c.req.keyframe_jpeg);
+        m.extra_event_ids = std::move(c.extra_event_ids);
 
         const std::size_t bytes = payload.size();
         const double dur_s = (c.end_ns() - c.start_ns()) / 1e9;

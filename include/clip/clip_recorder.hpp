@@ -26,6 +26,8 @@ namespace edge::clip {
         ClipRequest req;
         std::vector<PacketPtr> packets;    // 첫 패킷은 키프레임, PTS 오름차순
         bool truncated = false;
+        // 병합(Params.merge)으로 이 클립을 함께 쓰는 다른 이벤트 → ClipHeader.extra_event_ids. 대표는 req.event_id.
+        std::vector<std::string> extra_event_ids;
 
         std::uint64_t start_ns() const { return packets.empty() ? 0 : packets.front()->pts_steady_ns; }
         // 마지막 패킷의 끝(= PTS + duration). duration 이 없으면 PTS.
@@ -68,6 +70,15 @@ namespace edge::clip {
             std::size_t max_sessions = 32;
             // 이벤트 + POST 를 지나고도 이 시간 동안 패킷이 안 오면(입력 끊김/EOS) 있는 만큼 마감.
             std::uint64_t stall_timeout_ns = 3'000'000'000ULL;
+            // 클립 병합(post-freeze D, 사용자 결정 12-03 — 기본 꺼짐: 서버가 ClipHeader.extra_event_ids 를 연결한 뒤 켠다).
+            // 새 요청의 창 [발생 − PRE, 판정 + POST] 이 열린 세션의 창과 시작·끝 모두 merge_tol_ns 안이면 새 세션을 열지
+            // 않고 그 세션에 이벤트만 더한다(같은 순간 이벤트의 중복 클립 제거). 끝은 늦은 쪽으로 늘린다 — 차이가 tol
+            // 이하라 세션은 최대 tol 만큼만 길어진다(②-A 가 병합을 기각한 "언제 닫나" 문제를 tol 로 묶음).
+            // 시작은 바꾸지 않는다(이미 링에서 가져감): 합쳐진 이벤트는 PRE 가 최대 tol 짧을 수 있다.
+            // 이미 마감된 클립·늦게 와서 바로 마감되는 요청(already_past)은 합치지 않는다.
+            bool merge = false;
+            std::uint64_t merge_tol_ns = 1'000'000'000ULL;
+            std::size_t merge_max_extra = 7;   // 클립 하나에 더 붙는 이벤트 상한(헤더 크기·서버 연결 수 제한)
         };
         using Sink = std::function<void(RawClip&&)>;
 
@@ -89,6 +100,7 @@ namespace edge::clip {
         struct Stats {
             std::uint64_t requested = 0, completed = 0, truncated = 0;
             std::uint64_t no_data = 0, rejected_busy = 0;
+            std::uint64_t merged = 0;   // 새 세션 대신 열린 세션에 합쳐진 요청 (requested 에 포함, completed 에는 없음)
             std::size_t open = 0, ring_packets = 0, ring_bytes = 0;
             double ring_span_sec = 0.0;
         };
@@ -98,6 +110,7 @@ namespace edge::clip {
         struct Session {
             RawClip clip;
             std::uint64_t until_ns = 0;     // event + POST
+            std::uint64_t target_ns = 0;    // 요청한 시작(발생 − PRE) — 병합 비교 기준(실제 시작은 그 전 키프레임)
         };
         void complete(Session& s, bool truncated, std::vector<RawClip>& out);
         void emit(std::vector<RawClip>& out);

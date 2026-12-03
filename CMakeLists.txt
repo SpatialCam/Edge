@@ -226,6 +226,15 @@ add_executable(clip_mux_check
 target_include_directories(clip_mux_check PRIVATE include ${GST_INCLUDE_DIRS})
 target_link_libraries(clip_mux_check PRIVATE ${GST_LIBRARIES} spdlog::spdlog pthread)
 
+# 클립 병합 자가 검증(post-freeze D): 합성 패킷 → ClipRecorder → extra_event_ids. GStreamer·서버 불필요.
+add_executable(clip_merge_check
+    tools/clip_merge_check/clip_merge_check.cpp
+    src/clip/clip_ring.cpp
+    src/clip/clip_recorder.cpp
+)
+target_include_directories(clip_merge_check PRIVATE include)
+target_link_libraries(clip_merge_check PRIVATE spdlog::spdlog pthread)
+
 # MJPEG 프레임 가드 자가 검증: JPEG 파일 주입(깨진/1080p/720p) → FrameGrabber → drop 개수. 카메라·Jetson 불필요
 # (HW 디코더 대신 jpegdec). gst-plugins-good(multifilesrc, jpegdec) + -bad(jpegparse) 필요.
 add_executable(mjpeg_guard_check

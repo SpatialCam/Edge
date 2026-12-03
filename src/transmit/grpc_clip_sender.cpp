@@ -70,6 +70,8 @@ namespace edge::transmit {
         h.set_fps(m.fps);
         h.set_truncated(m.truncated);
         h.set_keyframe_jpeg(m.keyframe_jpeg);
+        for (const auto& id : m.extra_event_ids)
+            if (!id.empty() && id != m.event_id) h.add_extra_event_ids(id);
         // total_bytes 는 sendOnce 가 실제 payload 로 채운다
         std::string out;
         h.SerializeToString(&out);

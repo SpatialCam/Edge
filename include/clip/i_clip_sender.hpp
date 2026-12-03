@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace edge::clip {
 
@@ -16,6 +17,7 @@ namespace edge::clip {
         int width = 0, height = 0, fps = 0;
         bool truncated = false;
         std::string keyframe_jpeg;
+        std::vector<std::string> extra_event_ids;   // 병합된 다른 이벤트 (ClipHeader.extra_event_ids, 비면 없음)
     };
 
     enum class ClipOutcome {

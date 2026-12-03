@@ -50,12 +50,26 @@ namespace edge::clip {
         {
             std::lock_guard<std::mutex> lk(m_);
             ++st_.requested;
+            const std::uint64_t target = req.event_ts_ns > p_.pre_ns ? req.event_ts_ns - p_.pre_ns : 0;
+            const std::uint64_t until = std::max(req.event_ts_ns, req.judged_ts_ns) + p_.post_ns;
+            if (p_.merge && ring_.newest_ns() <= until) {
+                auto diff = [](std::uint64_t a, std::uint64_t b) { return a > b ? a - b : b - a; };
+                for (auto& s : open_) {
+                    if (s.clip.extra_event_ids.size() >= p_.merge_max_extra) continue;
+                    if (diff(s.target_ns, target) > p_.merge_tol_ns || diff(s.until_ns, until) > p_.merge_tol_ns) continue;
+                    s.until_ns = std::max(s.until_ns, until);
+                    s.clip.extra_event_ids.push_back(req.event_id);
+                    ++st_.merged;
+                    spdlog::debug("clip: {} merged into {} (start diff {:.2f}s, end diff {:.2f}s)", req.event_id,
+                                  s.clip.req.event_id, diff(s.target_ns, target) / 1e9, diff(s.until_ns, until) / 1e9);
+                    return true;
+                }
+            }
             if (open_.size() >= p_.max_sessions) {
                 ++st_.rejected_busy;
                 spdlog::warn("clip: {} sessions open -> request {} rejected", open_.size(), req.event_id);
                 return false;
             }
-            const std::uint64_t target = req.event_ts_ns > p_.pre_ns ? req.event_ts_ns - p_.pre_ns : 0;
             ClipRing::Slice sl = ring_.from(target);
             if (sl.packets.empty()) {
                 ++st_.no_data;
@@ -64,7 +78,8 @@ namespace edge::clip {
             }
             Session s;
             // 끝 = 판정 + POST. Fall·STARTED 는 발생(onset)이 판정보다 일러 클립이 넘어지는·머무는 과정 전체를 덮는다.
-            s.until_ns = std::max(req.event_ts_ns, req.judged_ts_ns) + p_.post_ns;
+            s.until_ns = until;
+            s.target_ns = target;
             // 이벤트가 늦게 도착해(트랙 소멸 ENDED 는 max_missed_sec 만큼 늦음) 링이 이미 POST 를 넘었으면
             // until 이후 패킷을 잘라내고 즉시 마감 — 다음 패킷을 기다릴 필요가 없다.
             const bool already_past = ring_.newest_ns() > s.until_ns;

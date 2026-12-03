@@ -603,6 +603,8 @@ int main() {
         clip::ClipRecorder::Params rp;
         if (ct.pre_sec)  rp.pre_ns  = secToNs(*ct.pre_sec);
         if (ct.post_sec) rp.post_ns = secToNs(*ct.post_sec);
+        if (ct.merge) rp.merge = *ct.merge;
+        if (ct.merge_tol_ms) rp.merge_tol_ns = static_cast<std::uint64_t>(*ct.merge_tol_ms) * 1'000'000ULL;
         // 링 window = 클립(PRE + POST) + GOP 1 s + 늦은 이벤트 여유. 트랙 소멸로 닫히는 Loitering ENDED 는
         // 마지막 관측 시각으로 찍혀 max_missed_sec(+ 다음 graph 갱신 간격) 만큼 늦게 도착한다 → +1 s 여유, 최소 6 s.
         // F2: 떠남 Ended 는 보류(merge) + 떠남 확정(leave) 뒤에 마지막 반경 내 시각으로 나온다 → 그만큼(+1 s 여유)도 덮는다.
@@ -634,9 +636,11 @@ int main() {
         rp.ring.max_bytes = std::max<std::size_t>(16u << 20,
                                                   static_cast<std::size_t>(std::min(ring_bytes, kRingCapBytes)));
         spdlog::info("clip upload: pre={:.1f}s post={:.1f}s ring={:.1f}s/{} MB, spool max={:.1f} GB "
-                     "min_free={:.1f} GB",
+                     "min_free={:.1f} GB, merge={}",
                      rp.pre_ns / 1e9, rp.post_ns / 1e9, rp.ring.window_ns / 1e9, rp.ring.max_bytes >> 20,
-                     spool_max / kGiB, spool_free / kGiB);
+                     spool_max / kGiB, spool_free / kGiB,
+                     rp.merge ? fmt::format("on (tol {:.1f}s, max +{})", rp.merge_tol_ns / 1e9, rp.merge_max_extra)
+                              : std::string("off"));
         clip_recorder = std::make_unique<clip::ClipRecorder>(
             rp, [k = clip_packager.get()](clip::RawClip&& c) { k->submit(std::move(c)); });
     } else {
@@ -663,11 +667,11 @@ int main() {
         const auto k = clip_packager->stats();
         const auto s = clip_spool->stats();
         const auto u = clip_uploader->stats();
-        spdlog::info("{}: clip requested={}, completed={}, truncated={}, no_data={}, busy={}, open={}, "
+        spdlog::info("{}: clip requested={}, completed={}, truncated={}, no_data={}, busy={}, open={}, merged={}, "
                      "ring={:.1f}s/{} KB | packaged={} (raw={}, verify_failed={}), mux max={:.0f}ms | spool pending={} "
                      "({:.1f} MB, memory={}, dead={}, evicted={}, disk={}) | uploaded={} ({:.1f} MB), "
                      "transient={}, unsupported={}, unauthorized={}, dead={}, last_lag={:.2f}s",
-                     tag, r.requested, r.completed, r.truncated, r.no_data, r.rejected_busy, r.open,
+                     tag, r.requested, r.completed, r.truncated, r.no_data, r.rejected_busy, r.open, r.merged,
                      r.ring_span_sec, r.ring_bytes / 1024, k.packaged, k.raw_fallback, k.verify_failed,
                      k.max_mux_ms,
                      s.pending, s.pending_bytes / 1e6, s.memory, s.dead, s.evicted, s.disk_ok ? "ok" : "DOWN",
