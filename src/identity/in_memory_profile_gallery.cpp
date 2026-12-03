@@ -70,6 +70,7 @@ namespace edge::identity {
             });
             spdlog::debug("gallery: {} drops a sub-prototype ({} obs) over the cap {}", p.id, drop->observations,
                           params_.max_subs);
+            p.observations = std::max(0, p.observations - drop->observations);
             p.subs.erase(drop);
         }
     }
@@ -189,6 +190,12 @@ namespace edge::identity {
         if (t == profiles_.end() || s == profiles_.end()) return false;
         for (auto& sub : s->subs) t->subs.push_back(std::move(sub));
         t->observations += s->observations;
+        // 둘 중 하나라도 Known 이면 Known 으로 남긴다(Known 이 Top-N 축출 대상이 되지 않게). 이름은 target 것을 우선,
+        // 없으면 source 것.
+        if (s->known) {
+            if (!t->known || t->label.empty()) t->label = s->label;
+            t->known = true;
+        }
         t->last_seen_ns = std::max(t->last_seen_ns, s->last_seen_ns);
         if (s->first_seen_ns && (!t->first_seen_ns || s->first_seen_ns < t->first_seen_ns))
             t->first_seen_ns = s->first_seen_ns;

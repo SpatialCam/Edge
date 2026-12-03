@@ -84,8 +84,11 @@ namespace edge::identity {
                          const std::vector<float>& unit_vec, std::uint64_t ts_ns = 0);
 
         // source 프로필의 하위 벡터를 target 으로 옮기고 source 를 지운다(사용자가 두 프로필을 한 사람으로 합침 —
-        // 서버 동기화의 merged_from). 상한을 넘으면 가장 오래 매칭 안 된 하위 벡터부터 버린다. last_seen 은 큰 쪽.
+        // 서버 동기화의 merged_from). 상한을 넘으면 가장 오래 매칭 안 된 하위 벡터부터 버린다(재시작 직후엔 모두 0 →
+        // 관측이 적은 것부터). last_seen 은 큰 쪽, first_seen 은 작은 쪽. 어느 한쪽이 Known 이면 결과도 Known.
         // 거부: 같은 id, 없는 id.
+        // 호출자 몫(동기화 2단계): 직후 저장(지운 source 의 생체 벡터가 파일에서도 사라지게), 살아 있는 트랙의
+        // source id → target id 변경, orchestrator 스레드에서 부르기(thread-safe 아님).
         bool absorb(const std::string& target_id, const std::string& source_id);
 
         const std::vector<Profile>& profiles() const { return profiles_; }  // 영속화/진단

@@ -596,7 +596,36 @@ namespace {
         CHECK(c.size() == 1 && pc.subs.size() == 3 && dropped_oldest, "cap 3: %zu subs, least recently matched dropped %d",
               pc.subs.size(), dropped_oldest);
 
-        // 깨진 v2: subs 없음 / 상한 초과 → 전부 거부
+        // 리뷰 보강: source 가 target 보다 앞(erase 가 target 을 옮김), Known 보존, trim 뒤 observations, v2 재저장
+        {
+            InMemoryProfileGallery k(cp);   // max_subs 3
+            const auto src_first = k.addUnknown(vec(1), 5);
+            k.upsertKnown("dad", "아빠", vec(0), 6);
+            const auto u = k.addUnknown(vec(2), 7);
+            CHECK(k.absorb(u, src_first) && k.absorb(u, "dad") && k.size() == 1, "absorb with the source before the target");
+            const auto& pk = k.profiles().front();
+            CHECK(pk.id == u && pk.known && pk.label == "아빠" && pk.subs.size() == 3 && pk.first_seen_ns == 5,
+                  "unknown target absorbing a known source stays known (known %d, label '%s', first_seen %llu)", pk.known,
+                  pk.label.c_str(), static_cast<unsigned long long>(pk.first_seen_ns));
+            const auto extra = k.addUnknown(vec(3), 8);
+            k.observe(extra, vec(3), 9);
+            CHECK(k.absorb(u, extra), "absorb over the cap");
+            int sum = 0;
+            for (const auto& sub : k.profiles().front().subs) sum += sub.observations;
+            CHECK(k.profiles().front().subs.size() == 3 && k.profiles().front().observations == sum,
+                  "after trim the profile observations equal the sum of kept subs (%d vs %d)",
+                  k.profiles().front().observations, sum);
+            k.upsertKnown(u, "아빠", vec(3), 10);   // multi-sub 에 upsertKnown → 가장 닮은 하위 벡터에만
+            CHECK(k.profiles().front().subs.size() == 3, "upsertKnown on a multi-sub profile adds no sub");
+        }
+        {
+            InMemoryProfileGallery again;
+            CHECK(identity::loadGallery(path("t14.yaml"), again).ok && identity::saveGallery(path("t14r.yaml"), again) &&
+                      readAll(path("t14r.yaml")).find("version: 2") != std::string::npos,
+                  "a loaded v2 gallery saves as v2 again");
+        }
+
+        // 깨진 v2: subs 없음 / 상한 초과 / 하위 벡터 차원 불일치 → 전부 거부
         const std::string head = "%YAML:1.0\n---\nformat: spatialcam-gallery\nversion: 2\ndim: 8\nnext_unknown: 0\nprofiles:\n";
         writeRaw(path("t14bad.yaml"), head + "   - { id: a, known: 0, label: \"\" }\n");
         InMemoryProfileGallery b1;
@@ -607,6 +636,10 @@ namespace {
         InMemoryProfileGallery b2;
         const auto l2 = identity::loadGallery(path("t14bad2.yaml"), b2);
         CHECK(!l2.ok && b2.size() == 0, "9 subs (> max 8) is rejected (%s)", l2.error.c_str());
+        writeRaw(path("t14bad3.yaml"), head + "   - { id: a, known: 0, label: \"\", subs: [ { observations: 1, sum: [ 1., 0., 0., 0., 0., 0., 0., 0. ] }, "
+                                              "{ observations: 1, sum: [ 1., 0. ] } ] }\n");
+        InMemoryProfileGallery b3;
+        CHECK(!identity::loadGallery(path("t14bad3.yaml"), b3).ok && b3.size() == 0, "a v2 sub with the wrong dim is rejected");
     }
 
 }  // namespace
