@@ -785,12 +785,13 @@ namespace edge::graph {
                     ++settle_stats_.ended_lost;
                 }
                 if (ss.seg && isSettleClass(ss.class_id)) {
-                    if (auto e = makeLoiterEnd(it->first, ss.class_id, ss.last_box,
-                                               *ss.seg, ss.last_seen_ns)) {
+                    // 시각·박스·장면 = 마지막 반경 내 관측 (F2 보류 Ended 와 같은 규칙). 마지막 관측(last_seen)으로 찍으면
+                    // 자리를 떠나 걸어 나간 경우 Ended 가 화면 이탈 시각이 되어 "머문 끝"보다 늦다.
+                    if (auto e = makeLoiterEnd(it->first, ss.class_id, ss.seg->last_inside_box,
+                                               *ss.seg, ss.seg->last_inside_ns)) {
                         e->profile_id = ss.profile_id;
                         e->profile_known = ss.profile_known;
-                        // 지금(소멸 판정 프레임, 마지막 관측 + max_missed_sec)이 아니라 마지막 관측 시점의 장면
-                        e->present = companions(ss.last_scene, it->first);
+                        e->present = companions(ss.inside_scene ? ss.inside_scene : ss.last_scene, it->first);
                         out.push_back(std::move(*e));
                     }
                 }
@@ -1005,8 +1006,10 @@ namespace edge::graph {
                 d.anchor = cv::Point3f(seg.anchor.x, seg.anchor.y, 0.0f);
                 d.metric_3d = false;
             }
+            // 시각 = 머물기 시작한 때(구간 시작, 판정 − dwell). box·장면·대표 프레임은 판정 프레임(judged_ns).
             r.loitering = Event::loitering(trk.track_id, trk.class_id, trk.box,
-                                           ts_ns, d);
+                                           seg.since_ns, d);
+            r.loitering->judged_ns = ts_ns;
         }
         return r;
     }
@@ -1177,7 +1180,9 @@ namespace edge::graph {
                     d.depth_confirmed = (dz <= fall_z_consistency_) &&
                                         (trk.position.y > it->position.y);
                 }
-                ev = Event::fall(trk.track_id, trk.class_id, trk.box, ts_ns, d);
+                // 시각 = 넘어지기 시작한 때(window 안 마지막 직립 표본 = 판정 − transition_sec). box 는 판정 프레임.
+                ev = Event::fall(trk.track_id, trk.class_id, trk.box, it->ts_ns, d);
+                ev->judged_ns = ts_ns;
                 fs.fired = true;
                 break;
             }

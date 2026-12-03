@@ -2,6 +2,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <utility>
 
 namespace edge::clip {
@@ -62,7 +63,8 @@ namespace edge::clip {
                 return false;
             }
             Session s;
-            s.until_ns = req.event_ts_ns + p_.post_ns;
+            // 끝 = 판정 + POST. Fall·STARTED 는 발생(onset)이 판정보다 일러 클립이 넘어지는·머무는 과정 전체를 덮는다.
+            s.until_ns = std::max(req.event_ts_ns, req.judged_ts_ns) + p_.post_ns;
             // 이벤트가 늦게 도착해(트랙 소멸 ENDED 는 max_missed_sec 만큼 늦음) 링이 이미 POST 를 넘었으면
             // until 이후 패킷을 잘라내고 즉시 마감 — 다음 패킷을 기다릴 필요가 없다.
             const bool already_past = ring_.newest_ns() > s.until_ns;

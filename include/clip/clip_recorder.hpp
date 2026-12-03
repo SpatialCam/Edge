@@ -15,7 +15,8 @@ namespace edge::clip {
     // — 메타데이터와 같은 키로 서버에서 결합되려면 스탬프 이후에 요청해야 한다.
     struct ClipRequest {
         std::string event_id;
-        std::uint64_t event_ts_ns = 0;     // graph::Event.timestamp_ns (steady)
+        std::uint64_t event_ts_ns = 0;     // graph::Event.timestamp_ns (steady) — 발생 시각, 클립 시작 = 이것 − PRE
+        std::uint64_t judged_ts_ns = 0;    // 판정 프레임 시각, 클립 끝 = 이것 + POST (0 = event_ts_ns)
         std::int64_t event_wall_ms = 0;    // = EventDTO.wall_time_unix_ms (같은 스탬프)
         std::string keyframe_jpeg;         // 이벤트 시점 대표 프레임 (비어도 됨)
     };

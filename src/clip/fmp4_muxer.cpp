@@ -77,11 +77,13 @@ namespace edge::clip {
                 setErr(why, "stat temp parent " + parent + ": " + std::strerror(errno));
                 return {};
             }
+            // 소유자는 항상 나 또는 root: sticky 여도 부모의 주인은 그 안의 항목을 지우거나 바꿀 수 있다.
+            const bool trusted_owner = ps.st_uid == me || ps.st_uid == 0;
             const bool sticky = (ps.st_mode & S_ISVTX) != 0;
-            const bool closed = (ps.st_uid == me || ps.st_uid == 0) && (ps.st_mode & (S_IWGRP | S_IWOTH)) == 0;
-            if (!S_ISDIR(ps.st_mode) || (!sticky && !closed)) {
-                setErr(why, "temp parent " + parent + " is not safe (want a directory with the sticky bit, or owned "
-                            "by this user/root without group/other write)");
+            const bool closed = (ps.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+            if (!S_ISDIR(ps.st_mode) || !trusted_owner || (!sticky && !closed)) {
+                setErr(why, "temp parent " + parent + " is not safe (want a directory owned by this user or root, "
+                            "with the sticky bit or without group/other write)");
                 return {};
             }
             const std::string dir = parent + "/spatialcam-mux-" + std::to_string(me);

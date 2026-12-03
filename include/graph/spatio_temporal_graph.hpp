@@ -91,8 +91,13 @@ namespace edge::graph {
         EventType type = EventType::Loitering;
         int track_id = -1;
         int class_id = -1;
-        cv::Rect box;                  // 발생 시점 박스(원본 좌표, 클립/시각화용)
+        cv::Rect box;                  // 판정 프레임 박스(원본 좌표, 클립/시각화용)
+        // 발생 시각(steady) → EventDTO.wall_time_unix_ms. 판정 프레임보다 이를 수 있다: Fall = 넘어지기 시작(마지막 직립
+        // 표본), Loitering STARTED = 머물기 시작(구간 시작), 트랙 소멸 뒤 판정(ENDED·ExitedFrame) = 마지막 (반경 내) 관측.
         std::uint64_t timestamp_ns = 0;
+        // 판정한 프레임의 시각. 0 = timestamp_ns 와 같음. 대표 프레임 첨부(이 프레임에서 판정됐는가)와 클립 끝(판정 + POST)에 쓴다.
+        std::uint64_t judged_ns = 0;
+        std::uint64_t judgedNs() const { return judged_ns ? judged_ns : timestamp_ns; }
         std::variant<LoiteringData, FallData, TransitData, UnknownData> payload;
 
         // 정체성 (R4). 트랙이 Re-ID 해석되기 전(샘플 S 장 누적 전) 이벤트는 빈 값.

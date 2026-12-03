@@ -36,6 +36,9 @@
 //  18) ② 박스 크기 비례 2D 반경 R = clamp(k·h, 0.05W, 0.15W): a) F1 — 큰 박스(h 600) 100 px 흔들림은 떠남 아님(k 0 은 떠남),
 //      작은 박스·12a Z 흐름은 k 0 과 이벤트 동일, F2 켬이면 떠남→재병합 왕복이 없어짐 b) 상한 0.15W
 //      c) Transit 2D 문턱 = max(0.15W, 2R) d) F2 같은 자리 = 2R(큰 h)
+//  22) 발생 시각(onset): Loitering STARTED = 구간 시작(판정 − dwell), 판정 프레임은 judged_ns. 트랙 소멸 뒤 Loitering
+//      ENDED = 마지막 반경 내 관측(걸어 나간 경우 화면 이탈보다 이르다), ExitedFrame 은 그대로 마지막 관측.
+//      (Fall onset = 마지막 직립 표본은 [21c])
 //  19) ② 적용 범위 f1(GRAPH_RADIUS_BOX_SCOPE=f1): a) F1 이득은 그대로(100 px 흔들림 떠남 아님) b) F2 같은 자리는 고정 2R(128) —
 //      180 px 실제 이동은 all 이면 이어 붙고 f1 이면 다른 자리 c) Transit 2D 는 고정 0.15W — 220 px 는 all 이면 기각, f1 이면 Transit
 //      d) k 0 · 작은 박스 · 12a Z 흐름은 범위와 무관하게 이벤트 동일
@@ -2305,9 +2308,12 @@ namespace {
         };
         {
             const FallGated r = runFallGated(0.3f);
-            // 프레임 7: h/w 0.5 ≤ 0.8, 0.2 s 전(프레임 5) 직립 표본 대비 하강 0.125 ≥ 0.05 → 그 프레임에 Fall
-            CHECK(r.fall && r.fall_at == 7 && frameIndex(r.fall->timestamp_ns) == 7,
-                  "21c: Fall is emitted on the fall frame while gated (frame %d, want 7)", r.fall_at);
+            // 프레임 7: h/w 0.5 ≤ 0.8, 0.2 s 전(프레임 5) 직립 표본 대비 하강 0.125 ≥ 0.05 → 그 프레임에 Fall.
+            // 발생 시각 = 넘어지기 시작(마지막 직립 표본 = 프레임 5), 판정 프레임(judged_ns) = 7.
+            CHECK(r.fall && r.fall_at == 7 && frameIndex(r.fall->judgedNs()) == 7 && frameIndex(r.fall->timestamp_ns) == 5,
+                  "21c: Fall judged on the fall frame while gated, stamped at the last upright frame (judged %d want 7, "
+                  "ts %d want 5)", r.fall ? frameIndex(r.fall->judgedNs()) : -1,
+                  r.fall ? frameIndex(r.fall->timestamp_ns) : -1);
             CHECK(r.fall && r.fall->profile_id.empty() && !r.fall->profile_known,
                   "21c: Fall of a gated (unresolved) track carries an empty profile ('%s')",
                   r.fall ? r.fall->profile_id.c_str() : "-");
@@ -2466,6 +2472,63 @@ namespace {
         }
     }
 
+    // ================= 22: 발생 시각(onset) =================
+    void testOnsetTimes() {
+        std::printf("[22] event time = onset (STARTED at segment start, ENDED after track loss at last in-radius)\n");
+        {   // 22a: 프레임 0 부터 앉아 있음, dwell 0.5 s → 판정 프레임 5, 발생 = 구간 시작(프레임 0)
+            auto p = baseParams();
+            p.loiter_dwell_sec = 0.5f;
+            graph::SpatioTemporalGraph g(kW, kH, p);
+            std::vector<Event> all;
+            int a = -1;
+            for (int i = 0; i < 10; ++i) {
+                std::vector<inference::Detection> d{det(100, 100, 100, 250)};
+                for (auto& e : g.update(d, (i + 1) * kStep)) all.push_back(std::move(e));
+                a = d[0].track_id;
+            }
+            const Event* st = findLoiter(all, a, graph::LoiterPhase::Started);
+            CHECK(st && frameIndex(st->timestamp_ns) == 0 && frameIndex(st->judgedNs()) == 5,
+                  "22a: STARTED stamped at segment start (ts %d want 0, judged %d want 5)",
+                  st ? frameIndex(st->timestamp_ns) : -1, st ? frameIndex(st->judgedNs()) : -1);
+            CHECK(st && std::get<graph::LoiteringData>(st->payload).episode_start_ns == st->timestamp_ns,
+                  "22a: STARTED time = episode start (mapper's episode_start_wall_ms = wall_time)");
+        }
+        {   // 22b: 프레임 0-9 x=640 에 앉음 → 40 px/프레임 왼쪽 경계까지 걸어가 사라짐. 떠남 확정(leave 5 s) 전에 소멸
+            //      → 트랙 소멸 경로의 ENDED. 시각은 마지막 반경 내 관측이라 화면 이탈(L)보다 이르다.
+            auto p = baseParams();
+            p.loiter_dwell_sec = 0.5f;
+            p.loiter_leave_sec = 5.0f;
+            graph::SpatioTemporalGraph g(kW, kH, p);
+            std::vector<Event> all;
+            int a = -1, L = -1, ax = 640;
+            for (int i = 0; L < 0 || i <= L + 6; ++i) {
+                const bool vis = L < 0;
+                if (vis && i >= 10) ax = std::max(0, ax - 40);
+                std::vector<inference::Detection> d;
+                if (vis) d.push_back(det(ax, 400, 100, 250));
+                for (auto& e : g.update(d, (i + 1) * kStep)) all.push_back(std::move(e));
+                if (vis) {
+                    a = d[0].track_id;
+                    if (ax == 0) L = i;
+                }
+            }
+            const Event* en = findLoiter(all, a, graph::LoiterPhase::Ended);
+            const Event* ex = nullptr;
+            for (const auto& e : all)
+                if (e.type == EventType::Transit && e.track_id == a &&
+                    std::get<graph::TransitData>(e.payload).end == graph::TransitEnd::ExitedFrame) ex = &e;
+            const int ef = en ? frameIndex(en->timestamp_ns) : -1;
+            CHECK(en && ef >= 9 && ef <= L - 3,
+                  "22b: ENDED after walking out is stamped at the last in-radius frame (ts %d, want 9..%d; exit L=%d)", ef,
+                  L - 3, L);
+            CHECK(en && std::fabs(std::get<graph::LoiteringData>(en->payload).dwell_sec - ef * 0.1f) < 0.051f,
+                  "22b: ENDED dwell matches its time (dwell %.2f s, ts frame %d)",
+                  en ? std::get<graph::LoiteringData>(en->payload).dwell_sec : -1.0f, ef);
+            CHECK(ex && frameIndex(ex->timestamp_ns) == L, "22b: ExitedFrame still at the last observation (ts %d want %d)",
+                  ex ? frameIndex(ex->timestamp_ns) : -1, L);
+        }
+    }
+
 }  // namespace
 
 int main() {
@@ -2490,6 +2553,7 @@ int main() {
     testBoxRadiusF1Scope();
     testReIdOverlapGate();
     testReIdReviewFollowups();
+    testOnsetTimes();
 #ifdef USE_GRPC
     testMapper();
 #else

@@ -59,6 +59,9 @@ namespace edge::clip {
             const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
             if (fd < 0) return false;
             if (::fchmod(fd, 0600) != 0) { const int e = errno; ::close(fd); errno = e; return false; }
+            // vfat/exfat 등은 mode 변경을 조용히 무시한다(마운트 옵션 fmask 가 정함) → 실제 권한을 다시 본다
+            struct stat fst{};
+            if (::fstat(fd, &fst) != 0 || (fst.st_mode & 077) != 0) { ::close(fd); errno = EPERM; return false; }
             const char* p = data.data();
             std::size_t left = data.size();
             while (left > 0) {
@@ -121,6 +124,16 @@ namespace edge::clip {
             }
             if ((st.st_mode & 077) != 0) {
                 if (::chmod(d.c_str(), 0700) != 0) return false;
+                // 다시 확인: vfat/exfat 같은 파일시스템은 chmod 를 성공으로 돌려주고 무시한다 → 남이 읽을 수 있는 채로 남음
+                struct stat again{};
+                if ((follow ? ::stat(d.c_str(), &again) : ::lstat(d.c_str(), &again)) != 0) return false;
+                if ((again.st_mode & 077) != 0) {
+                    spdlog::error("clip spool: {} stays mode {:o} after chmod 0700 (filesystem ignores permissions, e.g. "
+                                  "vfat/exfat) -> disk not used; mount it with uid=<this user>,dmask=077,fmask=177 or "
+                                  "choose a Linux filesystem", d, again.st_mode & 0777);
+                    errno = EPERM;
+                    return false;
+                }
                 if (!quiet) spdlog::warn("clip spool: {} was mode {:o} -> 0700 (clips are private video)", d, st.st_mode & 0777);
             }
             return true;
@@ -161,7 +174,12 @@ namespace edge::clip {
         }
         // 실제로 쓸 수 있는지(읽기 전용 마운트 등)는 작은 파일로 확인
         const std::string probe = tmp_ + "/.probe";
-        if (!writeAll(probe, "", false)) return false;
+        if (!writeAll(probe, "", false)) {   // EPERM = 0600 이 안 먹는 파일시스템(디렉터리 검사를 통과한 경우: fmask 만 열림)
+            if (errno == EPERM)
+                spdlog::error("clip spool: files under {} cannot be made 0600 (filesystem ignores permissions) -> disk "
+                              "not used; mount with fmask=177", p_.root);
+            return false;
+        }
         unlinkQuiet(probe);
         return true;
     }

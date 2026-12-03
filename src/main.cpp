@@ -392,6 +392,13 @@ int main() {
                  graph_params.fall_aspect_standing, graph_params.fall_aspect_fallen,
                  graph_params.fall_window_sec, graph_params.fall_descent_min,
                  graph_params.fall_z_consistency);
+    // Loitering STARTED 의 발생 시각 = 구간 시작(판정 - dwell). 서버는 로컬 id(unknown-N)를 "이벤트 시각 + 5 s 이전의
+    // 최신 감지"로 푼다(server LocalIdResolution.AS_OF_TOLERANCE_SECONDS). 판정 때 이미 해석된 id 라도 dwell 이 그 여유를
+    // 넘으면 감지가 이벤트 시각 + 5 s 뒤일 수 있어 이름이 안 풀린다.
+    if (graph_params.loiter_dwell_sec > 4.0f)
+        spdlog::warn("graph settle: dwell={}s > 4 s -> Loitering STARTED is stamped dwell seconds before it is judged; "
+                     "the server's 5 s as-of tolerance may not resolve unknown-N names on it",
+                     graph_params.loiter_dwell_sec);
     spdlog::info("depth sampler: inner_ratio={}, percentile={}, max_samples={}",
                  depth_params.inner_ratio, depth_params.percentile, depth_params.max_samples);
 
@@ -594,8 +601,11 @@ int main() {
             ? static_cast<double>(graph_params.loiter_merge_sec) + graph_params.loiter_leave_sec +
                   graph_params.tracker.max_missed_sec + 1.0
             : 0.0;
+        // onset: Fall·STARTED 는 발생 시각(넘어지기·머물기 시작)이 판정보다 window·dwell 만큼 이르다 → 그만큼 더 거슬러 올라간다
+        const double onset_late_sec = std::max(static_cast<double>(graph_params.loiter_dwell_sec),
+                                               static_cast<double>(graph_params.fall_window_sec)) + 1.0;
         const double late_sec = std::max({6.0, static_cast<double>(graph_params.tracker.max_missed_sec) + 1.0,
-                                          merge_late_sec});
+                                          merge_late_sec, onset_late_sec});
         rp.ring.window_ns = rp.pre_ns + rp.post_ns + 1'000'000'000ULL + secToNs(static_cast<float>(late_sec));
         // 바이트 상한 = 설정 비트레이트로 window 를 채우는 양의 2배(키프레임/장면 변화 여유), 최소 16 MiB.
         const double ring_bytes = cfg.clip.bitrate_kbps * 1000.0 / 8.0 * (rp.ring.window_ns / 1e9) * 2.0;
@@ -626,6 +636,7 @@ int main() {
         clip::ClipRequest req;
         req.event_id = st.event_id;
         req.event_ts_ns = ev.timestamp_ns;
+        req.judged_ts_ns = ev.judgedNs();   // 클립 = [발생 − PRE, 판정 + POST]
         req.event_wall_ms = st.wall_time_unix_ms;
         req.keyframe_jpeg = toJpeg(ev.keyframe);
         clip_recorder->request(std::move(req));
@@ -899,7 +910,8 @@ int main() {
                 // F2 보류 ENDED)는 시각·박스가 지난 관측이라 지금 프레임은 주체가 없는 엉뚱한 그림 → 싣지 않는다
                 // (endObservation 과 같음). 서버는 keyframe 이 없으면 person crop·frame 벡터를 건너뛰고,
                 // 클립 자체는 이벤트 시각 기준 [ts-PRE, ts+POST] 로 정상 잘린다.
-                if (clip_frames && clipWanted(cfg.clip_event_types, ev.type) && ev.timestamp_ns == best->timestamp_ns)
+                // 판정 시각으로 본다: Fall·STARTED 는 발생 시각이 판정보다 이르지만(onset) 이 프레임에서 판정됐다.
+                if (clip_frames && clipWanted(cfg.clip_event_types, ev.type) && ev.judgedNs() == best->timestamp_ns)
                     ev.keyframe = clipKeyframe(best->frame, cfg.clip.width, cfg.clip.height);
                 event_queue.push(std::move(ev));
             }

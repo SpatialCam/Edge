@@ -316,6 +316,49 @@ namespace {
             CHECK(walked && idr > 0, "first sample: NAL walk %s, %d IDR NAL(s)", walked ? "ok" : "broken", idr);
             expectRejected(b, "first sample non-IDR", "IDR");
         }
+        // 표·상자 손상 (리뷰 후속): 각각 정상 파일의 복사본에서 한 가지만 바꾼다
+        const std::size_t stts = findInMoov(g_good, L, "stts");
+        CHECK(stts != std::string::npos && rd32(g_good, stts + 12) > 0, "stts not found in the good file");
+        if (stts != std::string::npos && rd32(g_good, stts + 12) > 0) {
+            {   // stts 샘플 수 ≠ stsz 샘플 수
+                std::string b = g_good;
+                wr32(b, stts + 16, rd32(b, stts + 16) + 1);
+                expectRejected(b, "stts count != stsz", "stts");
+            }
+            {   // 길이 0: 모든 delta = 0 (위치·NAL 은 멀쩡해도 플레이어에겐 길이 0 영상)
+                std::string b = g_good;
+                for (std::uint32_t i = 0; i < rd32(b, stts + 12); ++i) wr32(b, stts + 16 + std::size_t(i) * 8 + 4, 0);
+                expectRejected(b, "stts duration 0", "duration");
+            }
+        }
+        for (const char* box : {"mdhd", "avcC"}) {   // 필수 box 가 없음: type 을 free 로 바꾼다(크기 그대로)
+            const std::size_t at = findInMoov(g_good, L, box);
+            CHECK(at != std::string::npos, "%s not found in the good file", box);
+            if (at == std::string::npos) continue;
+            std::string b = g_good;
+            b.replace(at + 4, 4, "free");
+            expectRejected(b, (std::string(box) + " missing").c_str(), box);
+        }
+        if (!L.co64) {   // stco → co64 로 다시 쓴 파일(정상)은 통과, 첫 offset 이 2^64 근처면(pos + size 가 한 바퀴) 거부
+            const std::uint32_t n = L.n_chunks, grow = 4 * n;
+            std::string b = g_good;
+            // stco 를 품은 상자들(moov > trak > mdia > minf > stbl)의 크기를 늘린다 — 모두 stco 보다 앞에서 시작
+            for (const char* box : {"trak", "mdia", "minf", "stbl"}) {
+                const std::size_t at = findInMoov(b, L, box);
+                if (at != std::string::npos && at < L.stco) wr32(b, at, rd32(b, at) + grow);
+            }
+            wr32(b, L.moov_off, rd32(b, L.moov_off) + grow);
+            std::string co64 = be32(16 + 8 * n) + "co64" + b.substr(L.stco + 8, 8);   // version/flags + entry_count
+            for (std::uint32_t i = 0; i < n; ++i) co64 += be32(0) + be32(rd32(g_good, L.stco + 16 + std::size_t(i) * 4) + grow);
+            b = b.substr(0, L.stco) + co64 + b.substr(L.stco + 16 + std::size_t(n) * 4);
+            std::string w;
+            const auto r = clip::verifyMp4Samples(b, &w);
+            CHECK(r && r->samples == g_packets.size(), "co64 rewrite: %s (samples %zu)", w.c_str(),
+                  r ? r->samples : std::size_t(0));
+            wr32(b, L.stco + 16, 0xFFFFFFFFu);   // 첫 offset = 2^64 - 16: offset + size 가 넘쳐 작은 값이 된다
+            wr32(b, L.stco + 20, 0xFFFFFFF0u);
+            expectRejected(b, "co64 offset near 2^64", "outside");
+        }
         {   // moov 를 largesize 머리(크기 필드 1 + 64비트 크기)로 다시 쓴 파일은 같은 내용이므로 통과해야 한다.
             // 머리가 8 바이트 늘어 mdat 가 밀리므로 chunk offset 을 전부 +8.
             std::string b = g_good.substr(0, L.moov_off) + be32(1) + "moov" + be32(0) +
@@ -419,6 +462,18 @@ int main(int argc, char** argv) {
         return 1;
     }
     ::setenv("TMPDIR", base.c_str(), 1);
+
+    // 시험 영상을 만드는 플러그인(videotestsrc: base, x264enc: ugly)이 없는 기기에서는 건너뛴다 — 운영 경로(mp4mux)와 무관.
+    for (const char* f : {"videotestsrc", "x264enc"}) {
+        if (GstElementFactory* fac = gst_element_factory_find(f)) { gst_object_unref(fac); continue; }
+        std::printf("clip_mux_check: SKIP (GStreamer element %s not installed)\n", f);
+        if (saved) ::setenv("TMPDIR", saved->c_str(), 1);
+        else ::unsetenv("TMPDIR");
+        std::error_code ec;
+        std::filesystem::remove_all(base, ec);
+        std::printf("\nclip_mux_check: 0 passed, 0 failed, 1 skipped\n");
+        return 0;
+    }
 
     testPackets();
     if (g_fail == 0) {
