@@ -772,12 +772,12 @@ namespace edge::graph {
         }
 
         // ---- 2) 소멸 트랙: ExitedFrame 판정 후 상태 정리 ----
-        // tracker 가 max_missed_sec 초과로 지운 시점에 판정하므로 발생이 그만큼 늦다.
-        // timestamp 는 last_seen_ns(마지막 관측)라 데이터상 시각은 정확.
+        // tracker 가 max_missed_sec 초과로 지운 시점에 판정하므로 발행이 그만큼 늦다. 시각은 지난 관측으로 찍어 정확:
+        // ExitedFrame = 마지막 관측(last_seen_ns), Loitering ENDED = 마지막 반경 내 관측(last_inside_ns).
         for (auto it = state_.begin(); it != state_.end();) {
             if (tracks.find(it->first) == tracks.end()) {
                 // 체류 중 소멸(이탈·가림·미검출 무관) → 열린 episode 를 닫는다.
-                // 시각은 ExitedFrame 과 같이 마지막 관측 기준.
+                // 시각·박스·정체성·클래스·장면은 마지막 반경 내 관측 기준(F2 보류 Ended 와 같은 규칙).
                 SettleState& ss = it->second.settle;
                 // F2 보류 Ended 먼저 (더 이른 일). 트랙이 사라져 같은 트랙 재정착은 더 없다.
                 if (ss.pending) {
@@ -790,9 +790,13 @@ namespace edge::graph {
                     // 자리를 떠나 걸어 나간 경우 Ended 가 화면 이탈 시각이 되어 "머문 끝"보다 늦다.
                     if (auto e = makeLoiterEnd(it->first, ss.class_id, ss.seg->last_inside_box,
                                                *ss.seg, ss.seg->last_inside_ns)) {
-                        e->profile_id = ss.profile_id;
-                        e->profile_known = ss.profile_known;
-                        e->present = companions(ss.inside_scene ? ss.inside_scene : ss.last_scene, it->first);
+                        // 정체성·클래스도 같은 시점 값. 반경 내 기록이 없을 때만(inside_scene 없음) 지금 값으로 폴백 —
+                        // 반경 내에서 미해석(빈 값)이었다면 F2 경로처럼 빈 값 유지(떠난 뒤 해석된 이름을 머문 구간에 붙이지 않음).
+                        const bool have_inside = static_cast<bool>(ss.inside_scene);
+                        e->profile_id = have_inside ? ss.inside_profile_id : ss.profile_id;
+                        e->profile_known = have_inside ? ss.inside_profile_known : ss.profile_known;
+                        if (have_inside && ss.inside_class_id >= 0) e->class_id = ss.inside_class_id;
+                        e->present = companions(have_inside ? ss.inside_scene : ss.last_scene, it->first);
                         out.push_back(std::move(*e));
                     }
                 }
@@ -978,6 +982,8 @@ namespace edge::graph {
             const bool merged = resolvePending(ss, seg, r);
             if (ss.origin) {
                 if (!merged) {
+                    // 피드 순서(감수, 12-03): 걸어와 앉으면 이 Settled(구간 시작 + settle 1 s)보다 같은 구간의 STARTED
+                    // (판정 − dwell − lead ≈ 구간 시작 − 0.5 s)가 wall_time 상 약 1.5 s 앞선다 — 발생 시각 규칙의 결과.
                     if (auto d = makeTransit(*ss.origin, seg.loc(), TransitEnd::Settled))
                         r.transit = Event::transit(trk.track_id, trk.class_id, trk.box, ts_ns, *d);
                 }
@@ -1009,6 +1015,8 @@ namespace edge::graph {
             }
             // 시각 = 판정 − (dwell + onset_lead): 머물기 시작한 때보다 여유만큼 앞(고정 간격 — 판정 프레임 기준).
             // box·장면·대표 프레임은 판정 프레임(judged_ns). episode_start_ns 는 실제 구간 시작 그대로.
+            // 순서 역전(감수, 12-03): GRAPH_LOITER_MERGE_SEC=0 이거나 loiter_leave_sec < onset_lead 이면 같은 트랙이 다시
+            // 앉을 때 이 STARTED 가 직전 구간 ENDED 보다 wall_time 상 앞설 수 있다(새 구간 시작 ≈ 떠남 확정 − lead).
             r.loitering = Event::loitering(trk.track_id, trk.class_id, trk.box,
                                            backFrom(ts_ns, loiter_dwell_ns_ + onset_lead_ns_), d);
             r.loitering->judged_ns = ts_ns;

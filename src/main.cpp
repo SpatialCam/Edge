@@ -620,7 +620,8 @@ int main() {
         constexpr double kRingCapBytes = 256.0 * 1024 * 1024;
         if (ring_bytes > kRingCapBytes)
             spdlog::warn("clip ring: {:.0f} s window would need {:.0f} MB -> capped at 256 MB (late clips may be "
-                         "truncated; check GRAPH_LOITER_MERGE_SEC / TRACKER_MAX_MISSED_SEC)",
+                         "truncated; check GRAPH_LOITER_MERGE_SEC / TRACKER_MAX_MISSED_SEC / GRAPH_LOITER_DWELL_SEC / "
+                         "EVENT_ONSET_LEAD_SEC)",
                          rp.ring.window_ns / 1e9, ring_bytes / (1024.0 * 1024.0));
         rp.ring.max_bytes = std::max<std::size_t>(16u << 20,
                                                   static_cast<std::size_t>(std::min(ring_bytes, kRingCapBytes)));
@@ -915,7 +916,7 @@ int main() {
                 // 대표 프레임은 이벤트 시각의 프레임일 때만. 늦게 판정된 이벤트(트랙 소멸 뒤 ENDED·ExitedFrame,
                 // F2 보류 ENDED)는 시각·박스가 지난 관측이라 지금 프레임은 주체가 없는 엉뚱한 그림 → 싣지 않는다
                 // (endObservation 과 같음). 서버는 keyframe 이 없으면 person crop·frame 벡터를 건너뛰고,
-                // 클립 자체는 이벤트 시각 기준 [ts-PRE, ts+POST] 로 정상 잘린다.
+                // 클립 자체는 [이벤트 시각 − PRE, 판정 + POST] 로 정상 잘린다.
                 // 판정 시각으로 본다: Fall·STARTED 는 발생 시각이 판정보다 이르지만(window·dwell + lead) 이 프레임에서 판정됐다.
                 if (clip_frames && clipWanted(cfg.clip_event_types, ev.type) && ev.judgedNs() == best->timestamp_ns)
                     ev.keyframe = clipKeyframe(best->frame, cfg.clip.width, cfg.clip.height);

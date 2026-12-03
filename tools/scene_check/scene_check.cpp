@@ -2529,10 +2529,15 @@ namespace {
         }
         {   // 22b: 프레임 0-9 x=640 에 앉음 → 40 px/프레임 왼쪽 경계까지 걸어가 사라짐. 떠남 확정(leave 5 s) 전에 소멸
             //      → 트랙 소멸 경로의 ENDED. 시각은 마지막 반경 내 관측이라 화면 이탈(L)보다 이르다.
+            //      Re-ID 는 걸어 나가는 중(프레임 19, min_hits 20)에야 해석 → ENDED 는 반경 내 정체성(빈 값), ExitedFrame 은 해석된 id.
             auto p = baseParams();
             p.loiter_dwell_sec = 0.5f;
             p.loiter_leave_sec = 5.0f;
-            graph::SpatioTemporalGraph g(kW, kH, p);
+            p.reid.min_hits = 20;
+            FakeExtractor fx;
+            FakeGallery gal;
+            const cv::Mat frame(kH, kW, CV_8UC3, cv::Scalar(0, 0, 0));
+            graph::SpatioTemporalGraph g(kW, kH, p, &fx, &gal);
             std::vector<Event> all;
             int a = -1, L = -1, ax = 640;
             for (int i = 0; L < 0 || i <= L + 6; ++i) {
@@ -2540,7 +2545,7 @@ namespace {
                 if (vis && i >= 10) ax = std::max(0, ax - 40);
                 std::vector<inference::Detection> d;
                 if (vis) d.push_back(det(ax, 400, 100, 250));
-                for (auto& e : g.update(d, (i + 1) * kStep)) all.push_back(std::move(e));
+                for (auto& e : g.update(d, (i + 1) * kStep, frame)) all.push_back(std::move(e));
                 if (vis) {
                     a = d[0].track_id;
                     if (ax == 0) L = i;
@@ -2560,6 +2565,9 @@ namespace {
                   en ? std::get<graph::LoiteringData>(en->payload).dwell_sec : -1.0f, ef);
             CHECK(ex && frameIndex(ex->timestamp_ns) == L, "22b: ExitedFrame still at the last observation (ts %d want %d)",
                   ex ? frameIndex(ex->timestamp_ns) : -1, L);
+            CHECK(en && ex && en->profile_id.empty() && !ex->profile_id.empty(),
+                  "22b: ENDED keeps the in-radius identity (empty, got '%s'), ExitedFrame has the later one ('%s')",
+                  en ? en->profile_id.c_str() : "-", ex ? ex->profile_id.c_str() : "-");
         }
     }
 
