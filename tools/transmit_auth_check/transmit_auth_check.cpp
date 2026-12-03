@@ -25,6 +25,7 @@
 //  13) ClipUploader Transient 로그: 한 클립만 계속 실패하고 다른 클립은 나가면 keeping/reachable 이 번갈아
 //      찍히지 않음, 실패가 이어지면 주기 요약 warn(건수·마지막 사유) 1회, 진짜 단절은 warn 1회 + 복구 1회,
 //      막힌 클립 뒤의 진짜 단절·인증 거부 뒤 재실패는 첫 warn 이 다시 나옴, 집계 창은 성공·주기 넘는 공백으로 닫힘
+//  14) GrpcClipSender::Params 기본값 고정: stream_timeout 60 s (8162859 — 헤더만 씀, gRPC 링크 불필요)
 //
 // 실행: ./transmit_auth_check   (실패 시 exit 1)
 
@@ -34,6 +35,7 @@
 #include "graph/spatio_temporal_graph.hpp"
 #include "transmit/auth_gate.hpp"
 #include "transmit/event_forwarder.hpp"
+#include "transmit/grpc_clip_sender.hpp"   // Params 기본값만 ([14]) — 구현(.cpp)은 링크하지 않음
 #include "transmit/grpc_status_policy.hpp"
 #include "transmit/transmit_security.hpp"
 
@@ -1306,6 +1308,17 @@ namespace {
 
 }
 
+namespace {
+    // 클립 스트림 deadline 고정 (8162859: 10 s -> 60 s). 실측-Jetson s1(Tailscale)에서 클립 1개 처리량이
+    // 125 KB/s-1 MB/s 로 흔들려 10 s 에 걸렸다. 바꾸려면 측정 근거와 함께 이 시험도 고친다.
+    void testClipSenderDefaults() {
+        std::printf("[14] GrpcClipSender::Params defaults\n");
+        const transmit::GrpcClipSender::Params p{};
+        CHECK(p.stream_timeout == std::chrono::milliseconds(60000), "clip stream_timeout %lld ms (want 60000)",
+              static_cast<long long>(p.stream_timeout.count()));
+    }
+}  // namespace
+
 int main() {
     spdlog::set_level(spdlog::level::warn);
     char tmpl[] = "/tmp/transmit_auth_check.XXXXXX";
@@ -1328,6 +1341,7 @@ int main() {
     testUploaderUnauthorized();
     testSharedGate();
     testUploaderTransientLogs();
+    testClipSenderDefaults();
 
     ::rmdir(g_dir.c_str());
     std::printf("\ntransmit_auth_check: %d passed, %d failed, %d skipped\n", g_pass, g_fail, g_skip);
