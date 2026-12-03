@@ -36,9 +36,10 @@
 //  18) ② 박스 크기 비례 2D 반경 R = clamp(k·h, 0.05W, 0.15W): a) F1 — 큰 박스(h 600) 100 px 흔들림은 떠남 아님(k 0 은 떠남),
 //      작은 박스·12a Z 흐름은 k 0 과 이벤트 동일, F2 켬이면 떠남→재병합 왕복이 없어짐 b) 상한 0.15W
 //      c) Transit 2D 문턱 = max(0.15W, 2R) d) F2 같은 자리 = 2R(큰 h)
-//  22) 발생 시각: Loitering STARTED = 판정 − (dwell + 0.5), Fall = 판정 − (window + 1.0), Transit = 판정/마지막 관측 − 1.5 (판정
-//      프레임은 judged_ns, episode_start 는 실제 구간 시작). 트랙 소멸 뒤 Loitering ENDED = 마지막 반경 내 관측(걸어 나간 경우
-//      화면 이탈보다 이르다), ExitedFrame 은 그대로 마지막 관측.
+//  22) 발생 시각(a95b75a 유형별 lead): Loitering STARTED = 판정 − (dwell + lead_loiter 0.5), Fall = 판정 − (window +
+//      lead_fall 1.0), Transit = 판정/마지막 관측 − lead_transit 1.5 (판정 프레임은 judged_ns, episode_start 는 실제 구간 시작).
+//      a/c 는 기본 lead 와 lead 0·2 에서 시각만 움직이고 판정 프레임은 그대로인지 본다. 트랙 소멸 뒤 Loitering ENDED = 마지막
+//      반경 내 관측(걸어 나간 경우 화면 이탈보다 이르다), ExitedFrame 은 그대로 마지막 관측(− lead_transit).
 //  19) ② 적용 범위 f1(GRAPH_RADIUS_BOX_SCOPE=f1): a) F1 이득은 그대로(100 px 흔들림 떠남 아님) b) F2 같은 자리는 고정 2R(128) —
 //      180 px 실제 이동은 all 이면 이어 붙고 f1 이면 다른 자리 c) Transit 2D 는 고정 0.15W — 220 px 는 all 이면 기각, f1 이면 Transit
 //      d) k 0 · 작은 박스 · 12a Z 흐름은 범위와 무관하게 이벤트 동일
@@ -456,8 +457,11 @@ namespace {
     // A: x=100 정지(0..9, Started) → 20px/프레임으로 x=400 까지(10..24) → 정지(25..44).
     // 반경 밖 loiter_leave_sec 지속 → Loitering Ended(떠남), 새 위치 정착 → Transit Settled.
     // 둘 다 관측 중 판정 → 그 판정 프레임의 장면.
+    // 시각을 10 s 띄워 시작한다: Settled 시각(판정 − 1.5 s)이 0 에서 잘리지 않아 정확히 비교할 수 있다.
     void testLeaveAndSettle() {
         std::printf("[6e] leave-hysteresis Ended and Transit Settled = decision-frame scene\n");
+        constexpr std::uint64_t B = 100 * kStep;
+        constexpr int kOff = 100;   // frameIndex 는 0 s 기준이라 B 만큼 프레임이 밀린다
         auto p = baseParams();
         p.loiter_dwell_sec = 0.5f;
         graph::SpatioTemporalGraph g(kW, kH, p);
@@ -466,7 +470,7 @@ namespace {
         for (int i = 0; i < 45; ++i) {
             const int ax = i < 10 ? 100 : std::min(400, 100 + 20 * (i - 9));
             std::vector<inference::Detection> d{det(ax, 100, 100, 250), detB(i)};
-            for (auto& e : g.update(d, (i + 1) * kStep)) all.push_back(std::move(e));
+            for (auto& e : g.update(d, B + (i + 1) * kStep)) all.push_back(std::move(e));
             a = d[0].track_id;
             b = d[1].track_id;
         }
@@ -474,15 +478,15 @@ namespace {
         CHECK(leave != nullptr, "6e: no leave Ended");
         if (leave) {
             CHECK(!std::get<graph::LoiteringData>(leave->payload).observation_cut, "6e: not a leave Ended");
-            checkBAt(leave, b, frameIndex(leave->timestamp_ns), "6e leave Ended");
+            checkBAt(leave, b, frameIndex(leave->timestamp_ns) - kOff, "6e leave Ended");
         }
         const Event* settled = nullptr;
         for (const auto& e : all)
             if (e.type == EventType::Transit && e.track_id == a &&
                 std::get<graph::TransitData>(e.payload).end == graph::TransitEnd::Settled) { settled = &e; break; }
         CHECK(settled != nullptr, "6e: no Transit Settled");
-        if (settled) checkBAt(settled, b, frameIndex(settled->judgedNs()), "6e Transit Settled");
-        if (settled) CHECK(settled->timestamp_ns + 1'500'000'000ULL == settled->judgedNs() || settled->timestamp_ns == 0,
+        if (settled) checkBAt(settled, b, frameIndex(settled->judgedNs()) - kOff, "6e Transit Settled");
+        if (settled) CHECK(settled->timestamp_ns + 1'500'000'000ULL == settled->judgedNs(),
                            "6e Settled stamped judged - 1.5 s (got %lld ms before)",
                            static_cast<long long>((settled->judgedNs() - settled->timestamp_ns) / 1'000'000ULL));
     }
@@ -2516,6 +2520,25 @@ namespace {
             CHECK(st && std::get<graph::LoiteringData>(st->payload).episode_start_ns == B + kStep,
                   "22a: episode_start stays the real segment start (frame 0)");
         }
+        for (const float lead : {0.0f, 2.0f}) {   // 22a': lead 를 바꾸면 시각만 그만큼 움직이고 판정 프레임은 그대로
+            auto p = baseParams();
+            p.loiter_dwell_sec = 0.5f;
+            p.lead_loiter_sec = lead;
+            graph::SpatioTemporalGraph g(kW, kH, p);
+            std::vector<Event> all;
+            int a = -1;
+            for (int i = 0; i < 10; ++i) {
+                std::vector<inference::Detection> d{det(100, 100, 100, 250)};
+                for (auto& e : g.update(d, B + (i + 1) * kStep)) all.push_back(std::move(e));
+                a = d[0].track_id;
+            }
+            const Event* st = findLoiter(all, a, graph::LoiterPhase::Started);
+            const std::uint64_t want = B + 6 * kStep - static_cast<std::uint64_t>((0.5 + lead) * 1e9 + 0.5);
+            CHECK(st && st->judgedNs() == B + 6 * kStep && st->timestamp_ns == want,
+                  "22a': lead_loiter %.1f -> STARTED judged frame 5, stamped judged - %.1f s (ts %lld ms, want %lld ms)",
+                  lead, 0.5 + lead, st ? static_cast<long long>(st->timestamp_ns / 1'000'000ULL) : -1LL,
+                  static_cast<long long>(want / 1'000'000ULL));
+        }
         {   // 22c: 직립(h/w 2.5) 6 프레임 → 프레임 6 숙임 → 프레임 7 넘어짐(0.5) = 판정. 시각 = 판정 − (window 1.0 + lead 1.0),
             //      transition(0.2 s)과 무관하게 고정
             auto p = baseParams();
@@ -2533,6 +2556,25 @@ namespace {
                   fall ? static_cast<long long>(fall->judgedNs() / 1'000'000ULL) : -1LL,
                   fall ? static_cast<long long>(fall->timestamp_ns / 1'000'000ULL) : -1LL,
                   fall ? std::get<graph::FallData>(fall->payload).transition_sec : -1.0f);
+        }
+        for (const float lead : {0.0f, 2.0f}) {   // 22c': lead_fall 0 → 판정 − window(1.0), 2 → 판정 − 3.0 s
+            auto p = baseParams();
+            p.lead_fall_sec = lead;
+            graph::SpatioTemporalGraph g(kW, kH, p);
+            std::optional<Event> fall;
+            for (int i = 0; i < 8; ++i) {
+                const cv::Rect ab = i < 6 ? cv::Rect(100, 100, 100, 250)
+                                          : (i == 6 ? cv::Rect(75, 180, 150, 180) : cv::Rect(40, 260, 220, 110));
+                std::vector<inference::Detection> d{det(ab.x, ab.y, ab.width, ab.height)};
+                for (auto& e : g.update(d, B + (i + 1) * kStep))
+                    if (e.type == EventType::Fall && !fall) fall = std::move(e);
+            }
+            const std::uint64_t want =
+                B + 8 * kStep - static_cast<std::uint64_t>((p.fall_window_sec + lead) * 1e9 + 0.5);
+            CHECK(fall && fall->judgedNs() == B + 8 * kStep && fall->timestamp_ns == want,
+                  "22c': lead_fall %.1f -> Fall judged frame 7, stamped judged - %.1f s (ts %lld ms, want %lld ms)", lead,
+                  p.fall_window_sec + lead, fall ? static_cast<long long>(fall->timestamp_ns / 1'000'000ULL) : -1LL,
+                  static_cast<long long>(want / 1'000'000ULL));
         }
         {   // 22b: 프레임 0-9 x=640 에 앉음 → 40 px/프레임 왼쪽 경계까지 걸어가 사라짐. 떠남 확정(leave 5 s) 전에 소멸
             //      → 트랙 소멸 경로의 ENDED. 시각은 마지막 반경 내 관측이라 화면 이탈(L)보다 이르다.
