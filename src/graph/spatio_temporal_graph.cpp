@@ -280,7 +280,8 @@ namespace edge::graph {
                              "profiles={})",
                              rp.match_thresh, rp.match_top_k, rp.observe_margin,
                              rp.match_thresh + rp.observe_margin, gallery_->size());
-                if (rp.match_thresh + rp.observe_margin > 1.0f)   // cosine 은 1 을 넘지 못한다
+                // cosine 은 1 을 넘지 못하고, 정확히 1.0 도 사실상 나오지 않는다(예: 0.95 + 0.05) → 1 이상이면 경고
+                if (rp.match_thresh + rp.observe_margin >= 1.0f)
                     spdlog::warn("graph: match_thresh({}) + observe_margin({}) > 1 — prototype is never updated",
                                  rp.match_thresh, rp.observe_margin);
             }
@@ -424,13 +425,14 @@ namespace edge::graph {
             // 엉뚱한 배경/다른 사람이 잡힌다 (ghost loitering 과 같은 이유).
             if (t.missed_frames > 0) continue;
             if (t.hits < rp.min_hits) continue;
-            if (elapsed(ts_ns, t.first_seen_ns) < reid_min_track_ns_) continue;   // warm-up (시간 기준)
+            // warm-up: 나이(ts − first_seen)가 아니라 관측 누적 시간 — 깜빡이는 정적 오검출은 미관측 구간이 나이에만 쌓인다
+            if (t.seen_ns < reid_min_track_ns_) continue;
             if (t.reid_samples >= rp.samples) continue;  // 완료
             if (t.reid_last_try_ns != 0 &&
                 elapsed(ts_ns, t.reid_last_try_ns) < reid_interval_ns_) continue;
             if (t.box.width < rp.min_box_w || t.box.height < rp.min_box_h) continue;
             if (rp.skip_border && atBorder(t.box)) continue;
-            if (rp.overlap_ioa > 0.0f) {
+            if (rp.overlap_ioa > 0.0f && rp.overlap_ioa < 1.0f) {   // 1 이상은 절대 막지 않는다(IoA ≤ 1) → 계산 생략
                 const auto [ioa, other] = maxOverlap(t);
                 if (ioa > rp.overlap_ioa) {
                     gated.push_back({t.track_id, other, ioa});

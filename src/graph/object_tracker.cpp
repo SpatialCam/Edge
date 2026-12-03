@@ -95,6 +95,13 @@ namespace edge::graph {
         std::vector<float> match_iou;
         if (boxes) match_iou.assign(n_tracks, -1.0f);
 
+        // 관측 누적(Track::seen_ns)에 더할 간격 = 직전 처리 프레임과의 간격. 첫 프레임·ts 역전은 0.
+        // 상한 0.5 s: 입력 정지·긴 프레임 공백을 관측 시간으로 세지 않는다(2 fps 미만이면 프레임당 0.5 s 만 쌓임).
+        constexpr std::uint64_t kSeenStepMaxNs = 500'000'000ULL;
+        const std::uint64_t seen_dt_ns = (prev_frame_ts_ns_ != 0 && ts_ns > prev_frame_ts_ns_)
+                                             ? std::min(ts_ns - prev_frame_ts_ns_, kSeenStepMaxNs)
+                                             : 0;
+
         for (const Pair& c : candidates) {
             if (track_used[c.ti] || det_used[c.di]) continue;  // 이미 점유
             track_used[c.ti] = true;
@@ -114,6 +121,7 @@ namespace edge::graph {
             trk.position      = det.position;
             trk.has_position  = det.has_position;
             trk.last_seen_ns  = ts_ns;
+            trk.seen_ns      += seen_dt_ns;   // 미관측 뒤 다시 잡힌 프레임도 프레임 간격만 (공백은 안 더함)
             trk.hits         += 1;
             trk.missed_frames = 0;
 
@@ -136,6 +144,7 @@ namespace edge::graph {
             trk.has_position  = det.has_position;
             trk.first_seen_ns = ts_ns;
             trk.last_seen_ns  = ts_ns;
+            trk.seen_ns       = 0;
             trk.hits          = 1;
             trk.missed_frames = 0;
 
@@ -158,10 +167,11 @@ namespace edge::graph {
             trk.missed_frames += 1;
             if (ts_ns > trk.last_seen_ns && ts_ns - trk.last_seen_ns > max_missed_ns) {
                 if (boxes && boxLogged(trk.class_id) && takeBoxLine())
-                    spdlog::info("trkbox: prune ts={} id={} c={} last={},{},{},{} hits={} age={} since={}",
+                    spdlog::info("trkbox: prune ts={} id={} c={} last={},{},{},{} hits={} age={} seen={} since={}",
                                  ts_ns / 1'000'000ULL, trk.track_id, trk.class_id, trk.box.x, trk.box.y,
                                  trk.box.width, trk.box.height, trk.hits,
                                  (trk.last_seen_ns - trk.first_seen_ns) / 1'000'000ULL,
+                                 trk.seen_ns / 1'000'000ULL,
                                  (ts_ns - trk.last_seen_ns) / 1'000'000ULL);
                 tracks_.erase(track_ids[ti]);
             }
@@ -172,12 +182,15 @@ namespace edge::graph {
             countCrossClassOverlaps(dets);
             if (!switches.empty()) logClassSwitches(switches, dets, first_new_id, ts_ns);
         }
+
+        prev_frame_ts_ns_ = ts_ns;   // update 의 유일한 종료 지점 (중간 return 없음)
     }
 
     void ObjectTracker::clear() {
         if (params_.log_boxes && !tracks_.empty() && takeBoxLine())
             spdlog::info("trkbox: clear n={}", tracks_.size());   // 관측 단절 — prune 줄 없이 전부 사라짐
         tracks_.clear();
+        prev_frame_ts_ns_ = 0;   // 단절 뒤 첫 프레임의 간격은 0 (단절 구간을 관측 시간에 넣지 않음)
     }
 
     bool ObjectTracker::takeBoxLine() {

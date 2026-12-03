@@ -146,7 +146,7 @@ struct PipelineConfig
     // Re-ID 발동 정책. 기본값 단일 출처 = SpatioTemporalGraph::ReIdPolicy.
     struct ReIdTuning {
         std::optional<int>   min_hits;
-        std::optional<float> min_track_sec;        // warm-up: 트랙 나이(초) 이상부터 표본
+        std::optional<float> min_track_sec;        // warm-up: 트랙 관측 누적 시간(초) 이상부터 표본
         std::optional<int>   min_box_w;
         std::optional<int>   min_box_h;
         std::optional<bool>  skip_border;          // .env 는 0/1

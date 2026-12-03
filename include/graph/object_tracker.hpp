@@ -46,7 +46,7 @@ namespace edge::graph {
             // 정하기 위한 측정 (2026-12-02 트랙 소실 분석 후속). 대상 클래스(gate_classes, 비면 전부) 트랙만.
             //   trkbox: ts=… id=… c=… b=x,y,w,h cf=… h=… iou=…   매칭된 트랙, 매 update
             //   trkbox: spawn …  near=…  dup=…                    새 트랙 + 가장 가까운 미매칭 트랙 / 가장 많이 겹친 매칭 트랙
-            //   trkbox: prune …                                   트랙 제거 (마지막 박스)
+            //   trkbox: prune … age=… seen=… since=…              트랙 제거 (마지막 박스, 나이·관측 누적·마지막 관측 뒤 ms)
             // 형식은 tools/frag_stats/track_loss_from_boxes.py 가 읽는다. 기본 꺼짐.
             bool log_boxes = false;
             // 줄 상한. 넘으면 1회 warn 후 멈춤 (5.5분 long.mp4 ≈ 3만 줄 [계산]).
@@ -94,6 +94,7 @@ namespace edge::graph {
         // 모든 트랙 제거 (입력 끊김 등 관측 단절). IoU 매칭은 시간 연속성을 전제하므로 단절 뒤
         // 첫 프레임을 옛 트랙에 붙이지 않는다. next_id_ 는 유지 → 한 프로세스 안에서 track_id 재사용 없음.
         // (박스 로그가 켜져 있으면 "trkbox: clear" 한 줄 — prune 줄 없이 사라지는 트랙 표시)
+        // 직전 프레임 시각도 지운다 → 단절 구간이 다음 트랙의 seen_ns 에 들어가지 않는다.
         void clear();
 
         // 측정용 조회 (log_class_switch). created = 지금까지 만든 트랙 수 (clear 후에도 누계).
@@ -140,5 +141,7 @@ namespace edge::graph {
         bool box_capped_ = false;
         std::unordered_map<int, Track> tracks_;
         int next_id_ = 0;
+        // 직전에 처리한 프레임 시각 (0 = 없음, clear 로 초기화). Track::seen_ns 에 더할 프레임 간격의 기준.
+        std::uint64_t prev_frame_ts_ns_ = 0;
     };
 }

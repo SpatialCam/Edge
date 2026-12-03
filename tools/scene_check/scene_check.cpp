@@ -41,7 +41,9 @@
 //      d) k 0 · 작은 박스 · 12a Z 흐름은 범위와 무관하게 이벤트 동일
 //  20) Re-ID 겹침 게이트(함께 보였던 트랙만) · observe margin(경계 매칭은 touch 만)
 //  21) Re-ID 리뷰 후속: a) 얼린 박스의 함께 보인 시간 경계 0.4 s / 0.5 s b) 1~2 프레임 깜빡임 트랙은 막지 않음
-//      c) 게이트에 막힌 트랙의 Fall 은 그 프레임에 바로, profile 빈 값 e) warm-up 은 시간 기준(10·20·5 fps) f) 기본값 고정
+//      c) 게이트에 막힌 트랙의 Fall 은 그 프레임에 바로, profile 빈 값 (d = touch 횟수, [20] 의 20e 에 합침) e) warm-up 은 시간 기준(10·20·5 fps),
+//      끊김 없는 트랙은 관측 누적 = 나이 f) 기본값 고정 g) warm-up 은 관측 누적 시간 — 1.2 s 미관측 뒤 다시 잡힌 트랙은
+//      나이 1.7 s 여도 관측 1.5 s 가 될 때까지 해석 안 함
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -2320,7 +2322,8 @@ namespace {
                   c.fall ? c.fall->profile_id.c_str() : "-");
         }
 
-        // 21e 시간 기준 warm-up: 트랙 나이(ts − first_seen) ≥ min_track_sec 인 첫 프레임에 표본(samples 1 → 바로 해석).
+        // 21e 시간 기준 warm-up: 관측 누적 시간(Track::seen_ns) ≥ min_track_sec 인 첫 프레임에 표본(samples 1 → 바로 해석).
+        //     여기서는 끊김 없이 보이므로 관측 누적 = 나이(ts − first_seen) — 아래 기대값은 나이 기준일 때와 같다([21g] 가 차이).
         //     프레임 간격이 달라도 같은 시각에 해석된다 — 프레임 수(min_hits)가 아니라 시간.
         auto runWarm = [&](float min_track_sec, std::uint64_t step_ns, int& at, std::uint64_t& age_ns, long long& calls) {
             auto p = baseParams();   // min_hits 1
@@ -2367,6 +2370,27 @@ namespace {
             // 0 = 끔, 음수는 0 으로 막음 → 첫 프레임(min_hits 1)에 해석
             CHECK(at0 == 0 && atn == 0, "21e: min_track_sec 0 / negative = no warm-up (frame %d / %d, want 0 / 0)", at0, atn);
         }
+        // 21e 끊김 없이 보인 트랙: 관측 누적 = 나이. 프레임 0 생성(seen 0), 프레임 1..15 매칭마다 + 0.1 s → 프레임 15 에 1.5 s
+        {
+            auto p = baseParams();
+            FakeExtractor ex;
+            FakeGallery gal;
+            graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
+            const std::uint64_t t0 = 1'000'000'000ULL;
+            int id = -1;
+            for (int i = 0; i <= 15; ++i) {
+                std::vector<inference::Detection> d{det(100, 100, 100, 250)};
+                g.update(d, t0 + i * kStep, frame);
+                id = d[0].track_id;
+            }
+            const auto it = g.tracker().tracks().find(id);
+            const bool found = it != g.tracker().tracks().end();
+            const std::uint64_t seen = found ? it->second.seen_ns : 0;
+            const std::uint64_t age = found ? it->second.last_seen_ns - it->second.first_seen_ns : 1;
+            CHECK(found && seen == age && seen == 1'500'000'000ULL,
+                  "21e: continuous track at frame 15 has seen == age == 1.5 s (seen %llu ms, age %llu ms)",
+                  static_cast<unsigned long long>(seen / 1'000'000ULL), static_cast<unsigned long long>(age / 1'000'000ULL));
+        }
 
         // 21f 기본값 고정 (8162859 · b15aa5d · 리뷰 후속 C). 바꾸려면 근거(측정)와 함께 이 시험도 고친다.
         //     클립 fps / bitrate(PipelineConfig) 는 identity_check [13] 에서 고정한다(이 타깃은 config 를 링크하지 않음).
@@ -2381,6 +2405,64 @@ namespace {
             CHECK(gp.fall_aspect_fallen == 0.8f && gp.fall_window_sec == 1.0f,
                   "21f: fall defaults (fallen %.2f want 0.80, window %.2f want 1.00)", gp.fall_aspect_fallen,
                   gp.fall_window_sec);
+        }
+
+        // 21g warm-up 은 나이가 아니라 관측 누적 시간. 깜빡이는 정적 오검출(문간 옷)은 미관측인 채로 트랙이 살아 있어
+        //     (max_missed_sec 2 s) 나이만 쌓인다. 프레임 0..5 검출 → 6..16 미검출(마지막 관측 뒤 1.2 s) → 17 부터 같은 자리.
+        //     미검출 프레임도 빈 검출로 update 를 부른다(운영과 같음) → 직전 프레임 시각이 따라가 다시 잡힌 프레임 17 의
+        //     간격은 공백 1.2 s 가 아니라 프레임 간격 0.1 s.
+        {
+            auto p = baseParams();
+            p.reid.min_hits = 5;
+            p.reid.min_track_sec = 1.5f;
+            p.tracker.max_missed_sec = 2.0f;   // 1.2 s 공백에도 트랙 유지 (운영 기본)
+            FakeExtractor ex;
+            FakeGallery gal;
+            graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
+            int id0 = -1, id_back = -1, at = -1, at_track = -1;
+            std::uint64_t age_back = 0, seen_back = 0, age_at = 0, seen_at = 0;
+            long long calls_back = -1;
+            for (int i = 0; i < 30; ++i) {
+                std::vector<inference::Detection> d;
+                if (i <= 5 || i >= 17) d.push_back(det(100, 100, 100, 250));
+                const std::uint64_t ts = (i + 1) * kStep;
+                const auto evs = g.update(d, ts, frame);
+                if (i == 0) id0 = d[0].track_id;
+                if (i == 17) id_back = d[0].track_id;
+                for (const auto& e : evs)
+                    if (at < 0 && e.type == EventType::UnknownDetected) {
+                        at = i;
+                        at_track = e.track_id;
+                    }
+                if (i == 17 || (i == at && seen_at == 0)) {
+                    const auto it = g.tracker().tracks().find(id0);
+                    if (it != g.tracker().tracks().end()) {
+                        const std::uint64_t age = ts - it->second.first_seen_ns;
+                        if (i == 17) {
+                            age_back = age;
+                            seen_back = it->second.seen_ns;
+                            calls_back = g.reidStats().calls;
+                        }
+                        if (i == at) {
+                            age_at = age;
+                            seen_at = it->second.seen_ns;
+                        }
+                    }
+                }
+            }
+            // 프레임 17: 얼린 박스와 IoU 1.0, 마지막 관측 뒤 1.2 s ≤ 2.0 s → 같은 트랙에 매칭
+            CHECK(id0 >= 0 && id_back == id0, "21g: the track keeps its id across a 1.2 s gap (id %d -> %d)", id0, id_back);
+            // 프레임 17: 나이 = (18 − 1) × 0.1 = 1.7 s ≥ 1.5 s (나이 기준이면 여기서 해석), 관측 = 프레임 1..5 의 0.5 s + 프레임 17 의 0.1 s
+            CHECK(age_back == 1'700'000'000ULL && seen_back == 600'000'000ULL && calls_back == 0 && at != 17,
+                  "21g: on re-acquisition age 1.7 s but observed 0.6 s -> no sample (age %llu ms, seen %llu ms, calls %lld, "
+                  "resolved at %d)", static_cast<unsigned long long>(age_back / 1'000'000ULL),
+                  static_cast<unsigned long long>(seen_back / 1'000'000ULL), calls_back, at);
+            // 프레임 f ≥ 17 의 관측 = 0.6 + (f − 17) × 0.1 s → 1.5 s 가 되는 f = 26 에 첫 표본(samples 1 → 바로 해석). 그때 나이 2.6 s
+            CHECK(at == 26 && at_track == id0 && seen_at == 1'500'000'000ULL && age_at == 2'600'000'000ULL &&
+                      g.reidStats().calls == 1,
+                  "21g: resolved when observed time reaches 1.5 s (frame %d want 26, seen %llu ms, age %llu ms, calls %lld)",
+                  at, static_cast<unsigned long long>(seen_at / 1'000'000ULL),
+                  static_cast<unsigned long long>(age_at / 1'000'000ULL), g.reidStats().calls);
         }
     }
 

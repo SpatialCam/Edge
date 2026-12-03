@@ -32,6 +32,9 @@ namespace edge::graph {
         // 생애 관리
         std::uint64_t first_seen_ns = 0;  // 최초 관측 (track age 기준)
         std::uint64_t last_seen_ns = 0;   // 최근 관측 (prune 기준: 이로부터 max_missed_sec 를 넘으면 제거)
+        // 관측 누적 시간: 매칭된 프레임마다 직전 처리 프레임과의 간격을 더한다(미관측 구간 제외, 프레임당 상한 0.5 s).
+        // 끊김 없이 보인 트랙은 나이(last_seen − first_seen)와 같다. Re-ID warm-up(ReIdPolicy::min_track_sec) 기준.
+        std::uint64_t seen_ns = 0;
         int hits = 0;          // 매칭 누적 횟수(연속성 신뢰도)
         int missed_frames = 0; // 연속 미매칭 횟수 (관측 게이트: >0 이면 이번 프레임 미관측 — prune 은 시간 기준)
 

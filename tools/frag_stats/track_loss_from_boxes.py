@@ -5,7 +5,7 @@
   trkbox: on frame=WxH ...                                   좌표계 (경계 판정)
   trkbox: ts=MS id=N c=C b=x,y,w,h cf=F h=H iou=V            매칭된 대상 클래스 트랙 (매 update)
   trkbox: spawn ts=MS id=N c=C b=... near=ID|- near_iou=V near_cd=D near_dt=MS dup=ID|- dup_iou=V
-  trkbox: prune ts=MS id=N c=C last=x,y,w,h hits=H age=MS since=MS
+  trkbox: prune ts=MS id=N c=C last=x,y,w,h hits=H age=MS [seen=MS] since=MS   (seen = 관측 누적, 예전 로그에는 없음)
   trkbox: clear n=K
   graph: trk=N 3D|2D disp=... r=... Z=... dwell=Ss d2=D/Rpx   (frag_from_debug_log.py 와 같은 줄, episode 판정)
 
@@ -36,7 +36,7 @@ BOX = re.compile(r"trkbox: ts=(\d+) id=(\d+) c=(-?\d+) b=(-?\d+),(-?\d+),(\d+),(
 SPAWN = re.compile(r"trkbox: spawn ts=(\d+) id=(\d+) c=(-?\d+) b=(-?\d+),(-?\d+),(\d+),(\d+) cf=([\d.]+) "
                    r"near=(\d+|-) near_iou=([\d.]+) near_cd=([\d.]+) near_dt=(\d+) dup=(\d+|-) dup_iou=([\d.]+)")
 PRUNE = re.compile(r"trkbox: prune ts=(\d+) id=(\d+) c=(-?\d+) last=(-?\d+),(-?\d+),(\d+),(\d+) hits=(\d+) "
-                   r"age=(\d+) since=(\d+)")
+                   r"age=(\d+)(?: seen=\d+)? since=(\d+)")
 G = re.compile(r"graph: trk=(\d+) (3D|2D) disp=([\d.]+) r=([\d.]+) Z=(-?[\d.]+) dwell=([\d.]+)s"
                r"(?: d2=([\d.]+)/([\d.]+)px)?")
 SETTLE = re.compile(r"graph settle: .*dwell=([\d.]+)s")
