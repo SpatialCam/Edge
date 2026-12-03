@@ -288,12 +288,14 @@ namespace edge::graph {
             float wait_sec = 30.0f;     // 최대 대기
             int every_n = 3;            // 대기 중 트랙을 n 프레임마다 채점 (CPU 비용)
             std::size_t max_pending = 8;   // 동시 대기 상한 — 넘으면 즉시 보냄(프레임 사본 메모리 상한)
+            int max_scores_per_frame = 2;  // 한 프레임 채점 상한(대기 해석 순간 1회 제외) — orchestrator 지연 상한, 리뷰 F-2
         };
         struct FaceStats {
             long long scored = 0, faces = 0;   // 채점 호출 / 얼굴 있음
             long long immediate = 0;           // 해석 순간 good → 즉시
             long long sent_good = 0, sent_timeout = 0, sent_lost = 0, sent_cut = 0, sent_overflow = 0;
             long long sent_no_face = 0;        // 보낼 때 얼굴 점수가 끝내 없었음(몸 crop)
+            long long moved = 0;               // 트랙 파편화로 대기를 새 트랙(같은 프로필)으로 옮김
             double total_ms = 0.0, max_ms = 0.0;
             bool disabled_by_error = false;
         };
@@ -734,6 +736,7 @@ namespace edge::graph {
         FacePhotoPolicy face_policy_;
         FaceStats face_stats_;
         std::map<int, PendingUnknown> pending_unknown_;   // track_id → 대기 (map: 순서 결정적)
+        long long face_frame_ = 0;                        // 채점 위상 분산(트랙마다 다른 프레임에)
         Event releasePending(PendingUnknown&& p, long long FaceStats::*reason);
     };
 }

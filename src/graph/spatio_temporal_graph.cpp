@@ -638,6 +638,7 @@ namespace edge::graph {
         policy.every_n = std::max(1, policy.every_n);
         policy.wait_sec = std::max(0.0f, policy.wait_sec);
         policy.max_pending = std::max<std::size_t>(1, policy.max_pending);
+        policy.max_scores_per_frame = std::max(1, policy.max_scores_per_frame);
         face_policy_ = policy;
         if (face_)
             spdlog::info("graph: face photo ON (send at score >= {:.2f}, else best within {:.0f}s, score every {} frame(s), "
@@ -669,6 +670,27 @@ namespace edge::graph {
     void SpatioTemporalGraph::updatePendingUnknowns(const cv::Mat& frame, std::uint64_t ts_ns, std::vector<Event>& out) {
         const auto wait_ns = static_cast<std::uint64_t>(static_cast<double>(face_policy_.wait_sec) * 1e9);
         const auto& tracks = tracker_.tracks();
+        ++face_frame_;
+        int scored_now = 0;
+        // 같은 사람이 새 트랙으로 이어졌으면(트랙 파편화 → 새 트랙이 같은 프로필로 재인식) 대기를 그 트랙으로 옮긴다.
+        // 안 하면 옛 트랙 소멸로 즉시 보내져 30 s 대기가 트랙 유지 시간(2 s)으로 줄어든다(리뷰 F-3).
+        std::vector<std::pair<int, int>> rekey;
+        for (const auto& kv : pending_unknown_) {
+            if (tracks.count(kv.first)) continue;
+            for (const auto& tk : tracks) {
+                if (tk.second.profile_id != kv.second.event.profile_id || pending_unknown_.count(tk.first)) continue;
+                rekey.emplace_back(kv.first, tk.first);
+                break;
+            }
+        }
+        for (const auto& rk : rekey) {
+            auto node = pending_unknown_.extract(rk.first);
+            spdlog::info("graph: face {} photo wait moves trk={} -> trk={} (same profile)", node.mapped().event.profile_id,
+                         rk.first, rk.second);
+            node.key() = rk.second;
+            pending_unknown_.insert(std::move(node));
+            ++face_stats_.moved;
+        }
         for (auto it = pending_unknown_.begin(); it != pending_unknown_.end();) {
             PendingUnknown& p = it->second;
             const auto ti = tracks.find(it->first);
@@ -679,18 +701,26 @@ namespace edge::graph {
                 why = &FaceStats::sent_cut;    // 채점기가 오류로 꺼짐 → 더 기다릴 이유 없음
             } else {
                 const Track& t = ti->second;
-                if (!frame.empty() && t.missed_frames == 0 && (++p.frames % face_policy_.every_n) == 0) {
+                // 위상 = (프레임 + track_id) mod every_n → 대기 트랙들이 같은 프레임에 몰리지 않게, 그래도 넘치면 상한
+                ++p.frames;
+                if (!frame.empty() && t.missed_frames == 0 && scored_now < face_policy_.max_scores_per_frame &&
+                    (face_frame_ + it->first) % face_policy_.every_n == 0) {
+                    ++scored_now;
                     const auto sc = faceScore(frame, t.box);
-                    spdlog::debug("graph: face trk={} score={} best={:.2f} box={}x{}", it->first,
-                                  sc ? fmt::format("{:.3f}", *sc) : std::string("none"), p.best, t.box.width, t.box.height);
+                    if (spdlog::should_log(spdlog::level::debug))
+                        spdlog::debug("graph: face trk={} score={} best={:.2f} box={}x{}", it->first,
+                                      sc ? fmt::format("{:.3f}", *sc) : std::string("none"), p.best, t.box.width,
+                                      t.box.height);
                     if (sc && *sc > p.best) {
                         const cv::Rect roi = t.box & cv::Rect(0, 0, frame.cols, frame.rows);
                         if (roi.area() > 0) {
+                            cv::Mat keep = frame.clone();      // 먼저 복사(실패하면 점수도 그대로)
+                            cv::Mat crop = keep(roi).clone();
+                            p.best_frame = std::move(keep);
+                            std::get<UnknownData>(p.event.payload).snapshot = std::move(crop);
+                            p.event.box = t.box;   // 사진과 같은 프레임의 박스 (서버가 keyframe 에서 crop)
                             p.best = *sc;
                             p.best_ns = ts_ns;
-                            p.best_frame = frame.clone();
-                            p.event.box = t.box;   // 사진과 같은 프레임의 박스 (서버가 keyframe 에서 crop)
-                            std::get<UnknownData>(p.event.payload).snapshot = p.best_frame(roi).clone();
                         }
                     }
                     if (sc && *sc >= face_policy_.good) why = &FaceStats::sent_good;

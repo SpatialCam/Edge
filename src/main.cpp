@@ -653,8 +653,15 @@ int main() {
                                                 static_cast<double>(graph_params.fall_window_sec + graph_params.lead_fall_sec),
                                                 static_cast<double>(graph_params.lead_transit_sec)}) + 1.0;
         const double exit_late_sec = static_cast<double>(graph_params.tracker.max_missed_sec) + graph_params.lead_transit_sec + 1.0;
+        // 얼굴 사진 대기(F): UnknownDetected 가 클립 대상이면 해석 순간보다 최대 FACE_WAIT_SEC(+ 트랙 소멸 판정) 늦게
+        // 수용된다 → 그만큼 더 거슬러 올라간다(안 하면 30 s 대기 뒤 "older than ring window -> no clip", 리뷰 F-1).
+        const bool face_clip = !cfg.face_model.empty() && cfg.reid_enabled && clipWanted(cfg.clip_event_types,
+                                                                                         graph::EventType::UnknownDetected);
+        const double face_late_sec = face_clip ? static_cast<double>(cfg.face_wait_sec.value_or(30.0f)) +
+                                                     graph_params.tracker.max_missed_sec + 1.0
+                                               : 0.0;
         const double late_sec = std::max({6.0, static_cast<double>(graph_params.tracker.max_missed_sec) + 1.0,
-                                          merge_late_sec, onset_late_sec, exit_late_sec});
+                                          merge_late_sec, onset_late_sec, exit_late_sec, face_late_sec});
         rp.ring.window_ns = rp.pre_ns + rp.post_ns + 1'000'000'000ULL + secToNs(static_cast<float>(late_sec));
         // 바이트 상한 = 설정 비트레이트로 window 를 채우는 양의 2배(키프레임/장면 변화 여유), 최소 16 MiB.
         const double ring_bytes = cfg.clip.bitrate_kbps * 1000.0 / 8.0 * (rp.ring.window_ns / 1e9) * 2.0;
@@ -868,7 +875,8 @@ int main() {
                 spdlog::info("graph: input lost -> closed {} loitering episode(s), tracks cleared",
                              ended.size());
                 // 프레임이 없으니 keyframe 없음(비어도 됨), frame_width/height 도 0(모름). 클립은 수용 훅에서
-                // 요청 → 링의 끊기기 직전 구간. 예외: 얼굴 대기 UnknownDetected 는 graph 가 고른 사진 프레임을 싣는다.
+                // 요청 → 링의 끊기기 직전 구간. 예외: 얼굴 대기 UnknownDetected 는 graph 가 고른 사진 프레임을 싣고
+                // frame_width/height 도 그 프레임 크기다(adoptGraphKeyframe).
                 for (auto& ev : ended) {
                     adoptGraphKeyframe(ev, clip_recorder && clip_live.load(), cfg);
                     event_queue.push(std::move(ev));

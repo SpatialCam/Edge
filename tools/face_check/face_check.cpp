@@ -39,6 +39,10 @@ int main(int argc, char** argv) {
     CHECK(near(YuNetFaceScorer::quality(small, 2.0, 40), 0.9f), "same face in a 2x downscaled crop counts as 40 px (%.3f)",
           YuNetFaceScorer::quality(small, 2.0, 40));
 
+    // 고개 30° 기울임(roll): 눈 (20,20)-(46,35), 코는 눈 가운데의 수직 이등분선 위 → 정면 그대로 conf
+    float roll[15] = {0, 0, 60, 70, 20, 20, 46, 35, 24.0f, 43.1f, 18, 55, 42, 55, 0.9f};
+    CHECK(YuNetFaceScorer::quality(roll, 1.0, 40) > 0.88f, "tilted frontal face keeps its score (%.3f)",
+          YuNetFaceScorer::quality(roll, 1.0, 40));
     std::printf("[c] missing model -> exception\n");
     bool threw = false;
     try {

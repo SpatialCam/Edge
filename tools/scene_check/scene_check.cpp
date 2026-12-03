@@ -2757,8 +2757,42 @@ namespace {
             g.setFaceScorer(&f, pol);
             const auto r = runFace(g, 1 + 9 + 1, 11);   // 해석 뒤 9..10 프레임
             const int waited = 10 - r.resolved_at;
-            CHECK(f.calls == 1 + waited / 3, "h: %d scorer calls for %d waiting frames (want %d)", f.calls, waited,
-                  1 + waited / 3);
+            CHECK(f.calls - 1 >= waited / 3 && f.calls - 1 <= waited / 3 + 1,
+                  "h: %d scorer calls for %d waiting frames (want 1 + %d..%d)", f.calls, waited, waited / 3, waited / 3 + 1);
+        }
+        {   // j) 트랙 파편화: 대기 중 옛 트랙이 사라지고 같은 프로필의 새 트랙이 있으면 대기를 옮긴다(즉시 보내지 않음)
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f;
+            f.seq = {std::nullopt};
+            graph::SpatioTemporalGraph::FacePhotoPolicy pol; pol.every_n = 1; pol.wait_sec = 100.0f;
+            g.setFaceScorer(&f, pol);
+            int sent_at = -1, sent_trk = -1;
+            for (int i = 0; i < 16; ++i) {
+                if (i == 12) f.seq = {0.9f};
+                cv::Mat frame(480, 640, CV_8UC3, cv::Scalar(i, 0, 0));
+                std::vector<inference::Detection> d;
+                if (i < 4) d.push_back(det(100, 100, 80, 240));     // 트랙 A
+                else d.push_back(det(150, 300, 80, 170));           // 새 트랙 B (IoU 작음, 같은 bucket = 같은 사람)
+                for (const auto& e : g.update(d, static_cast<std::uint64_t>(i + 1) * 100 * kMs, frame))
+                    if (e.type == EventType::UnknownDetected) { sent_at = i; sent_trk = e.track_id; }
+            }
+            CHECK(g.faceStats().moved == 1 && g.faceStats().sent_lost == 0 && g.faceStats().sent_good == 1 && sent_at == 12,
+                  "j: wait moved to the new track (moved %lld, lost %lld), sent on the good face at frame %d (trk %d)",
+                  g.faceStats().moved, g.faceStats().sent_lost, sent_at, sent_trk);
+        }
+        {   // k) 한 프레임 채점 상한 2: 대기 3명, every_n 1 → 프레임마다 2회
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f;
+            graph::SpatioTemporalGraph::FacePhotoPolicy pol; pol.every_n = 1; pol.wait_sec = 100.0f;
+            g.setFaceScorer(&f, pol);
+            int max_per_frame = 0;
+            for (int i = 0; i < 6; ++i) {
+                cv::Mat frame(480, 640, CV_8UC3, cv::Scalar(i, 0, 0));
+                std::vector<inference::Detection> d{det(100, 100, 80, 240), det(300, 100, 80, 240), det(500, 100, 80, 240)};
+                const int before = f.calls;
+                g.update(d, static_cast<std::uint64_t>(i + 1) * 100 * kMs, frame);
+                if (i > 0) max_per_frame = std::max(max_per_frame, f.calls - before);
+            }
+            CHECK(g.pendingUnknowns() == 3 && max_per_frame == 2, "k: 3 waiting, at most %d scores per frame (want 2)",
+                  max_per_frame);
         }
         {   // i) 대기 상한 1: 두 번째 Unknown 은 즉시 (overflow)
             FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f;

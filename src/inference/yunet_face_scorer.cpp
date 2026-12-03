@@ -26,8 +26,10 @@ namespace edge::inference {
         const double eye = std::sqrt(ex * ex + ey * ey);
         double frontal = 0.0;
         if (eye > 1e-6) {
-            const double mid = (static_cast<double>(r[4]) + r[6]) * 0.5;
-            frontal = std::clamp(1.0 - 2.0 * std::fabs(static_cast<double>(r[8]) - mid) / eye, 0.0, 1.0);
+            // 코가 두 눈 가운데에서 눈 축 방향으로 얼마나 벗어났나(고개 기울임(roll)에도 맞게 눈 축에 투영)
+            const double mx = (static_cast<double>(r[4]) + r[6]) * 0.5, my = (static_cast<double>(r[5]) + r[7]) * 0.5;
+            const double off = ((static_cast<double>(r[8]) - mx) * ex + (static_cast<double>(r[9]) - my) * ey) / eye;
+            frontal = std::clamp(1.0 - 2.0 * std::fabs(off) / eye, 0.0, 1.0);
         }
         const double conf = std::clamp(static_cast<double>(r[14]), 0.0, 1.0);
         return static_cast<float>(conf * size * (0.5 + 0.5 * frontal));
@@ -54,9 +56,16 @@ namespace edge::inference {
         cv::Mat faces;
         det_->detect(crop, faces);
         if (faces.empty() || faces.cols < 15) return std::nullopt;
+        // 이 사람의 얼굴만: 얼굴 중심이 박스 가운데 70% 폭 안이어야 한다 — 겹친 옆 사람 얼굴로 good 이 나지 않게(리뷰 F-4).
+        // 완전한 해결은 아님(바로 앞뒤로 겹치면 남음).
+        const double inner_lo = top.width * 0.15 / scale, inner_hi = top.width * 0.85 / scale;
         float best = -1.0f;
-        for (int i = 0; i < faces.rows; ++i)
-            best = std::max(best, quality(faces.ptr<float>(i), scale, p_.min_face_px));
+        for (int i = 0; i < faces.rows; ++i) {
+            const float* r = faces.ptr<float>(i);
+            const double cx = static_cast<double>(r[0]) + r[2] * 0.5;
+            if (cx < inner_lo || cx > inner_hi) continue;
+            best = std::max(best, quality(r, scale, p_.min_face_px));
+        }
         if (best < 0.0f) return std::nullopt;
         return best;
     }
