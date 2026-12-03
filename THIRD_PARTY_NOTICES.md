@@ -9,6 +9,8 @@
 - 쓰는 곳: `src/inference/yunet_face_scorer.cpp` (UnknownDetected 얼굴 사진 고르기, `FACE_MODEL`)
 - 논문(인용 요청, 라이선스 조건 아님): Wu, Peng, Yu, "YuNet: A Tiny Millisecond-level Face Detector",
   Machine Intelligence Research, 2023.
+- 학습 데이터 주의: 학습 데이터 WIDER FACE 는 비상업 연구용으로 공개된 데이터셋이다. 가중치는 MIT 로 배포되지만
+  데이터 유래 위험은 남는다.
 
 ```
 MIT License

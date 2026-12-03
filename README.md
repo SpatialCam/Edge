@@ -6,7 +6,7 @@ SpatialCam 의 Jetson Orin Nano 엣지 파이프라인. GStreamer 캡처, YOLO +
 
 - C++17, CMake 3.16+
 - GStreamer 1.20+
-- OpenCV 4.5+
+- OpenCV 4.5.4+ (objdetect·dnn 모듈 필요 — cv::FaceDetectorYN)
 - TensorRT, CUDA
 - Redis (로컬 캐시)
 - gRPC (서버 통신)
