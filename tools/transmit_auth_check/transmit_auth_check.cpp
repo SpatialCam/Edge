@@ -26,6 +26,8 @@
 //      찍히지 않음, 실패가 이어지면 주기 요약 warn(건수·마지막 사유) 1회, 진짜 단절은 warn 1회 + 복구 1회,
 //      막힌 클립 뒤의 진짜 단절·인증 거부 뒤 재실패는 첫 warn 이 다시 나옴, 집계 창은 성공·주기 넘는 공백으로 닫힘
 //  14) GrpcClipSender::Params 기본값 고정: stream_timeout 60 s (8162859 — 헤더만 씀, gRPC 링크 불필요)
+//  15) 클립 스풀 권한(가족 영상): umask 022 에서도 디렉터리 0700 · 파일 0600, 열린 기존 디렉터리·0644 파일은 좁혀서
+//      그대로 복구, 하위 디렉터리가 심볼릭 링크면 디스크를 쓰지 않음
 //
 // 실행: ./transmit_auth_check   (실패 시 exit 1)
 
@@ -1317,6 +1319,72 @@ namespace {
         CHECK(p.stream_timeout == std::chrono::milliseconds(60000), "clip stream_timeout %lld ms (want 60000)",
               static_cast<long long>(p.stream_timeout.count()));
     }
+
+    mode_t modeOf(const std::string& p) {
+        struct stat st{};
+        return ::lstat(p.c_str(), &st) == 0 ? (st.st_mode & 07777) : 07777;
+    }
+
+    void testSpoolPermissions() {
+        std::printf("[15] clip spool permissions (dirs 0700, files 0600)\n");
+        const mode_t old = ::umask(022);   // 흔한 기본값: 그냥 만들면 0755 / 0644 가 된다
+        // 15a 새 스풀
+        {
+            clip::ClipSpool::Params sp;
+            sp.root = g_dir + "/spool15a";
+            sp.fsync = false;
+            clip::ClipSpool spool(sp);
+            const auto r = spool.put("ev-a", 1000, ".mp4", "meta", std::string(64, 'x'));
+            const std::string pend = sp.root + "/pending/0000000001000_ev-a";
+            CHECK(r == clip::ClipSpool::PutResult::Disk && modeOf(sp.root) == 0700 && modeOf(sp.root + "/tmp") == 0700 &&
+                      modeOf(sp.root + "/pending") == 0700 && modeOf(sp.root + "/dead") == 0700,
+                  "15a: new spool dirs are 0700 under umask 022 (root %o pending %o)", modeOf(sp.root),
+                  modeOf(sp.root + "/pending"));
+            CHECK(modeOf(pend + ".mp4") == 0600 && modeOf(pend + ".hdr") == 0600,
+                  "15a: clip and meta files are 0600 (payload %o, hdr %o)", modeOf(pend + ".mp4"), modeOf(pend + ".hdr"));
+        }
+        // 15b 이전 버전이 남긴 열린 디렉터리 + 0644 클립 → 좁혀서 그대로 복구(지우지 않음)
+        {
+            const std::string root = g_dir + "/spool15b";
+            ::mkdir(root.c_str(), 0755);
+            ::mkdir((root + "/pending").c_str(), 0755);
+            const std::string pend = root + "/pending/0000000002000_ev-b";
+            writeFile(pend + ".mp4", std::string(32, 'y'), 0644);
+            writeFile(pend + ".hdr", "meta", 0644);
+            clip::ClipSpool::Params sp;
+            sp.root = root;
+            sp.fsync = false;
+            clip::ClipSpool spool(sp);
+            CHECK(spool.stats().disk_ok && spool.stats().recovered == 1 && spool.stats().pending == 1,
+                  "15b: old 0644 clip is kept and recovered (disk_ok %d, recovered %llu)", spool.stats().disk_ok,
+                  static_cast<unsigned long long>(spool.stats().recovered));
+            CHECK(modeOf(root) == 0700 && modeOf(root + "/pending") == 0700 && modeOf(pend + ".mp4") == 0600 &&
+                      modeOf(pend + ".hdr") == 0600,
+                  "15b: open dirs narrowed to 0700 and files to 0600 (root %o pending %o mp4 %o hdr %o)", modeOf(root),
+                  modeOf(root + "/pending"), modeOf(pend + ".mp4"), modeOf(pend + ".hdr"));
+        }
+        // 15c 하위 디렉터리가 심볼릭 링크 → 디스크 안 씀(메모리로 강등), 링크 대상에 아무것도 안 생김
+        {
+            const std::string root = g_dir + "/spool15c", elsewhere = g_dir + "/spool15c_elsewhere";
+            ::mkdir(root.c_str(), 0700);
+            ::mkdir(elsewhere.c_str(), 0755);
+            const int sl = ::symlink(elsewhere.c_str(), (root + "/pending").c_str());
+            clip::ClipSpool::Params sp;
+            sp.root = root;
+            sp.fsync = false;
+            clip::ClipSpool spool(sp);
+            const auto r = spool.put("ev-c", 3000, ".mp4", "meta", std::string(16, 'z'));
+            std::error_code ec;
+            CHECK(sl == 0 && !spool.stats().disk_ok && r == clip::ClipSpool::PutResult::Memory &&
+                      std::filesystem::is_empty(elsewhere, ec) && modeOf(elsewhere) == 0755,
+                  "15c: symlinked pending/ -> disk not used, clip kept in memory, link target untouched (disk_ok %d)",
+                  spool.stats().disk_ok);
+        }
+        ::umask(old);
+        std::error_code ec;
+        for (const char* sub : {"spool15a", "spool15b", "spool15c", "spool15c_elsewhere"})
+            std::filesystem::remove_all(g_dir + "/" + sub, ec);
+    }
 }  // namespace
 
 int main() {
@@ -1342,6 +1410,7 @@ int main() {
     testSharedGate();
     testUploaderTransientLogs();
     testClipSenderDefaults();
+    testSpoolPermissions();
 
     ::rmdir(g_dir.c_str());
     std::printf("\ntransmit_auth_check: %d passed, %d failed, %d skipped\n", g_pass, g_fail, g_skip);

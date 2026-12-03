@@ -54,9 +54,11 @@ namespace edge::clip {
         }
 
         // 쓰기 + (선택) fsync. 실패 시 errno 를 남기고 false.
+        // 권한 0600: 클립·메타 = 가족 영상. open mode 는 umask 에 깎이고 이미 있던 파일(O_TRUNC)에는 안 먹으므로 fchmod 로 확정.
         bool writeAll(const std::string& path, const std::string& data, bool do_fsync) {
-            const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
             if (fd < 0) return false;
+            if (::fchmod(fd, 0600) != 0) { const int e = errno; ::close(fd); errno = e; return false; }
             const char* p = data.data();
             std::size_t left = data.size();
             while (left > 0) {
@@ -99,6 +101,30 @@ namespace edge::clip {
         }
 
         void unlinkQuiet(const std::string& p) { ::unlink(p.c_str()); }
+
+        // 내 소유 디렉터리인지 보고 group/other 권한을 지운다(0700). follow = 심볼릭 링크를 따라감(root 만:
+        // 사용자가 정한 경로라 외장 디스크 링크 등 허용, 대신 그 끝이 내 소유여야 함). 하위 디렉터리는 링크 거부 —
+        // 남이 바꿔 둔 링크로 클립이 다른 곳에 쓰이지 않게. 남의 소유·링크·디렉터리 아님 → false(+errno).
+        // quiet = 방금 만든 디렉터리(umask 로 0755 등이 된 것)라 좁혀도 경고하지 않음 — 이미 있던 열린 디렉터리만 warn.
+        bool privateDir(const std::string& d, bool follow, bool quiet) {
+            struct stat st{};
+            if ((follow ? ::stat(d.c_str(), &st) : ::lstat(d.c_str(), &st)) != 0) return false;
+            if (!S_ISDIR(st.st_mode)) {
+                spdlog::error("clip spool: {} is not a directory{} -> disk not used", d, follow ? "" : " (symlink?)");
+                errno = ENOTDIR;
+                return false;
+            }
+            if (st.st_uid != ::geteuid()) {
+                spdlog::error("clip spool: {} is owned by uid {} (not {}) -> disk not used", d, st.st_uid, ::geteuid());
+                errno = EPERM;
+                return false;
+            }
+            if ((st.st_mode & 077) != 0) {
+                if (::chmod(d.c_str(), 0700) != 0) return false;
+                if (!quiet) spdlog::warn("clip spool: {} was mode {:o} -> 0700 (clips are private video)", d, st.st_mode & 0777);
+            }
+            return true;
+        }
     }
 
     ClipSpool::ClipSpool(Params p) : p_(std::move(p)) {
@@ -127,9 +153,11 @@ namespace edge::clip {
 
     bool ClipSpool::ensureDirs() {
         std::error_code ec;
-        for (const auto* d : {&tmp_, &pending_, &dead_}) {
-            fs::create_directories(*d, ec);
-            if (ec || !fs::is_directory(*d, ec)) { errno = ec ? ec.value() : ENOTDIR; return false; }
+        // root 먼저: 하위를 만들기 전에 root 소유·권한을 확인(0700) — 하위가 잠깐이라도 열린 부모 아래 생기지 않게
+        for (const auto* d : {&p_.root, &tmp_, &pending_, &dead_}) {
+            const bool created = fs::create_directories(*d, ec);
+            if (ec) { errno = ec.value(); return false; }
+            if (!privateDir(*d, d == &p_.root, created)) return false;
         }
         // 실제로 쓸 수 있는지(읽기 전용 마운트 등)는 작은 파일로 확인
         const std::string probe = tmp_ + "/.probe";
@@ -145,6 +173,16 @@ namespace edge::clip {
             fs::remove(de.path(), ec);
             ++st_.removed_partial;
         }
+        // 0600 이전 버전이 남긴 파일(0644)은 권한만 좁힌다 — 지우지 않음(아직 안 보낸 클립 보존)
+        int narrowed = 0;
+        for (const auto* d : {&pending_, &dead_})
+            for (const auto& de : fs::directory_iterator(*d, ec)) {
+                struct stat st{};
+                if (::lstat(de.path().c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 077) != 0 &&
+                    st.st_uid == ::geteuid() && ::chmod(de.path().c_str(), 0600) == 0)
+                    ++narrowed;
+            }
+        if (narrowed) spdlog::info("clip spool: {} existing file(s) narrowed to 0600", narrowed);
         // 2) pending/: .hdr 있는 것만 완성. payload 만 있으면 반쪽 commit → 삭제
         std::map<std::string, std::string> payloads;   // stem → ext
         std::vector<std::string> hdrs;
