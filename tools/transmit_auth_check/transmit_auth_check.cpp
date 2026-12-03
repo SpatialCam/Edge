@@ -1717,6 +1717,38 @@ namespace {
             CHECK(r.end == DE::Aborted && r.waited >= ms(140) && r.waited < ms(500),
                   "17e: second signal ends the grace (%lld ms)", static_cast<long long>(r.waited.count()));
         }
+        {   // g) 유예 전의 실패(오래된 Transient)로는 건너뛰지 않음 — 지금 서버가 받으면 끝까지 보냄 (리뷰 J3-1)
+            clip::ClipSpool spool(clip::ClipSpool::Params{});
+            SlowClipSender s;
+            s.delay = ms(60);
+            s.script = {clip::ClipOutcome::Transient};
+            clip::ClipUploader::Params gp = up;
+            gp.backoff_base = ms(3000);   // backoff 대기 중에 유예가 시작 → drain 이 깨워야 함
+            gp.backoff_max = ms(3000);
+            clip::ClipUploader u(gp, spool, s);
+            put(spool, 2);
+            u.start();
+            waitUntil([&] { return u.stats().transient == 1; }, ms(1000));
+            std::this_thread::sleep_for(ms(30));
+            const auto r = u.drain(ms(4000), nullptr);
+            u.stop();
+            CHECK(r.end == DE::Empty && s.ok == 2 && r.waited < ms(1500),
+                  "17g: an old failure does not skip the grace; drain wakes the backoff (end=%d ok=%d %lld ms)",
+                  static_cast<int>(r.end), s.ok.load(), static_cast<long long>(r.waited.count()));
+        }
+        {   // h) 유예 중 인증 거부 → 바로(credentials)
+            clip::ClipSpool spool(clip::ClipSpool::Params{});
+            SlowClipSender s;
+            s.script = {clip::ClipOutcome::Unauthorized};
+            clip::ClipUploader u(up, spool, s);
+            u.start();
+            put(spool, 1);
+            const auto r = u.drain(ms(5000), nullptr);
+            u.stop();
+            CHECK(r.end == DE::Unreachable && r.waited < ms(1000) && r.left == 1,
+                  "17h: credentials rejected during the grace ends it early (%lld ms)",
+                  static_cast<long long>(r.waited.count()));
+        }
         {   // f) 업로더가 안 돌면(시작 전·이미 stop) 바로
             clip::ClipSpool spool(clip::ClipSpool::Params{});
             SlowClipSender s;

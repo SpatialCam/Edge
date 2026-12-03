@@ -57,6 +57,10 @@ namespace edge::clip {
                                                   std::chrono::milliseconds poll) {
         DrainResult r;
         const auto t0 = std::chrono::steady_clock::now();
+        poll = std::max(poll, std::chrono::milliseconds(1));
+        blocked_ = 0;   // 오래전 실패는 묻지 않는다 — 유예 중 결과로만 판단
+        notify();       // idle·backoff 대기 중인 워커를 바로 깨움(한 번만 — 매번 깨우면 유예 중 backoff 가 사라짐)
+        int why_blocked = 0;
         auto left = [&] {
             const auto s = spool_.stats();
             return s.pending + s.memory;
@@ -68,16 +72,25 @@ namespace edge::clip {
             if (!running_.load()) { r.end = DrainEnd::NotRunning; break; }
             if (grace.count() <= 0 || r.waited >= grace) { r.end = DrainEnd::Timeout; break; }
             if (abort && abort->load()) { r.end = DrainEnd::Aborted; break; }
-            if (unreachable_.load() || gate_->holdUntil(Clock::now())) { r.end = DrainEnd::Unreachable; break; }
-            notify();   // idle 대기 중이면 바로 다음 클립으로
+            why_blocked = blocked_.load();
+            if (why_blocked == 0 && gate_->holdUntil(Clock::now())) why_blocked = 2;
+            if (why_blocked != 0) { r.end = DrainEnd::Unreachable; break; }
             std::this_thread::sleep_for(std::min(poll, grace - r.waited));
         }
         if (grace.count() > 0) {
-            static constexpr const char* kWhy[] = {"all sent", "grace over", "second signal", "server unreachable",
-                                                   "uploader not running"};
-            spdlog::info("clip upload: shutdown grace {} after {:.1f}s (limit {:.1f}s), {} clip(s) left in the spool "
-                         "for the next run", kWhy[static_cast<int>(r.end)], r.waited.count() / 1000.0,
-                         grace.count() / 1000.0, r.left);
+            const char* why = r.end == DrainEnd::Empty     ? "all sent"
+                              : r.end == DrainEnd::Timeout ? "grace over"
+                              : r.end == DrainEnd::Aborted ? "skipped by a signal"
+                              : r.end == DrainEnd::NotRunning ? "uploader not running"
+                              : why_blocked == 1 ? "server unreachable"
+                              : why_blocked == 2 ? "credentials rejected"
+                                                 : "server has no clip service";
+            if (r.left == 0)
+                spdlog::info("clip upload: shutdown grace: {} in {:.1f}s (limit {:.1f}s)", why, r.waited.count() / 1000.0,
+                             grace.count() / 1000.0);
+            else
+                spdlog::info("clip upload: shutdown grace: {} after {:.1f}s (limit {:.1f}s), about {} clip(s) stay in the "
+                             "spool for the next run", why, r.waited.count() / 1000.0, grace.count() / 1000.0, r.left);
         }
         return r;
     }
@@ -111,8 +124,10 @@ namespace edge::clip {
             return true;
         }
 
-        unreachable_ = r.outcome == ClipOutcome::Transient || r.outcome == ClipOutcome::Unauthorized ||
-                       r.outcome == ClipOutcome::Unsupported;
+        blocked_ = r.outcome == ClipOutcome::Transient      ? 1
+                   : r.outcome == ClipOutcome::Unauthorized ? 2
+                   : r.outcome == ClipOutcome::Unsupported  ? 3
+                                                            : 0;
         switch (r.outcome) {
         case ClipOutcome::Ok: {
             spool_.done(*item);

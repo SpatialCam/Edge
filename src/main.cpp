@@ -61,13 +61,15 @@
 using namespace edge;
 
 std::atomic<bool> g_running{true};
-// 두 번째 SIGINT/SIGTERM = 종료 유예(클립 업로드 마무리)를 건너뜀. 그 뒤 신호는 기본 동작(즉시 종료)으로 —
-// 종료 경로 어딘가가 멈춰도 사용자가 끝낼 수 있게. signal() 은 async-signal-safe(POSIX), 원자 변수는 lock-free.
+// 종료 중(루프를 나온 뒤 — 첫 신호든 파일 끝이든) 받은 SIGINT/SIGTERM = 종료 유예(클립 업로드 마무리)를 건너뜀.
+// 그 뒤 신호는 기본 동작(즉시 종료)으로 — 종료 경로 어딘가가 멈춰도 사용자가 끝낼 수 있게(갤러리는 유예 전에 저장됨).
+// signal() 은 async-signal-safe(POSIX), 원자 변수는 lock-free.
 std::atomic<bool> g_skip_grace{false};
-void on_signal(int sig) {
+void on_signal(int) {
     if (!g_running.exchange(false)) {
         g_skip_grace.store(true);
-        std::signal(sig, SIG_DFL);
+        std::signal(SIGINT, SIG_DFL);
+        std::signal(SIGTERM, SIG_DFL);
     }
 }
 
@@ -1338,6 +1340,8 @@ int main() {
     grabber.stop();
     yolo_worker.stop();
     depth_worker.stop();
+    // 루프를 나왔다(신호든 파일 끝이든) → 이제 오는 신호는 "종료 중" 신호: 클립 유예를 건너뛰고, 그다음은 기본 동작.
+    g_running.store(false);
     orchestrator.stop();
     // 동기화: 폴링을 멈추고 이미 받은 변경을 적용·저장(종료 직전에 온 삭제도 파일에 반영). 못 받은 것은 다음 실행이
     // 저장된 version 부터 다시 받는다.
@@ -1405,6 +1409,18 @@ int main() {
     // 다음 실행이 스풀에서 이어 보낸다.
     if (clip_recorder) clip_recorder->flush();
     if (clip_packager) clip_packager->stop();
+    // 갤러리는 클립 유예 전에 저장한다 — 유예가 서비스 관리자의 강제 종료(SIGKILL)나 연타한 Ctrl+C 에 걸려도 남게
+    // (프로필 동기화 적용은 위 orchestrator.stop 뒤에 끝났고, 이후 갤러리를 바꾸는 곳이 없다).
+    // orchestrator.stop() 이후라 갤러리를 만지는 스레드가 없다 → 경합 없이 저장.
+    if (gallery_save_enabled) {
+        std::string err;
+        if (identity::saveGallery(cfg.reid_gallery_file, gallery, &err)) {
+            spdlog::info("gallery: saved {} profile(s) to {}", gallery.size(), cfg.reid_gallery_file);
+            if (!err.empty())   // 교체는 됐지만 디렉터리 fsync 실패
+                spdlog::warn("gallery: {} -> a power cut may restore the previous file", err);
+        } else
+            spdlog::error("gallery: save failed: {}", err);
+    }
     // 유예(J3): 남은 클립을 마저 보낼 시간. 스풀이 비거나, 시간이 지나거나, 두 번째 신호, 서버 미도달이면 바로 다음으로.
     // 못 보낸 것은 stop() 이 끊고 디스크 스풀에 남긴다(다음 실행이 보냄). 상한 60 s(config) — 서비스 관리자의 강제 종료
     // 한도(systemd TimeoutStopSec 기본 90 s, docker stop 기본 10 s)보다 짧게 설정할 것(.env.example).
@@ -1435,15 +1451,5 @@ int main() {
                  dropped_pre_cut,
                  input_state == InputState::Up ? "" : " (input was down at shutdown)");
     spdlog::info("gallery: profiles={} (dim={})", gallery.size(), gallery.dim());
-    // orchestrator.stop() 이후라 갤러리를 만지는 스레드가 없다 → 경합 없이 저장.
-    if (gallery_save_enabled) {
-        std::string err;
-        if (identity::saveGallery(cfg.reid_gallery_file, gallery, &err)) {
-            spdlog::info("gallery: saved {} profile(s) to {}", gallery.size(), cfg.reid_gallery_file);
-            if (!err.empty())   // 교체는 됐지만 디렉터리 fsync 실패
-                spdlog::warn("gallery: {} -> a power cut may restore the previous file", err);
-        } else
-            spdlog::error("gallery: save failed: {}", err);
-    }
     return 0;
 }

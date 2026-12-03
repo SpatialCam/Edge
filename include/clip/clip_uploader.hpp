@@ -40,8 +40,9 @@ namespace edge::clip {
      * 종료: stop() 은 진행 중인 전송을 sender.cancel() 로 끊는다 → 느린 서버가 종료를 deadline 만큼 늦추지 않음.
      * 끊긴 클립은 스풀에 남아 다음 실행이 보낸다.
      * 유예 종료(post-freeze J3): stop() 전에 drain(grace) 을 부르면 워커가 평소처럼 보내는 동안 기다린다 — 스풀이 비거나,
-     * grace 가 지나거나, abort(두 번째 SIGINT)가 서거나, 서버에 닿지 않는 상태(마지막 결과가 Transient·Unauthorized·
-     * Unsupported 이거나 인증 보류 중)면 바로 돌아온다(어차피 못 보낼 것을 기다리지 않음). 그 뒤 stop() 이 남은 전송을 끊고,
+     * grace 가 지나거나, abort(종료 중 신호)가 서거나, 유예 중에 서버가 받지 않는 결과(Transient·Unauthorized·
+     * Unsupported)를 보거나 인증 보류 중이면 바로 돌아온다(어차피 못 보낼 것을 기다리지 않음). 유예 시작 때 이전 실패
+     * 기록은 지우고 backoff 대기 중인 워커를 깨운다 — 막 복구된 서버나 앞 클립만의 실패로 유예를 건너뛰지 않게. 그 뒤 stop() 이 남은 전송을 끊고,
      * 못 보낸 클립은 디스크 스풀에 남는다(유실 없음). 끊긴 스트림은 서버가 total_bytes 검증 전이라 저장하지 않는다(proto 계약).
      */
     class ClipUploader {
@@ -73,7 +74,7 @@ namespace edge::clip {
         void start();
         void stop();
 
-        enum class DrainEnd { Empty, Timeout, Aborted, Unreachable, NotRunning };
+        enum class DrainEnd { Empty, Timeout, Aborted, Unreachable, NotRunning };   // Unreachable = 서버가 받지 않음(미도달·거부)
         struct DrainResult {
             DrainEnd end = DrainEnd::NotRunning;
             std::chrono::milliseconds waited{0};
@@ -105,7 +106,9 @@ namespace edge::clip {
         bool woken_ = false;
         std::chrono::milliseconds delay_;
         bool server_down_ = false;   // 상태 전이 로그용
-        std::atomic<bool> unreachable_{false};   // 마지막 결과가 서버 미도달(Transient·Unauthorized·Unsupported) — drain 용
+        // 마지막 결과의 막힘 종류(0 = 없음/Ok, 1 Transient, 2 Unauthorized, 3 Unsupported) — drain 용. drain 시작 때 0 으로
+        // 지우고(오래전 실패로 유예를 건너뛰지 않게) 그 뒤 관측된 실패로만 끝낸다.
+        std::atomic<int> blocked_{0};
         void onTransient(const ClipSpool::Item& item, const std::string& detail);
         // Transient 로그 상태 (업로더 스레드 전용)
         std::string last_failed_name_;        // 마지막으로 Transient 였던 클립 (그 클립이 성공하면 비움)
