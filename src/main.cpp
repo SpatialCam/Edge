@@ -1111,7 +1111,7 @@ int main() {
     common::Worker<graph::Event> transmit_worker(
         "transmit", event_queue,
         [&](graph::Event ev) {
-            const transmit::EventStamp st = stamper.stamp(ev.timestamp_ns);
+            const transmit::EventStamp st = stamper.stamp(ev.timestamp_ns, ev.judgedNs());
             transmitter->send(ev);
             on_event_accepted(ev, st);
 

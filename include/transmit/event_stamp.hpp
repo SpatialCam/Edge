@@ -26,6 +26,9 @@ namespace edge::transmit {
         // graph 가 매긴 프로세스-로컬 번호(Loitering episode_seq)를 전역 키로 만들 때 쓴다
         // — 시계 환산값을 키로 쓰면 이벤트마다 따로 환산되어 수 ms 어긋날 수 있다.
         std::string instance_id;
+        // 판정 프레임의 벽시계(EventDTO.judged_wall_ms). wall_time_unix_ms 와 같은 순간·같은 방식으로 환산 → 차이가 정확.
+        // 0 = 모름(직접 만든 스탬프) → 매퍼가 wall_time_unix_ms 로 채운다.
+        std::int64_t judged_wall_ms = 0;
     };
 
     /**
@@ -62,7 +65,9 @@ namespace edge::transmit {
               instance_id_(std::move(camera_id) + '-' + std::to_string(start_unix_ms_)) {}
 
         // 시계를 주입하는 오버로드 (테스트용). 운영 코드는 아래 stamp(ts) 를 쓴다.
+        // judged_steady_ns = 판정 프레임(Event::judgedNs()). 0 = 발생 시각과 같음.
         EventStamp stamp(std::uint64_t event_steady_ns,
+                         std::uint64_t judged_steady_ns,
                          std::uint64_t steady_now_ns,
                          std::int64_t system_now_ms) {
             EventStamp s;
@@ -70,11 +75,15 @@ namespace edge::transmit {
             s.instance_id = instance_id_;
             s.wall_time_unix_ms =
                 steadyToWallMs(event_steady_ns, steady_now_ns, system_now_ms);
+            // 같은 now 로 환산 → judged − wall 이 steady 간격과 같다(ms 내림 차이 ±1 ms)
+            s.judged_wall_ms = judged_steady_ns
+                                   ? steadyToWallMs(judged_steady_ns, steady_now_ns, system_now_ms)
+                                   : s.wall_time_unix_ms;
             return s;
         }
 
-        EventStamp stamp(std::uint64_t event_steady_ns) {
-            return stamp(event_steady_ns, steadyNowNs(), systemNowMs());
+        EventStamp stamp(std::uint64_t event_steady_ns, std::uint64_t judged_steady_ns = 0) {
+            return stamp(event_steady_ns, judged_steady_ns, steadyNowNs(), systemNowMs());
         }
 
         std::int64_t startUnixMs() const { return start_unix_ms_; }

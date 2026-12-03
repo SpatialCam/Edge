@@ -107,7 +107,7 @@ namespace edge::transmit {
 
     void EventForwarder::accept(const graph::Event& ev) {
         // 스탬프는 이벤트당 정확히 1회, 여기서. 이후 재전송은 같은 bytes(같은 event_id).
-        const EventStamp st = stamper_.stamp(ev.timestamp_ns);
+        const EventStamp st = stamper_.stamp(ev.timestamp_ns, ev.judgedNs());
         std::string rec;
         try {
             rec = encoder_(ev, st);

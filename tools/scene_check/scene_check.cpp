@@ -819,6 +819,34 @@ namespace {
                   dto3.loitering().episode_start_wall_ms() == st.wall_time_unix_ms + 500,
               "8: STARTED episode_start_wall_ms = wall + 500 ms (got wall %+lld ms)",
               static_cast<long long>(dto3.loitering().episode_start_wall_ms() - st.wall_time_unix_ms));
+
+        // judged_wall_ms (proto 20): stamper 가 발생·판정을 같은 now 로 환산 → 차이 = steady 간격, DTO 에 실림
+        {
+            transmit::EventStamper sp("cam-j");
+            const std::uint64_t now = 100'000'000'000ULL;
+            const std::int64_t sys = 1'700'000'100'000LL;
+            Event f2 = ev;   // Fall: 발생 = 판정 − 2 s
+            f2.timestamp_ns = 90'000'000'000ULL;
+            f2.judged_ns = 92'000'000'000ULL;
+            const auto sj = sp.stamp(f2.timestamp_ns, f2.judgedNs(), now, sys);
+            edge::event::v1::EventDTO dj;
+            CHECK(dj.ParseFromString(transmit::encode(f2, "cam-j", sj)) && dj.wall_time_unix_ms() == sys - 10'000 &&
+                      dj.judged_wall_ms() == sys - 8'000,
+                  "8j: Fall judged_wall_ms = wall + 2000 ms (wall %+lld, judged %+lld)",
+                  static_cast<long long>(dj.wall_time_unix_ms() - sys), static_cast<long long>(dj.judged_wall_ms() - sys));
+            Event same = ev;   // judged_ns 0 → 판정 = 발생
+            same.timestamp_ns = 95'000'000'000ULL;
+            same.judged_ns = 0;
+            const auto ss2 = sp.stamp(same.timestamp_ns, same.judgedNs(), now, sys);
+            CHECK(ss2.judged_wall_ms == ss2.wall_time_unix_ms, "8j: judged_ns 0 -> judged = wall");
+            edge::event::v1::EventDTO dl;   // 직접 만든 스탬프(judged 0) → DTO 는 wall 로 채움(0 을 보내지 않음)
+            CHECK(dl.ParseFromString(transmit::encode(ev, "cam-1", st)) && dl.judged_wall_ms() == st.wall_time_unix_ms,
+                  "8j: a stamp without judged time sends wall time, never 0");
+            // 지연 전송(10 s 뒤 환산)에도 같은 값 — now 와 이벤트 시각이 함께 움직임
+            const auto late = sp.stamp(f2.timestamp_ns, f2.judgedNs(), now + 10'000'000'000ULL, sys + 10'000);
+            CHECK(late.wall_time_unix_ms == sj.wall_time_unix_ms && late.judged_wall_ms == sj.judged_wall_ms,
+                  "8j: stamping later gives the same wall and judged times");
+        }
     }
 #endif
 

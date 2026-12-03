@@ -123,6 +123,8 @@ namespace edge::transmit {
         out.set_camera_id(camera_id);
         out.set_event_id(stamp.event_id);
         out.set_wall_time_unix_ms(stamp.wall_time_unix_ms);
+        // 판정 프레임 시각(box·keyframe 의 시점). 직접 만든 스탬프(0)는 발생 시각으로 — 새 엣지는 0 을 보내지 않는다.
+        out.set_judged_wall_ms(stamp.judged_wall_ms ? stamp.judged_wall_ms : stamp.wall_time_unix_ms);
         // 판정 프레임 원본 px (0 = 모름 — 프레임 없이 닫힌 관측 단절 Ended). 서버 crop 비율용.
         out.set_frame_width(ev.frame_width);
         out.set_frame_height(ev.frame_height);
