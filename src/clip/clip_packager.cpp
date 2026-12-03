@@ -95,14 +95,20 @@ namespace edge::clip {
 
         const auto t0 = std::chrono::steady_clock::now();
         std::string err;
-        std::optional<std::string> mp4 = muxFragmentedMp4(c.packets, &err);
+        std::optional<std::string> mp4 = muxMp4(c.packets, &err);
         const double mux_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
         std::string payload, ext;
         ClipMeta m;
         if (mp4) {
-            if (!err.empty()) spdlog::warn("clip: {} {}", c.req.event_id, err);   // duration 보정 경고
+            // 구조 검사(샘플 위치·NAL 길이 사슬) — 어긋나면 디코더가 프레임을 잃는다(12-03 fMP4 결함). 검사 비용은
+            // 샘플 수에 비례(클립 1개 ≈ 300 샘플). 틀려도 보낸다(있는 것을 전달) — 대신 error 로 드러낸다.
+            std::string why;
+            const auto n = verifyMp4Samples(*mp4, &why);
+            if (!n || *n != c.packets.size())
+                spdlog::error("clip: {} mp4 structure check failed ({}; samples {} of {} packets)", c.req.event_id,
+                              n ? "count mismatch" : why, n ? *n : 0, c.packets.size());
             payload = std::move(*mp4);
             ext = ".mp4";
             m.content_type = "video/mp4";

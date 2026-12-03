@@ -3,9 +3,19 @@
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
 #include <gst/app/gstappsrc.h>
+#include <spdlog/spdlog.h>
 
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <memory>
+#include <mutex>
+
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace edge::clip {
 
@@ -16,78 +26,92 @@ namespace edge::clip {
 
         void setErr(std::string* e, std::string msg) { if (e) *e = std::move(msg); }
 
-        // 대기 상한: 정상 mux 는 ~1 MB 에 수~수십 ms. 멈춘 파이프라인이 클립 워커를 영원히 잡지 않게.
+        // 대기 상한: 정상 mux 는 ~1.5 MB 에 수~수십 ms. 멈춘 파이프라인이 클립 워커를 영원히 잡지 않게.
         constexpr GstClockTime kPullTimeout = 5 * GST_SECOND;
 
-        // ---- moov duration 보정 ----
-        // streamable fMP4 는 길이를 모른다는 전제로 mvhd/tkhd/mdhd/mehd duration 을 0 으로 쓴다.
-        // 그러면 브라우저가 받은 fragment 만큼만 길이로 보고, 로드 직후 이벤트 지점(+PRE)으로
-        // seek 할 수 없다(실측: duration 3 s, seek 9 s 실패). 클립은 mux 시점에 전체 길이를 알므로
-        // 고정 폭 필드를 제자리에서 덮어쓴다 — 바이트 길이 불변, seek 가능한 출력/임시 파일 불필요.
+        // ---- faststart 임시 파일 (헤더 설명 참고) ----
+        constexpr std::time_t kStaleSec = 600;   // 이보다 오래된 mux-* 는 죽은 프로세스의 잔여물
+
+        // $TMPDIR(없으면 /tmp)/spatialcam-mux-<uid>: 없으면 0700 으로 만들고, 있으면 "내 소유 · 진짜 디렉터리 ·
+        // group/other 권한 없음"을 확인한다(남이 미리 만들어 둔 디렉터리·심볼릭 링크로 파일을 가로채지 못하게).
+        std::string privateMuxDir(std::string* why) {
+            const char* t = std::getenv("TMPDIR");
+            std::string dir = (t && *t) ? t : "/tmp";
+            dir += "/spatialcam-mux-" + std::to_string(::getuid());
+            if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
+                setErr(why, "mkdir " + dir + ": " + std::strerror(errno));
+                return {};
+            }
+            struct stat st{};
+            if (::lstat(dir.c_str(), &st) != 0) {
+                setErr(why, "lstat " + dir + ": " + std::strerror(errno));
+                return {};
+            }
+            if (!S_ISDIR(st.st_mode) || st.st_uid != ::getuid() || (st.st_mode & 077) != 0) {
+                setErr(why, dir + " is not a private directory (want own directory, mode 0700)");
+                return {};
+            }
+            return dir;
+        }
+
+        // 잔여 임시 파일 정리(프로세스당 1회). 다른 프로세스(clip_check 등)가 지금 쓰는 파일은 새것이라 남는다.
+        void sweepStale(const std::string& dir) {
+            DIR* d = ::opendir(dir.c_str());
+            if (!d) return;
+            const std::time_t now = std::time(nullptr);
+            int n = 0;
+            while (const dirent* e = ::readdir(d)) {
+                if (std::strncmp(e->d_name, "mux-", 4) != 0) continue;
+                const std::string p = dir + "/" + e->d_name;
+                struct stat st{};
+                if (::lstat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && now - st.st_mtime > kStaleSec &&
+                    ::unlink(p.c_str()) == 0)
+                    ++n;
+            }
+            ::closedir(d);
+            if (n) spdlog::info("clip mux: removed {} stale temp file(s) in {}", n, dir);
+        }
+
+        // mkstemp(0600) 로 만들고 소멸 시 지운다 — 모든 반환 경로. qtmux 가 먼저 지웠으면 ENOENT 라 무해.
+        // qtmux 는 이 경로를 "wb+" 로 다시 열어 쓰므로(잘라 쓰기) 권한 0600 이 그대로 유지된다.
+        struct TempFile {
+            std::string path;
+            ~TempFile() { if (!path.empty()) ::unlink(path.c_str()); }
+        };
+        bool makeTemp(TempFile& tf, std::string* why) {
+            static std::once_flag swept;
+            const std::string dir = privateMuxDir(why);
+            if (dir.empty()) return false;
+            std::call_once(swept, [&] { sweepStale(dir); });
+            std::string tmpl = dir + "/mux-XXXXXX";
+            const int fd = ::mkstemp(tmpl.data());
+            if (fd < 0) {
+                setErr(why, "mkstemp in " + dir + ": " + std::strerror(errno));
+                return false;
+            }
+            ::close(fd);
+            tf.path = tmpl;
+            return true;
+        }
+
+        // ---- MP4 구조 읽기 (verifyMp4Samples) ----
         std::uint32_t rd32(const std::string& b, std::size_t o) {
             return (std::uint32_t(std::uint8_t(b[o])) << 24) | (std::uint32_t(std::uint8_t(b[o + 1])) << 16) |
                    (std::uint32_t(std::uint8_t(b[o + 2])) << 8) | std::uint32_t(std::uint8_t(b[o + 3]));
         }
-        void wr32(std::string& b, std::size_t o, std::uint32_t v) {
-            for (int i = 3; i >= 0; --i) { b[o + i] = static_cast<char>(v & 0xFF); v >>= 8; }
+        std::uint64_t rd64(const std::string& b, std::size_t o) {
+            return (std::uint64_t(rd32(b, o)) << 32) | rd32(b, o + 4);
         }
-        void wr64(std::string& b, std::size_t o, std::uint64_t v) {
-            for (int i = 7; i >= 0; --i) { b[o + i] = static_cast<char>(v & 0xFF); v >>= 8; }
-        }
-        // box 의 version 0/1 에 따라 32/64 비트 duration 기록. 범위 밖이면 false.
-        bool wrDur(std::string& b, std::size_t box_end, std::size_t o, bool v1, std::uint64_t d) {
-            if (o + (v1 ? 8 : 4) > box_end) return false;
-            if (v1) wr64(b, o, d); else wr32(b, o, static_cast<std::uint32_t>(d));
-            return true;
-        }
-        std::uint64_t toUnits(std::uint64_t ns, std::uint32_t timescale) {
-            return (ns * timescale + 500'000'000ULL) / 1'000'000'000ULL;
-        }
-
-        // [off, end) 안의 자식 box 를 돌며 duration 기록. 단일 비디오 트랙 전제(우리 mux 출력).
-        int patchChildren(std::string& b, std::size_t off, std::size_t end, std::uint64_t dur_ns,
-                          std::uint32_t& movie_ts) {
-            int n = 0;
+        struct Box { std::size_t off = 0, end = 0; };   // 내용 = [off + 8, end)
+        // [off, end) 안에서 type 인 첫 자식 box (moov 안쪽 box 는 32비트 크기만 쓴다)
+        std::optional<Box> findChild(const std::string& b, std::size_t off, std::size_t end, const char* type) {
             while (off + 8 <= end) {
                 const std::uint32_t size = rd32(b, off);
-                if (size < 8 || off + size > end) break;
-                const std::string type = b.substr(off + 4, 4);
-                const std::size_t box_end = off + size;
-                const bool v1 = off + 8 < end && b[off + 8] == 1;
-                if (type == "trak" || type == "mdia" || type == "mvex") {
-                    n += patchChildren(b, off + 8, box_end, dur_ns, movie_ts);
-                } else if (type == "mvhd" && off + 32 <= box_end) {
-                    // v0: ver/flags 4, ctime 4, mtime 4, timescale 4, duration 4 / v1: 8,8,4,8
-                    movie_ts = rd32(b, off + (v1 ? 28 : 20));
-                    n += wrDur(b, box_end, off + (v1 ? 32 : 24), v1, toUnits(dur_ns, movie_ts));
-                } else if (type == "tkhd" && movie_ts) {
-                    // v0: ver/flags 4, ctime 4, mtime 4, track_ID 4, reserved 4, duration 4 / v1: 8,8,4,4,8
-                    n += wrDur(b, box_end, off + (v1 ? 36 : 28), v1, toUnits(dur_ns, movie_ts));
-                } else if (type == "mdhd" && off + 32 <= box_end) {
-                    const std::uint32_t media_ts = rd32(b, off + (v1 ? 28 : 20));
-                    n += wrDur(b, box_end, off + (v1 ? 32 : 24), v1, toUnits(dur_ns, media_ts));
-                } else if (type == "mehd" && movie_ts) {
-                    // ver/flags 4, fragment_duration 4/8 — 단위는 movie timescale
-                    n += wrDur(b, box_end, off + 12, v1, toUnits(dur_ns, movie_ts));
-                }
-                off = box_end;
-            }
-            return n;
-        }
-
-        // 기록한 필드 수 (정상 4: mvhd, tkhd, mdhd, mehd)
-        int patchDurations(std::string& b, std::uint64_t dur_ns) {
-            std::size_t off = 0;
-            while (off + 8 <= b.size()) {
-                const std::uint32_t size = rd32(b, off);
-                if (size < 8 || off + size > b.size()) break;
-                if (b.compare(off + 4, 4, "moov") == 0) {
-                    std::uint32_t movie_ts = 0;   // mvhd 가 tkhd/mehd 보다 먼저 온다(ISO BMFF 순서)
-                    return patchChildren(b, off + 8, off + size, dur_ns, movie_ts);
-                }
+                if (size < 8 || off + size > end) return std::nullopt;
+                if (b.compare(off + 4, 4, type) == 0) return Box{off, off + size};
                 off += size;
             }
-            return 0;
+            return std::nullopt;
         }
     }
 
@@ -101,22 +125,22 @@ namespace edge::clip {
         return out;
     }
 
-    std::optional<std::string> muxFragmentedMp4(const std::vector<PacketPtr>& packets,
-                                                std::string* error) {
+    std::optional<std::string> muxMp4(const std::vector<PacketPtr>& packets, std::string* error) {
         if (packets.empty() || !packets.front()->keyframe) {
             setErr(error, "clip must start with a keyframe");
             return std::nullopt;
         }
+        TempFile tmp;
+        if (!makeTemp(tmp, error)) return std::nullopt;   // 사유는 makeTemp 가 채움
         gst_init(nullptr, nullptr);   // 이미 초기화됐으면 no-op
 
-        // fragment-duration=1000ms: GOP(1 s)마다 moof — 브라우저가 앞부분부터 재생 가능.
-        // streamable=true: 끝에 moov 를 다시 쓰려고 seek 하지 않음 → appsink(비 seekable)로 충분.
+        // faststart=true: mdat 를 임시 파일에 모았다가 EOS 에 ftyp·moov·mdat 순서로 내보냄 → appsink(비 seekable)로 충분.
         GError* err = nullptr;
         ElemPtr pipe(gst_parse_launch(
             "appsrc name=src format=time is-live=false do-timestamp=false max-bytes=0 block=false "
             "caps=video/x-h264,stream-format=byte-stream,alignment=au "
             "! h264parse ! video/x-h264,stream-format=avc,alignment=au "
-            "! mp4mux fragment-duration=1000 streamable=true "
+            "! mp4mux name=mux faststart=true "
             "! appsink name=sink sync=false emit-signals=false max-buffers=0 drop=false",
             &err));
         if (err || !pipe) {
@@ -125,11 +149,13 @@ namespace edge::clip {
             return std::nullopt;
         }
         ElemPtr src(gst_bin_get_by_name(GST_BIN(pipe.get()), "src"));
+        ElemPtr mux(gst_bin_get_by_name(GST_BIN(pipe.get()), "mux"));
         ElemPtr sink(gst_bin_get_by_name(GST_BIN(pipe.get()), "sink"));
-        if (!src || !sink) {
-            setErr(error, "appsrc/appsink not found");
+        if (!src || !mux || !sink) {
+            setErr(error, "appsrc/mp4mux/appsink not found");
             return std::nullopt;
         }
+        g_object_set(mux.get(), "faststart-file", tmp.path.c_str(), nullptr);
 
         if (gst_element_set_state(pipe.get(), GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
             setErr(error, "set PLAYING failed");
@@ -188,16 +214,100 @@ namespace edge::clip {
         if (!bus_err.empty()) { setErr(error, "mux: " + bus_err); return std::nullopt; }
         if (!eos)             { setErr(error, "mux: timed out before EOS"); return std::nullopt; }
         if (out.empty())      { setErr(error, "mux: empty output"); return std::nullopt; }
+        return out;   // duration 은 moov 에 정확히 들어 있다(예전 fMP4 의 moov duration 덮어쓰기 불필요)
+    }
 
-        // 클립 길이 = 마지막 패킷 끝 − 첫 패킷 (RawClip::end_ns − start_ns 와 같은 정의)
-        const auto& last = *packets.back();
-        std::uint64_t last_dur = last.duration_ns;
-        if (last_dur == 0 && packets.size() > 1)
-            last_dur = last.pts_steady_ns - packets[packets.size() - 2]->pts_steady_ns;
-        const std::uint64_t dur_ns = last.pts_steady_ns + last_dur - base;
-        if (patchDurations(out, dur_ns) != 4 && error)
-            *error = "warning: moov duration not fully patched (clip plays, seek before load may fail)";
-        return out;
+    std::optional<std::size_t> verifyMp4Samples(const std::string& b, std::string* why) {
+        auto fail = [&](std::string m) -> std::optional<std::size_t> {
+            setErr(why, std::move(m));
+            return std::nullopt;
+        };
+        if (b.size() < 16 || b.compare(4, 4, "ftyp") != 0) return fail("no ftyp at start");
+
+        // 최상위: moov 가 mdat 보다 앞, fragment(moof) 없음
+        Box moov;
+        std::size_t mdat_off = 0;
+        bool have_moov = false, have_mdat = false;
+        for (std::size_t off = 0; off + 8 <= b.size();) {
+            std::uint64_t size = rd32(b, off);
+            std::size_t hdr = 8;
+            if (size == 1 && off + 16 <= b.size()) { size = rd64(b, off + 8); hdr = 16; }   // largesize
+            else if (size == 0) size = b.size() - off;                                       // 파일 끝까지
+            if (size < hdr || size > b.size() - off) return fail("bad top-level box size at " + std::to_string(off));
+            if (b.compare(off + 4, 4, "moof") == 0) return fail("fragmented output (moof)");
+            if (!have_moov && b.compare(off + 4, 4, "moov") == 0) { moov = {off, off + size}; have_moov = true; }
+            if (!have_mdat && b.compare(off + 4, 4, "mdat") == 0) { mdat_off = off; have_mdat = true; }
+            off += size;
+        }
+        if (!have_moov || !have_mdat) return fail("moov or mdat missing");
+        if (moov.off > mdat_off) return fail("moov after mdat (not faststart)");
+
+        const auto trak = findChild(b, moov.off + 8, moov.end, "trak");
+        if (!trak) return fail("no trak");
+        if (findChild(b, trak->end, moov.end, "trak")) return fail("more than one track");
+        const auto mdia = findChild(b, trak->off + 8, trak->end, "mdia");
+        const auto minf = mdia ? findChild(b, mdia->off + 8, mdia->end, "minf") : std::nullopt;
+        const auto stbl = minf ? findChild(b, minf->off + 8, minf->end, "stbl") : std::nullopt;
+        if (!stbl) return fail("no stbl");
+        const auto stsd = findChild(b, stbl->off + 8, stbl->end, "stsd");
+        const auto stsz = findChild(b, stbl->off + 8, stbl->end, "stsz");
+        const auto stsc = findChild(b, stbl->off + 8, stbl->end, "stsc");
+        auto stco = findChild(b, stbl->off + 8, stbl->end, "stco");
+        const bool co64 = !stco;
+        if (co64) stco = findChild(b, stbl->off + 8, stbl->end, "co64");
+        if (!stsd || !stsz || !stsc || !stco) return fail("stsd/stsz/stsc/stco missing");
+
+        // NAL 길이 바이트 수 = avcC 의 lengthSizeMinusOne + 1 ([size][avcC][ver][profile][compat][level][..LL])
+        const std::size_t avcc = b.find("avcC", stsd->off);
+        if (avcc == std::string::npos || avcc + 9 > stsd->end) return fail("no avcC in stsd");
+        const std::size_t len_bytes = (std::uint8_t(b[avcc + 8]) & 0x3) + 1;
+
+        // 표 머리: version/flags 4 바이트 뒤
+        if (stsz->off + 20 > stsz->end) return fail("short stsz");
+        const std::uint32_t fixed_size = rd32(b, stsz->off + 12);
+        const std::uint32_t n_samples = rd32(b, stsz->off + 16);
+        if (fixed_size == 0 && stsz->off + 20 + std::uint64_t(n_samples) * 4 > stsz->end) return fail("short stsz table");
+        if (stsc->off + 16 > stsc->end) return fail("short stsc");
+        const std::uint32_t n_stsc = rd32(b, stsc->off + 12);
+        if (n_stsc == 0 || stsc->off + 16 + std::uint64_t(n_stsc) * 12 > stsc->end) return fail("bad stsc table");
+        if (stco->off + 16 > stco->end) return fail("short stco");
+        const std::uint32_t n_chunks = rd32(b, stco->off + 12);
+        if (stco->off + 16 + std::uint64_t(n_chunks) * (co64 ? 8 : 4) > stco->end) return fail("short stco table");
+
+        auto sampleSize = [&](std::uint32_t i) { return fixed_size ? fixed_size : rd32(b, stsz->off + 20 + i * 4); };
+        auto stscFirst = [&](std::uint32_t e) { return rd32(b, stsc->off + 16 + e * 12); };
+        auto stscPer = [&](std::uint32_t e) { return rd32(b, stsc->off + 16 + e * 12 + 4); };
+
+        std::uint32_t s = 0, e = 0;
+        for (std::uint32_t c = 0; c < n_chunks; ++c) {
+            while (e + 1 < n_stsc && stscFirst(e + 1) <= c + 1) ++e;   // chunk 번호는 1 부터
+            std::uint64_t pos = co64 ? rd64(b, stco->off + 16 + std::size_t(c) * 8) : rd32(b, stco->off + 16 + std::size_t(c) * 4);
+            for (std::uint32_t k = 0; k < stscPer(e); ++k, ++s) {
+                if (s >= n_samples) return fail("chunk tables describe more samples than stsz (" + std::to_string(n_samples) + ")");
+                const std::uint64_t size = sampleSize(s);
+                if (size == 0 || pos + size > b.size())
+                    return fail("sample " + std::to_string(s) + " outside the file (offset " + std::to_string(pos) + ")");
+                // NAL 길이 사슬이 샘플을 정확히 채워야 한다
+                bool idr = false;
+                for (std::uint64_t q = pos, end = pos + size; q < end;) {
+                    if (q + len_bytes > end) return fail("sample " + std::to_string(s) + ": truncated NAL length");
+                    std::uint64_t len = 0;
+                    for (std::size_t j = 0; j < len_bytes; ++j) len = (len << 8) | std::uint8_t(b[q + j]);
+                    q += len_bytes;
+                    if (len == 0 || q + len > end)
+                        return fail("sample " + std::to_string(s) + ": NAL length " + std::to_string(len) + " > remaining " +
+                                    std::to_string(end - q));
+                    const std::uint8_t h = std::uint8_t(b[q]);
+                    if (h & 0x80) return fail("sample " + std::to_string(s) + ": forbidden_zero_bit set");
+                    if ((h & 0x1F) == 5) idr = true;
+                    q += len;
+                }
+                if (s == 0 && !idr) return fail("first sample has no IDR");
+                pos += size;
+            }
+        }
+        if (s != n_samples) return fail("stsz has " + std::to_string(n_samples) + " samples, chunks cover " + std::to_string(s));
+        return s;
     }
 
 }

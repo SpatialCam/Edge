@@ -1,10 +1,15 @@
-// 클립 경로 자가 검증 — 캡처(tee → x264) → ClipRing → ClipRecorder → fMP4 파일.
+// 클립 경로 자가 검증 — 캡처(tee → x264) → ClipRing → ClipRecorder → MP4 파일(faststart).
 // 추론/CUDA/gRPC 없이 돌아간다. .env 의 VIDEO_SOURCE / PIPELINE_STR / CLIP_* 를 그대로 쓴다.
 //
 //   ./clip_check [out_prefix=clip_check] [event_after_sec=10]
+//   ./clip_check --verify <file.mp4>     이미 있는 MP4(서버에서 받은 클립 등)의 구조만 검사 — 캡처 없음, 실패 시 exit 1
 //
 // event_after_sec 뒤에 "이벤트"를 하나 발생시키고(PRE 8 s 를 채우려면 9 s 이상), POST 2 s 뒤
-// 완성된 클립을 <out>.mp4 (fMP4) 와 <out>.h264 (Annex-B 후퇴 형식) 로 저장한다.
+// 완성된 클립을 <out>.mp4 와 <out>.h264 (Annex-B 후퇴 형식) 로 저장한다.
+// <out>.mp4 는 저장 전에 구조를 검사한다: 샘플 수 = 패킷 수, 모든 샘플의 위치·NAL 길이 사슬이 맞음, 첫 샘플 IDR.
+// 어기면 exit 1 (12-03: 패킷 수만 세서 fMP4 의 P-frame 손상을 못 잡았다). 디코더로도 보려면 Jetson 에서
+//   ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 <out>.mp4
+// 가 패킷 수와 같은지 본다.
 // → <out>.mp4 를 Chrome/Edge 에 끌어다 놓아 재생되는지 확인 (서버가 MinIO 에서 주는 것과 같은 bytes).
 #include "capture/frame_grabber.hpp"
 #include "clip/clip_recorder.hpp"
@@ -19,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -43,6 +49,18 @@ namespace {
 }
 
 int main(int argc, char** argv) {
+    if (argc > 2 && std::string(argv[1]) == "--verify") {
+        std::ifstream f(argv[2], std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        std::string why;
+        const auto n = f ? clip::verifyMp4Samples(bytes, &why) : std::nullopt;
+        if (!n) {
+            spdlog::error("FAIL {}: {}", argv[2], f ? why : std::string("cannot read"));
+            return 1;
+        }
+        spdlog::info("ok {}: {} bytes, {} samples, NAL chains ok", argv[2], bytes.size(), *n);
+        return 0;
+    }
     common::load_dotenv();
     const std::string out = argc > 1 ? argv[1] : "clip_check";
     const double after = argc > 2 ? std::atof(argv[2]) : 10.0;
@@ -96,11 +114,18 @@ int main(int argc, char** argv) {
     writeFile(out + ".h264", clip::concatAnnexB(c.packets));
     const auto t0 = std::chrono::steady_clock::now();
     std::string err;
-    const auto mp4 = clip::muxFragmentedMp4(c.packets, &err);
+    const auto mp4 = clip::muxMp4(c.packets, &err);
     const double mux_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (!mp4) { spdlog::error("fMP4 mux failed: {} (Annex-B saved as {}.h264)", err, out); return 1; }
+    if (!mp4) { spdlog::error("MP4 mux failed: {} (Annex-B saved as {}.h264)", err, out); return 1; }
     writeFile(out + ".mp4", *mp4);
-    spdlog::info("wrote {}.mp4 ({} bytes, mux {:.1f} ms) and {}.h264 — open the .mp4 in a browser",
-                 out, mp4->size(), mux_ms, out);
+    std::string why;
+    const auto n = clip::verifyMp4Samples(*mp4, &why);
+    if (!n || *n != c.packets.size()) {
+        spdlog::error("FAIL {}.mp4 structure: {} (samples {} / packets {})", out, n ? "sample count differs" : why,
+                      n ? *n : 0, c.packets.size());
+        return 1;
+    }
+    spdlog::info("wrote {}.mp4 ({} bytes, mux {:.1f} ms, {} samples = packets, NAL chains ok) and {}.h264 — "
+                 "open the .mp4 in a browser", out, mp4->size(), mux_ms, *n, out);
     return 0;
 }
