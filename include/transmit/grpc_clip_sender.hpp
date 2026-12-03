@@ -30,8 +30,10 @@ namespace edge::transmit {
     public:
         struct Params {
             std::string server_address = "localhost:50051";
-            // 스트림 전체 deadline. 1 MB 를 느린 uplink(수 Mbps)로 보내도 여유 있게.
-            std::chrono::milliseconds stream_timeout{10000};
+            // 스트림 전체 deadline. 60 s(12-03, 이전 10 s): 실측-Jetson s1(Tailscale 경유)에서 클립 1개 처리량이
+            // 125 KB/s–1 MB/s 로 흔들려 10 s deadline 에 걸렸고, Transient 는 처음부터 다시 보내 대역을 낭비했다.
+            // 클립 1개 약 1.5 MB(360p30 1200 kbps) 를 125 KB/s 로도 끝낼 여유. 대가: 끊긴 스트림 감지가 최대 60 s 늦다.
+            std::chrono::milliseconds stream_timeout{60000};
             std::chrono::milliseconds reconnect_backoff_max{1000};
             std::size_t chunk_bytes = 64 * 1024;
             ChannelSecurity security;     // GrpcClientAgent 와 같은 값

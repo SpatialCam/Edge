@@ -34,8 +34,11 @@ struct PipelineConfig
         bool enabled = true;
         int width = 640;            // 짝수 (I420 4:2:0)
         int height = 360;
-        int fps = 15;               // GOP = fps → 키프레임 1 s 간격 = 클립 자르기 정밀도
-        int bitrate_kbps = 800;
+        // 30 fps / 1200 kbps (12-03, 이전 15 / 800): 15 fps 는 넘어짐 같은 빠른 동작이 계단처럼 끊겨 보였다.
+        // 실측-Jetson(파일 1, 서버 없음): 인코더 29.98 pkt/s, yolo fps 29.89 (15/800 은 29.88), CPU 코어 평균 25 % (23 %),
+        // VDD_IN +0.9 W, 클립 평균 1481 KB (995 KB). 파일 크기는 fps 가 아니라 bitrate 가 정한다.
+        int fps = 30;               // GOP = fps → 키프레임 1 s 간격 = 클립 자르기 정밀도
+        int bitrate_kbps = 1200;
         // x264 스레드 상한. 0 = x264 자동(코어 수 기반 → 추론 워커와 코어 경합 가능).
         int threads = 2;
     };
