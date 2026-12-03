@@ -68,6 +68,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -2621,6 +2622,160 @@ namespace {
         }
     }
 
+    // ---- [23] UnknownDetected 얼굴 사진 (post-freeze F) ----
+    struct FakeFace : graph::IFaceScorer {
+        std::vector<std::optional<float>> seq;   // 호출마다 차례로 (끝나면 마지막 값 반복)
+        int calls = 0;
+        int throw_at = -1;                       // 이 호출에서 예외
+        std::optional<float> score(const cv::Mat&, const cv::Rect&) override {
+            const int i = calls++;
+            if (i == throw_at) throw std::runtime_error("fake face model error");
+            if (seq.empty()) return std::nullopt;
+            return seq[static_cast<std::size_t>(std::min<int>(i, static_cast<int>(seq.size()) - 1))];
+        }
+    };
+
+    struct FaceRun {
+        std::vector<std::pair<int, Event>> evs;   // (프레임 번호, 이벤트)
+        int resolved_at = -1;
+    };
+
+    // 프레임 i: 픽셀 값 = i (keyframe 이 어느 프레임인지 확인용), ts = i × 100 ms. present_until 이후엔 사람 없음.
+    FaceRun runFace(graph::SpatioTemporalGraph& g, int frames, int present_until, bool end_observation = false) {
+        FaceRun r;
+        constexpr std::uint64_t kMs = 1'000'000ULL;
+        for (int i = 0; i < frames; ++i) {
+            cv::Mat frame(480, 640, CV_8UC3, cv::Scalar(i % 256, 0, 0));
+            std::vector<inference::Detection> d;
+            if (i < present_until) d.push_back(det(100 + i, 100, 80, 240));   // x/100 = bucket 1 유지, 박스는 조금씩 이동
+            auto evs = g.update(d, static_cast<std::uint64_t>(i + 1) * 100 * kMs, frame);
+            if (r.resolved_at < 0 && g.reidStats().new_unknown > 0) r.resolved_at = i;
+            for (auto& e : evs) r.evs.emplace_back(i, std::move(e));
+        }
+        if (end_observation)
+            for (auto& e : g.endObservation()) r.evs.emplace_back(frames, std::move(e));
+        return r;
+    }
+
+    const std::pair<int, Event>* findUnknown(const FaceRun& r) {
+        for (const auto& pe : r.evs) if (pe.second.type == EventType::UnknownDetected) return &pe;
+        return nullptr;
+    }
+
+    int pixel(const cv::Mat& m) { return m.empty() ? -1 : m.at<cv::Vec3b>(0, 0)[0]; }
+
+    void testFacePhoto() {
+        std::printf("[23] UnknownDetected face photo (immediate / wait for best / limit / track end / cut / error)\n");
+        constexpr std::uint64_t kMs = 1'000'000ULL;
+                {
+            const graph::SpatioTemporalGraph::FacePhotoPolicy d{};
+            CHECK(d.good == 0.8f && d.wait_sec == 30.0f && d.every_n == 3 && d.max_pending == 8,
+                  "defaults: good 0.8 (replay-measured), wait 30 s (user decision), every 3 frames, 8 waiting");
+        }
+        {   // a) 채점기 없음 → 해석 프레임에 즉시, keyframe 은 graph 가 안 넣음
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal);
+            const auto r = runFace(g, 5, 5);
+            const auto* u = findUnknown(r);
+            CHECK(u && u->first == r.resolved_at && u->second.keyframe.empty() &&
+                      !std::get<graph::UnknownData>(u->second.payload).snapshot.empty(),
+                  "a: no scorer -> UnknownDetected at the resolution frame %d (got %d), body crop, no graph keyframe",
+                  r.resolved_at, u ? u->first : -1);
+        }
+        {   // b) 해석 순간 good → 즉시
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f; f.seq = {0.8f};
+            g.setFaceScorer(&f);
+            const auto r = runFace(g, 5, 5);
+            const auto* u = findUnknown(r);
+            CHECK(u && u->first == r.resolved_at && u->second.keyframe.empty() && g.faceStats().immediate == 1 &&
+                      g.pendingUnknowns() == 0,
+                  "b: good face at resolution -> sent now (frame %d)", u ? u->first : -1);
+        }
+        {   // c) 낮음 → 기다림 → good 프레임에 보냄. 시각 = 해석 순간, judged/keyframe/box/crop = good 프레임
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f;
+            f.seq = {0.2f, 0.3f, 0.5f, 0.7f, 0.85f};   // 해석 1회 + 대기 중 every_n=1 채점
+            graph::SpatioTemporalGraph::FacePhotoPolicy pol; pol.every_n = 1;
+            g.setFaceScorer(&f, pol);
+            const auto r = runFace(g, 12, 12);
+            const auto* u = findUnknown(r);
+            const int good_frame = r.resolved_at + 4;
+            CHECK(u && u->first == good_frame, "c: sent at the good-face frame %d (got %d)", good_frame, u ? u->first : -1);
+            if (u) {
+                const auto& e = u->second;
+                CHECK(e.timestamp_ns == static_cast<std::uint64_t>(r.resolved_at + 1) * 100 * kMs &&
+                          e.judged_ns == static_cast<std::uint64_t>(good_frame + 1) * 100 * kMs,
+                      "c: event time stays at resolution (as-of), judged = photo frame");
+                CHECK(pixel(e.keyframe) == good_frame && e.box.x == 100 + good_frame &&
+                          std::get<graph::UnknownData>(e.payload).snapshot.at<cv::Vec3b>(0, 0)[0] == good_frame,
+                      "c: keyframe, box and crop all from the photo frame (keyframe %d, box.x %d)", pixel(e.keyframe),
+                      e.box.x);
+                CHECK(e.profile_id.rfind("unknown-", 0) == 0 && g.faceStats().sent_good == 1, "c: profile kept, sent_good");
+            }
+        }
+        {   // d) 얼굴 끝내 없음 → 상한(1 s)에 해석 순간 몸 crop 으로
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f;
+            graph::SpatioTemporalGraph::FacePhotoPolicy pol; pol.every_n = 1; pol.wait_sec = 1.0f;
+            g.setFaceScorer(&f, pol);
+            const auto r = runFace(g, 20, 20);
+            const auto* u = findUnknown(r);
+            CHECK(u && u->first == r.resolved_at + 10 && pixel(u->second.keyframe) == r.resolved_at &&
+                      g.faceStats().sent_timeout == 1 && g.faceStats().sent_no_face == 1,
+                  "d: no face -> sent at the wait limit (frame %d, want %d) with the resolution frame (%d)",
+                  u ? u->first : -1, r.resolved_at + 10, u ? pixel(u->second.keyframe) : -1);
+        }
+        {   // e) 최고 0.5 뒤 트랙 소멸 → 그 최고 사진으로
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f;
+            f.seq = {0.1f, 0.5f, 0.3f, 0.2f};
+            graph::SpatioTemporalGraph::FacePhotoPolicy pol; pol.every_n = 1;
+            g.setFaceScorer(&f, pol);
+            const auto r = runFace(g, 15, 6);
+            const auto* u = findUnknown(r);
+            CHECK(u && u->first > 5 && pixel(u->second.keyframe) == r.resolved_at + 1 && g.faceStats().sent_lost == 1,
+                  "e: track ended -> best photo (keyframe %d, want %d), sent at frame %d", u ? pixel(u->second.keyframe) : -1,
+                  r.resolved_at + 1, u ? u->first : -1);
+        }
+        {   // f) 관측 단절(종료) → 그때까지의 최고로
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f; f.seq = {0.1f, 0.4f};
+            graph::SpatioTemporalGraph::FacePhotoPolicy pol; pol.every_n = 1;
+            g.setFaceScorer(&f, pol);
+            const auto r = runFace(g, 5, 5, true);
+            const auto* u = findUnknown(r);
+            CHECK(u && u->first == 5 && g.faceStats().sent_cut == 1 && g.pendingUnknowns() == 0,
+                  "f: endObservation sends the waiting photo (frame %d)", u ? u->first : -1);
+        }
+        {   // g) 채점기 예외 → 끄고 대기분 즉시
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f; f.seq = {0.1f}; f.throw_at = 1;
+            graph::SpatioTemporalGraph::FacePhotoPolicy pol; pol.every_n = 1;
+            g.setFaceScorer(&f, pol);
+            const auto r = runFace(g, 6, 6);
+            const auto* u = findUnknown(r);
+            CHECK(u && u->first == r.resolved_at + 1 && g.faceStats().disabled_by_error && g.faceStats().sent_cut == 1,
+                  "g: scorer error -> face photo off, waiting photo sent at once (frame %d)", u ? u->first : -1);
+        }
+        {   // h) every_n=3: 대기 중 3 프레임마다 채점
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f;
+            graph::SpatioTemporalGraph::FacePhotoPolicy pol; pol.every_n = 3; pol.wait_sec = 100.0f;
+            g.setFaceScorer(&f, pol);
+            const auto r = runFace(g, 1 + 9 + 1, 11);   // 해석 뒤 9..10 프레임
+            const int waited = 10 - r.resolved_at;
+            CHECK(f.calls == 1 + waited / 3, "h: %d scorer calls for %d waiting frames (want %d)", f.calls, waited,
+                  1 + waited / 3);
+        }
+        {   // i) 대기 상한 1: 두 번째 Unknown 은 즉시 (overflow)
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f;
+            graph::SpatioTemporalGraph::FacePhotoPolicy pol; pol.max_pending = 1; pol.wait_sec = 100.0f;
+            g.setFaceScorer(&f, pol);
+            int unknowns = 0;
+            for (int i = 0; i < 4; ++i) {
+                cv::Mat frame(480, 640, CV_8UC3, cv::Scalar(i, 0, 0));
+                std::vector<inference::Detection> d{det(100, 100, 80, 240), det(400, 100, 80, 240)};
+                for (const auto& e : g.update(d, static_cast<std::uint64_t>(i + 1) * 100 * kMs, frame))
+                    unknowns += e.type == EventType::UnknownDetected;
+            }
+            CHECK(unknowns == 1 && g.pendingUnknowns() == 1 && g.faceStats().sent_overflow == 1,
+                  "i: max_pending 1 -> second unknown sent now (sent %d, waiting %zu)", unknowns, g.pendingUnknowns());
+        }
+    }
+
 }  // namespace
 
 int main() {
@@ -2646,6 +2801,7 @@ int main() {
     testReIdOverlapGate();
     testReIdReviewFollowups();
     testOnsetTimes();
+    testFacePhoto();
 #ifdef USE_GRPC
     testMapper();
 #else

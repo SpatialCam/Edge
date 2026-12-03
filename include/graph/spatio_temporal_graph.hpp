@@ -1,6 +1,7 @@
 #pragma once
 
 #include "graph/i_profile_gallery.hpp"
+#include "graph/i_face_scorer.hpp"
 #include "graph/i_reid_extractor.hpp"
 #include "graph/i_depth_query.hpp"
 #include "graph/object_tracker.hpp"
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -106,8 +108,10 @@ namespace edge::graph {
         std::string profile_id;
         bool profile_known = false;    // true = 사용자 등록 프로필
 
-        // 이벤트 시점 프레임 축소본(BGR) — 클립 대표 이미지(keyframe_jpeg)용. graph 는 채우지 않는다:
-        // 클립 대상 이벤트에만 orchestrator 가 넣는다. JPEG 인코딩은 전송 쪽(UnknownData.snapshot 과 같은 원칙).
+        // 이벤트 시점 프레임 축소본(BGR) — 클립 대표 이미지(keyframe_jpeg)용. graph 는 대개 채우지 않는다:
+        // 클립 대상 이벤트에만 orchestrator 가 넣는다. 예외: 얼굴 사진을 기다린 UnknownDetected 는 graph 가 고른
+        // 사진 프레임 원본을 넣는다(스냅샷 crop·box 와 같은 프레임 — 판정 프레임이 아님). orchestrator 는 비어 있지
+        // 않으면 그것을 축소해 쓴다. JPEG 인코딩은 전송 쪽(UnknownData.snapshot 과 같은 원칙).
         cv::Mat keyframe;
 
         // 이벤트를 판정한 프레임의 원본 크기(px, box 와 같은 좌표계) → EventDTO.frame_width/height.
@@ -272,6 +276,28 @@ namespace edge::graph {
             long long observe_skipped = 0;  // 매칭됐지만 margin 미만이라 대표 벡터를 갱신하지 않음
         };
 
+        // UnknownDetected 사진을 얼굴로 고르기 (post-freeze F, 사용자 결정 12-03). IFaceScorer 가 없으면 꺼짐 →
+        // 지금처럼 해석 순간의 몸 crop 으로 즉시 보낸다.
+        //  - 해석 순간 얼굴 점수 >= good 이면 즉시. 아니면 최대 wait_sec 동안 최고 점수 프레임을 들고 기다리다가
+        //    good 에 닿거나, 상한, 트랙 소멸, 관측 단절(endObservation — 종료 포함) 때 그 최고 사진으로 보낸다.
+        //  - 이벤트 시각은 해석 순간 그대로(서버 as-of 의 detected_at). 그 사이 이 트랙의 다른 이벤트는 profile_id 를
+        //    이미 싣고 먼저 나간다(서버는 질의 시점에 as-of 로 풀어 순서 무관 — Server LocalIdResolution 확인).
+        //  - 얼굴이 끝내 안 보이면(문간 퇴장) 최고 점수 = 해석 순간 몸 crop 그대로.
+        struct FacePhotoPolicy {
+            float good = 0.8f;          // 즉시 보내는 점수. 촬영본 5편 재생 [실측-Jetson]: 0.8 이상이 해석 뒤 0–4.3 s 에 나오고 최고(0.81–0.93)에 가깝다
+            float wait_sec = 30.0f;     // 최대 대기
+            int every_n = 3;            // 대기 중 트랙을 n 프레임마다 채점 (CPU 비용)
+            std::size_t max_pending = 8;   // 동시 대기 상한 — 넘으면 즉시 보냄(프레임 사본 메모리 상한)
+        };
+        struct FaceStats {
+            long long scored = 0, faces = 0;   // 채점 호출 / 얼굴 있음
+            long long immediate = 0;           // 해석 순간 good → 즉시
+            long long sent_good = 0, sent_timeout = 0, sent_lost = 0, sent_cut = 0, sent_overflow = 0;
+            long long sent_no_face = 0;        // 보낼 때 얼굴 점수가 끝내 없었음(몸 crop)
+            double total_ms = 0.0, max_ms = 0.0;
+            bool disabled_by_error = false;
+        };
+
         struct Params {
             ObjectTracker::Params tracker{};
             // anchor 유지 반경 = 프레임 폭 × 비율. 해상도 독립을 위해 픽셀 절대값
@@ -425,6 +451,12 @@ namespace edge::graph {
          */
         std::vector<Event> endObservation();
 
+        // 얼굴 사진 채점기 연결 (비소유, nullable). update() 전에 한 번. nullptr = 끔(즉시 몸 crop).
+        void setFaceScorer(IFaceScorer* scorer, FacePhotoPolicy policy);
+        void setFaceScorer(IFaceScorer* scorer);   // 기본 정책 (GCC: 중첩 struct 기본 인자 제약 때문에 오버로드)
+        const FaceStats& faceStats() const { return face_stats_; }
+        std::size_t pendingUnknowns() const { return pending_unknown_.size(); }
+
         // F1·F2 계측 (main 이 종료 시 요약 로그)
         struct SettleStats {
             long long merged = 0;              // F2: 보류 중 원래 자리에 재정착 → 같은 episode 로 이음
@@ -576,6 +608,9 @@ namespace edge::graph {
         };
 
         void resolveIdentities(const cv::Mat& frame, std::uint64_t ts_ns, std::vector<Event>& out);
+        // 대기 중 UnknownDetected: 채점·good/상한/소멸 확인 → 보낼 것을 out 에 (같은 프레임 이벤트보다 앞)
+        void updatePendingUnknowns(const cv::Mat& frame, std::uint64_t ts_ns, std::vector<Event>& out);
+        std::optional<float> faceScore(const cv::Mat& frame, const cv::Rect& box);
         void resolveProfile(int track_id, const cv::Mat& frame, std::uint64_t ts_ns,
                             std::vector<Event>& out);
         bool atBorder(const cv::Rect& b) const;
@@ -685,5 +720,20 @@ namespace edge::graph {
         std::uint64_t reid_interval_ns_ = 0;
         std::uint64_t reid_min_track_ns_ = 0;   // min_track_sec (음수 = 0)
         ReIdStats reid_stats_;
+
+        // 얼굴 사진 대기 (F)
+        struct PendingUnknown {
+            Event event;                 // 해석 순간 만든 UnknownDetected (시각·profile 그대로)
+            float best = -1.0f;          // 최고 얼굴 점수 (-1 = 얼굴 없음 → 해석 순간 몸 crop)
+            cv::Mat best_frame;          // 최고 사진 프레임 원본 (스냅샷·box 와 같은 프레임)
+            std::uint64_t started_ns = 0;
+            std::uint64_t best_ns = 0;   // 최고 사진 프레임 시각 (= 해석 순간으로 시작)
+            long long frames = 0;        // every_n 계산
+        };
+        IFaceScorer* face_ = nullptr;    // 비소유. 예외 시 nullptr
+        FacePhotoPolicy face_policy_;
+        FaceStats face_stats_;
+        std::map<int, PendingUnknown> pending_unknown_;   // track_id → 대기 (map: 순서 결정적)
+        Event releasePending(PendingUnknown&& p, long long FaceStats::*reason);
     };
 }

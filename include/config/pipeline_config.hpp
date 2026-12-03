@@ -199,6 +199,13 @@ struct PipelineConfig
     // 갤러리 파일 (YAML). 빈 값 = 영속화 안 함(재시작 시 초기화).
     std::string reid_gallery_file;
 
+    // ---- UnknownDetected 얼굴 사진 (post-freeze F) ----
+    // face_model 빈 값 = 끔(지금처럼 해석 순간 몸 crop 즉시). YuNet ONNX 경로(MIT, opencv_zoo 2023mar).
+    std::string face_model;
+    std::optional<float> face_good;      // FACE_GOOD_SCORE 0..1
+    std::optional<float> face_wait_sec;  // FACE_WAIT_SEC 0..120
+    std::optional<int>   face_every_n;   // FACE_EVERY_N 1..30
+
     // ---- 이벤트 영속 버퍼 (USE_REDIS 빌드에서만 소비) ----
     // false 거나 Redis 에 못 붙으면 메모리 보관만(재시작/정전 시 소실), 전송은 그대로.
     bool        event_store_enabled = true;

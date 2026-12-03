@@ -137,6 +137,8 @@ list(APPEND EDGE_SOURCES
 # gRPC 매핑/구현부만 USE_GRPC 로 가드 → OFF 여도 파이프라인 전체가 빌드된다.
 # transmit_security: TLS/기기 비밀번호 설정 검증, grpc_status_policy: 상태 코드 분류 — 둘 다 grpc 무관
 # (check 에서 gRPC 없이 시험).
+# UnknownDetected 얼굴 사진(post-freeze F): YuNet(OpenCV objdetect, CPU) — CUDA 무관
+list(APPEND EDGE_SOURCES src/inference/yunet_face_scorer.cpp)
 list(APPEND EDGE_SOURCES src/transmit/transmit_security.cpp src/transmit/grpc_status_policy.cpp
                          src/transmit/auth_gate.cpp)
 if(USE_GRPC)
@@ -225,6 +227,14 @@ add_executable(clip_mux_check
 )
 target_include_directories(clip_mux_check PRIVATE include ${GST_INCLUDE_DIRS})
 target_link_libraries(clip_mux_check PRIVATE ${GST_LIBRARIES} spdlog::spdlog pthread)
+
+# YuNet 얼굴 점수 자가 검증(post-freeze F): 점수 계산 + 모델 로드(있으면). 합성 입력만.
+add_executable(face_check
+    tools/face_check/face_check.cpp
+    src/inference/yunet_face_scorer.cpp
+)
+target_include_directories(face_check PRIVATE include ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(face_check PRIVATE ${OpenCV_LIBS})
 
 # 클립 병합 자가 검증(post-freeze D): 합성 패킷 → ClipRecorder → extra_event_ids. GStreamer·서버 불필요.
 add_executable(clip_merge_check

@@ -33,6 +33,7 @@
 #include "spatial/pinhole_projector.hpp"
 #include "transmit/logging_transmitter.hpp"
 #include "transmit/event_stamp.hpp"
+#include "inference/yunet_face_scorer.hpp"
 #ifdef USE_GRPC
 #include "transmit/event_forwarder.hpp"
 #include "transmit/event_mapper.hpp"
@@ -123,6 +124,20 @@ namespace {
         case graph::EventType::UnknownDetected: return names.count("unknown") > 0;
         }
         return false;
+    }
+
+    // graph 가 고른 사진 프레임(얼굴 대기 UnknownDetected 의 keyframe, 원본 해상도)을 클립 대표 이미지로 쓴다.
+    // 스냅샷 crop·box 와 같은 프레임이라 서버의 crop 이 맞는다. 프레임 크기 = 그 프레임의 원본 크기(box 좌표계).
+    // 클립 대상이 아니면 버린다(메모리). 반환: graph 가 넣은 keyframe 이 있었는지.
+    cv::Mat clipKeyframe(const cv::Mat& frame, int max_w, int max_h);
+    bool adoptGraphKeyframe(graph::Event& ev, bool clip_on, const config::PipelineConfig& cfg) {
+        if (ev.keyframe.empty()) return false;
+        ev.frame_width = ev.keyframe.cols;
+        ev.frame_height = ev.keyframe.rows;
+        ev.keyframe = (clip_on && clipWanted(cfg.clip_event_types, ev.type))
+                          ? clipKeyframe(ev.keyframe, cfg.clip.width, cfg.clip.height)
+                          : cv::Mat();
+        return true;
     }
 
     // 클립 대표 이미지: 클립 해상도 안에 비율 유지 축소(원본보다 키우지 않음). 결과는 새 버퍼라
@@ -468,6 +483,24 @@ int main() {
 
     graph::SpatioTemporalGraph stgraph(
         cfg.width, cfg.height, graph_params, reid_extractor.get(), &gallery);
+    // UnknownDetected 얼굴 사진 (post-freeze F). FACE_MODEL 이 없거나 Re-ID 가 꺼져 있으면 끔(지금처럼 즉시 몸 crop).
+    std::unique_ptr<graph::IFaceScorer> face_scorer;
+    if (!cfg.face_model.empty() && reid_extractor) {
+        try {
+            inference::YuNetFaceScorer::Params fp;
+            fp.model_path = cfg.face_model;
+            face_scorer = std::make_unique<inference::YuNetFaceScorer>(fp);
+        } catch (const std::exception& e) {
+            spdlog::error("face: cannot load {} ({}) -> face photo OFF", cfg.face_model, e.what());
+        }
+    }
+    {
+        graph::SpatioTemporalGraph::FacePhotoPolicy fpol;
+        if (cfg.face_good) fpol.good = *cfg.face_good;
+        if (cfg.face_wait_sec) fpol.wait_sec = *cfg.face_wait_sec;
+        if (cfg.face_every_n) fpol.every_n = *cfg.face_every_n;
+        stgraph.setFaceScorer(face_scorer.get(), fpol);
+    }
     // 박스 로그의 좌표계(분석 스크립트가 경계 판정에 씀)
     if (stgraph.tracker().boxLogEnabled())
         spdlog::info("trkbox: on frame={}x{} max_lines={} (measurement only, event classes only)", cfg.width,
@@ -835,8 +868,11 @@ int main() {
                 spdlog::info("graph: input lost -> closed {} loitering episode(s), tracks cleared",
                              ended.size());
                 // 프레임이 없으니 keyframe 없음(비어도 됨), frame_width/height 도 0(모름). 클립은 수용 훅에서
-                // 요청 → 링의 끊기기 직전 구간.
-                for (auto& ev : ended) event_queue.push(std::move(ev));
+                // 요청 → 링의 끊기기 직전 구간. 예외: 얼굴 대기 UnknownDetected 는 graph 가 고른 사진 프레임을 싣는다.
+                for (auto& ev : ended) {
+                    adoptGraphKeyframe(ev, clip_recorder && clip_live.load(), cfg);
+                    event_queue.push(std::move(ev));
+                }
             }
             if (depth.wake_only) return;
             if (depth.timestamp_ns <= applied_cut_ns) { ++dropped_pre_cut; return; }
@@ -923,6 +959,11 @@ int main() {
             for (auto& ev : events) {
                 // 판정 프레임의 원본 크기. YOLO 박스는 이 Mat 의 cols/rows 로 역변환·clamp 됐고(yolo worker
                 // 의 orig_width/height), 대표 프레임도 이 Mat 을 축소한 것 → 서버 crop 비율의 분모.
+                // 얼굴 대기 UnknownDetected: graph 가 고른 사진 프레임(crop·box 와 같은 프레임)을 쓴다 — 지금 프레임 아님
+                if (adoptGraphKeyframe(ev, clip_frames, cfg)) {
+                    event_queue.push(std::move(ev));
+                    continue;
+                }
                 ev.frame_width = best->frame.cols;
                 ev.frame_height = best->frame.rows;
                 // 대표 프레임은 이벤트 시각의 프레임일 때만. 늦게 판정된 이벤트(트랙 소멸 뒤 ENDED·ExitedFrame,
@@ -1236,8 +1277,19 @@ int main() {
     {
         auto ended = stgraph.endObservation();
         if (!ended.empty())
-            spdlog::info("graph: shutdown -> closed {} loitering episode(s)", ended.size());
-        for (auto& ev : ended) event_queue.push(std::move(ev));
+            spdlog::info("graph: shutdown -> closed {} loitering episode(s) / waiting face photo(s)", ended.size());
+        for (auto& ev : ended) {
+            adoptGraphKeyframe(ev, clip_recorder && clip_live.load(), cfg);
+            event_queue.push(std::move(ev));
+        }
+        if (face_scorer) {
+            const auto& fs = stgraph.faceStats();
+            spdlog::info("graph face summary: scored={} faces={} immediate={} sent(good={} wait_limit={} track_end={} "
+                         "cut={} overflow={}) no_face={} score time mean={:.1f}ms max={:.1f}ms{}",
+                         fs.scored, fs.faces, fs.immediate, fs.sent_good, fs.sent_timeout, fs.sent_lost, fs.sent_cut,
+                         fs.sent_overflow, fs.sent_no_face, fs.scored ? fs.total_ms / static_cast<double>(fs.scored) : 0.0,
+                         fs.max_ms, fs.disabled_by_error ? " (disabled by error)" : "");
+        }
     }
     transmit_worker.stop();
     // 클립: transmit 이 남은 이벤트를 수용(= 클립 요청)한 뒤에 → 열린 세션 마감(truncated) → 파일로 만들어

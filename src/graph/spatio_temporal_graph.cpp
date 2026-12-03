@@ -308,6 +308,8 @@ namespace edge::graph {
         // 이벤트 판별 전에 정체성 갱신 → 같은 프레임의 이상 이벤트에 profile 이 실린다.
         // UnknownDetected 가 먼저 out 에 들어가므로 서버는 프로필을 이벤트보다 먼저 받는다.
         std::vector<Event> events;
+        // 대기 중 UnknownDetected 먼저(더 이른 해석) → 이번 프레임의 새 해석 → 이상 이벤트
+        if (!pending_unknown_.empty()) updatePendingUnknowns(frame, ts_ns, events);
         if (reid_ && !frame.empty()) resolveIdentities(frame, ts_ns, events);
         checkAnomalies(ts_ns, events);
         return events;
@@ -340,6 +342,9 @@ namespace edge::graph {
 
     std::vector<Event> SpatioTemporalGraph::endObservation() {
         std::vector<Event> out;
+        // 얼굴 사진 대기: 더 기다릴 수 없다(입력 단절·종료) → 그때까지의 최고 사진으로 (사용자 결정: 종료 시에도 보냄)
+        for (auto& kv : pending_unknown_) out.push_back(releasePending(std::move(kv.second), &FaceStats::sent_cut));
+        pending_unknown_.clear();
         for (auto& kv : state_) {
             SettleState& ss = kv.second.settle;
             // F2 보류 Ended: 떠남은 실제로 확정됐던 것 → observation_cut 아님. 재정착을 더 기다릴 수 없어 지금 낸다.
@@ -602,7 +607,121 @@ namespace edge::graph {
         Event e = Event::unknown(track_id, t.class_id, t.box, ts_ns, std::move(d));
         e.profile_id = pid;
         e.profile_known = false;
+        if (face_) {
+            const auto sc = faceScore(frame, t.box);   // 예외면 face_ 가 꺼지고 nullopt
+            if (face_ && sc && *sc >= face_policy_.good) {
+                ++face_stats_.immediate;
+                spdlog::info("graph: face trk={} {} score {:.2f} at resolution -> UnknownDetected now", track_id, pid, *sc);
+            } else if (face_ && pending_unknown_.size() < face_policy_.max_pending) {
+                PendingUnknown p;
+                p.event = std::move(e);
+                p.best = sc ? *sc : -1.0f;
+                p.best_frame = frame.clone();
+                p.started_ns = p.best_ns = ts_ns;
+                spdlog::info("graph: face trk={} {} score {} -> waiting up to {:.0f}s for a better face photo", track_id,
+                             pid, sc ? fmt::format("{:.2f}", *sc) : std::string("none"), face_policy_.wait_sec);
+                pending_unknown_[track_id] = std::move(p);
+                return;
+            } else if (face_) {
+                ++face_stats_.sent_overflow;
+                spdlog::warn("graph: face trk={} {} -> {} photo(s) already waiting, sending now", track_id, pid,
+                             pending_unknown_.size());
+            }
+        }
         out.push_back(std::move(e));
+    }
+
+    void SpatioTemporalGraph::setFaceScorer(IFaceScorer* scorer) { setFaceScorer(scorer, FacePhotoPolicy{}); }
+
+    void SpatioTemporalGraph::setFaceScorer(IFaceScorer* scorer, FacePhotoPolicy policy) {
+        face_ = scorer;
+        policy.every_n = std::max(1, policy.every_n);
+        policy.wait_sec = std::max(0.0f, policy.wait_sec);
+        policy.max_pending = std::max<std::size_t>(1, policy.max_pending);
+        face_policy_ = policy;
+        if (face_)
+            spdlog::info("graph: face photo ON (send at score >= {:.2f}, else best within {:.0f}s, score every {} frame(s), "
+                         "max {} waiting)", policy.good, policy.wait_sec, policy.every_n, policy.max_pending);
+        else
+            spdlog::info("graph: face photo OFF -> UnknownDetected uses the body crop at resolution");
+    }
+
+    std::optional<float> SpatioTemporalGraph::faceScore(const cv::Mat& frame, const cv::Rect& box) {
+        if (!face_ || frame.empty()) return std::nullopt;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::optional<float> sc;
+        try {
+            sc = face_->score(frame, box);
+        } catch (const std::exception& ex) {
+            spdlog::error("graph: face scorer failed ({}) -> face photo OFF, waiting photos are sent now", ex.what());
+            face_ = nullptr;
+            face_stats_.disabled_by_error = true;
+            return std::nullopt;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ++face_stats_.scored;
+        face_stats_.total_ms += ms;
+        face_stats_.max_ms = std::max(face_stats_.max_ms, ms);
+        if (sc) ++face_stats_.faces;
+        return sc;
+    }
+
+    void SpatioTemporalGraph::updatePendingUnknowns(const cv::Mat& frame, std::uint64_t ts_ns, std::vector<Event>& out) {
+        const auto wait_ns = static_cast<std::uint64_t>(static_cast<double>(face_policy_.wait_sec) * 1e9);
+        const auto& tracks = tracker_.tracks();
+        for (auto it = pending_unknown_.begin(); it != pending_unknown_.end();) {
+            PendingUnknown& p = it->second;
+            const auto ti = tracks.find(it->first);
+            long long FaceStats::*why = nullptr;
+            if (ti == tracks.end()) {
+                why = &FaceStats::sent_lost;   // 트랙 소멸 → 지금까지의 최고
+            } else if (!face_) {
+                why = &FaceStats::sent_cut;    // 채점기가 오류로 꺼짐 → 더 기다릴 이유 없음
+            } else {
+                const Track& t = ti->second;
+                if (!frame.empty() && t.missed_frames == 0 && (++p.frames % face_policy_.every_n) == 0) {
+                    const auto sc = faceScore(frame, t.box);
+                    spdlog::debug("graph: face trk={} score={} best={:.2f} box={}x{}", it->first,
+                                  sc ? fmt::format("{:.3f}", *sc) : std::string("none"), p.best, t.box.width, t.box.height);
+                    if (sc && *sc > p.best) {
+                        const cv::Rect roi = t.box & cv::Rect(0, 0, frame.cols, frame.rows);
+                        if (roi.area() > 0) {
+                            p.best = *sc;
+                            p.best_ns = ts_ns;
+                            p.best_frame = frame.clone();
+                            p.event.box = t.box;   // 사진과 같은 프레임의 박스 (서버가 keyframe 에서 crop)
+                            std::get<UnknownData>(p.event.payload).snapshot = p.best_frame(roi).clone();
+                        }
+                    }
+                    if (sc && *sc >= face_policy_.good) why = &FaceStats::sent_good;
+                }
+                if (!why && !face_) why = &FaceStats::sent_cut;
+                if (!why && ts_ns >= p.started_ns + wait_ns) why = &FaceStats::sent_timeout;
+            }
+            if (why) {
+                out.push_back(releasePending(std::move(p), why));
+                it = pending_unknown_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    Event SpatioTemporalGraph::releasePending(PendingUnknown&& p, long long FaceStats::*reason) {
+        ++(face_stats_.*reason);
+        if (p.best < 0.0f) ++face_stats_.sent_no_face;
+        Event e = std::move(p.event);
+        // 클립 [해석 − PRE, 사진 + POST] — 사진 순간이 클립 안에 들도록. 대표 프레임 = 사진 프레임(crop·box 와 같음)
+        e.judged_ns = std::max(e.timestamp_ns, p.best_ns);
+        e.keyframe = std::move(p.best_frame);
+        const char* why = reason == &FaceStats::sent_good      ? "good face"
+                          : reason == &FaceStats::sent_timeout ? "wait limit"
+                          : reason == &FaceStats::sent_lost    ? "track ended"
+                                                               : "observation cut";
+        spdlog::info("graph: face trk={} {} -> UnknownDetected ({}, best {}, photo {:.1f}s after resolution)", e.track_id,
+                     e.profile_id, why, p.best < 0.0f ? std::string("no face") : fmt::format("{:.2f}", p.best),
+                     static_cast<double>(e.judged_ns - e.timestamp_ns) / 1e9);
+        return e;
     }
 
     bool SpatioTemporalGraph::isSettleClass(int class_id) const {

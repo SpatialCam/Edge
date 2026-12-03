@@ -415,6 +415,10 @@ PipelineConfig PipelineConfig::from_env() {
     r.gallery_max_unknown = get_env_opt_int  ("REID_GALLERY_MAX_UNKNOWN", 1, 100000);
     r.prototype_window    = get_env_opt_int  ("REID_PROTOTYPE_WINDOW",    1, 1000);
     cfg.reid_gallery_file = get_env("REID_GALLERY_FILE", "");
+    cfg.face_model    = get_env("FACE_MODEL", "");
+    cfg.face_good     = get_env_opt_float("FACE_GOOD_SCORE", 0.0f, 1.0f);
+    cfg.face_wait_sec = get_env_opt_float("FACE_WAIT_SEC", 0.0f, 120.0f);
+    cfg.face_every_n  = get_env_opt_int  ("FACE_EVERY_N", 1, 30);
     spdlog::info("reid: enabled={}, engine={}, gallery_file={}", cfg.reid_enabled,
                  cfg.reid_engine_path,
                  cfg.reid_gallery_file.empty() ? std::string("(none)") : cfg.reid_gallery_file);
