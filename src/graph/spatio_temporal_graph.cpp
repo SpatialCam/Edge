@@ -145,6 +145,7 @@ namespace edge::graph {
           loiter_leave_ns_(toNs(std::max(0.0f, params.loiter_leave_sec))),
           loiter_merge_ns_(toNs(std::max(0.0f, params.loiter_merge_sec))),
           move_require_2d_(params.move_require_2d),
+          move_2d_far_k_(std::max(0.0f, params.move_2d_far_k)),
           radius_box_k_(std::max(0.0f, params.radius_box_k)),
           radius_max_px_(static_cast<float>(frame_width) * std::max(0.0f, params.radius_max_ratio)),
           radius_box_f1_only_(params.radius_box_f1_only),
@@ -191,8 +192,9 @@ namespace edge::graph {
         if (loiter_leave_ns_ == 0)
             spdlog::info("graph: loiter_leave_sec=0 — settled segments end on the first "
                          "out-of-radius frame (no hysteresis)");
-        spdlog::info("graph: episode merge window={:.1f}s (F2, 0=off), movement requires 2D={} (F1)",
-                     loiter_merge_ns_ / 1e9, move_require_2d_);
+        spdlog::info("graph: episode merge window={:.1f}s (F2, 0=off), movement requires 2D={} (F1), "
+                     "2D move beyond {:.1f}x radius moves even if 3D stays (0=off)",
+                     loiter_merge_ns_ / 1e9, move_require_2d_, move_2d_far_k_);
         if (radius_box_k_ > 0.0f) {
             spdlog::info("graph: box-relative 2D radius k={} -> R=clamp(k*h, {:.0f}px, {:.0f}px), h = segment median box "
                          "height, scope={}",
@@ -1158,12 +1160,21 @@ namespace edge::graph {
             moved = false;
             ++settle_stats_.z_only_moves;
         }
+        // F1 의 반대: 2D 로 반경 × k 를 넘게 움직였으면 3D 와 무관하게 이동이고, 정착 구간이어도 떠남 대기 없이 바로 끝
+        // (Z 가 작으면 옆 이동이 3D 에서 작게 잡히고, 떠남 대기 1 s 가 짧게 걸어 나간 0.1–0.5 s 를 흡수했다).
+        const bool far2d = move_2d_far_k_ > 0.0f && disp2d > move_2d_far_k_ * radius2d;
+        if (far2d && !moved) {
+            moved = true;
+            ++settle_stats_.far_2d_moves;
+        }
 
         if (moved) {
-            // 정착 구간은 반경 밖이 loiter_leave 이상 이어져야 "떠남"으로 본다.
+            // 정착 구간은 반경 밖이 loiter_leave 이상 이어져야 "떠남"으로 본다(2D 로 멀리 간 경우는 바로).
             // 대기 중엔 구간을 유지하되 표본은 넣지 않는다(반경 밖 위치가 구간
             // 좌표 A/B 와 Ended anchor 를 끌고 가지 않게). 정착 전 구간은 즉시 종료(기존).
-            if (seg.settled && loiter_leave_ns_ > 0) {
+            // 2D 로 멀리 간 한 프레임(박스 튐)에 끝나도 F2(같은 자리 10 s 안 재정착 = 같은 episode)가 잇는다.
+            if (far2d && seg.settled && loiter_leave_ns_ > 0) ++settle_stats_.far_2d_leaves;
+            if (!far2d && seg.settled && loiter_leave_ns_ > 0) {
                 if (!seg.outside_since_ns) seg.outside_since_ns = ts_ns;
                 if (elapsed(ts_ns, *seg.outside_since_ns) < loiter_leave_ns_) return r;
             }

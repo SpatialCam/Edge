@@ -115,6 +115,7 @@ struct PipelineConfig
         std::optional<float> loiter_leave_sec;
         std::optional<float> loiter_merge_sec;   // F2 (0 = 끔)
         std::optional<bool>  move_require_2d;    // F1
+        std::optional<float> move_2d_far_k;      // F1 반대 GRAPH_MOVE_2D_FAR_K (0 = 끔)
         std::optional<float> radius_box_k;       // ② 박스 크기 비례 2D 반경 (0 = 끔)
         std::optional<float> radius_max_ratio;   // ② R 상한 (× 프레임 폭)
         std::optional<bool>  radius_box_f1_only; // ② 적용 범위 GRAPH_RADIUS_BOX_SCOPE: all(false) | f1(true)

@@ -324,6 +324,7 @@ int main() {
         overridden += override_if_set(graph_params.loiter_leave_sec,     g.loiter_leave_sec);
         overridden += override_if_set(graph_params.loiter_merge_sec,     g.loiter_merge_sec);
         overridden += override_if_set(graph_params.move_require_2d,      g.move_require_2d);
+        overridden += override_if_set(graph_params.move_2d_far_k,        g.move_2d_far_k);
         overridden += override_if_set(graph_params.radius_box_k,         g.radius_box_k);
         overridden += override_if_set(graph_params.radius_max_ratio,     g.radius_max_ratio);
         overridden += override_if_set(graph_params.radius_box_f1_only,   g.radius_box_f1_only);
@@ -410,12 +411,12 @@ int main() {
     spdlog::info("tuning: {} param(s) overridden from env", overridden);
     spdlog::info("tracker: iou_thresh={}, max_missed={}s",
                  graph_params.tracker.iou_thresh, graph_params.tracker.max_missed_sec);
-    spdlog::info("graph settle: radius_ratio={}, dwell={}s, settle={}s, leave={}s, merge={}s, move_2d={}, "
+    spdlog::info("graph settle: radius_ratio={}, dwell={}s, settle={}s, leave={}s, merge={}s, move_2d={}, move_2d_far_k={}, "
                  "radius_rel={}, transit_rel={}, transit_ratio={}, smooth={}s/{}, exit_margin={}px, "
                  "radius_box_k={}, radius_max_ratio={}, radius_box_scope={}",
                  graph_params.loiter_radius_ratio, graph_params.loiter_dwell_sec,
                  graph_params.settle_sec, graph_params.loiter_leave_sec,
-                 graph_params.loiter_merge_sec, graph_params.move_require_2d,
+                 graph_params.loiter_merge_sec, graph_params.move_require_2d, graph_params.move_2d_far_k,
                  graph_params.loiter_radius_rel,
                  graph_params.transit_dist_rel, graph_params.transit_dist_ratio,
                  graph_params.smooth_window_sec, graph_params.smooth_min_samples,
@@ -1369,9 +1370,9 @@ int main() {
         // F1·F2 효과 (파편화 비교용). orchestrator 가 멈춘 뒤라 graph 를 만지는 스레드가 없다.
         const auto& ss = stgraph.settleStats();
         spdlog::info("graph settle summary: episodes merged={} ended(elsewhere={} expired={} lost={}) "
-                     "z-only moves ignored={} transits rejected by 2D={}",
+                     "z-only moves ignored={} far 2D moves={} far 2D leaves={} transits rejected by 2D={}",
                      ss.merged, ss.ended_elsewhere, ss.ended_expired, ss.ended_lost, ss.z_only_moves,
-                     ss.transit_2d_rejected);
+                     ss.far_2d_moves, ss.far_2d_leaves, ss.transit_2d_rejected);
         const auto& ps = stgraph.placeStats();
         spdlog::info("graph place summary: judged={} pairs={} (on={} in_front={} behind={} screen={}) "
                      "judge time mean={:.1f}us max={:.1f}us",

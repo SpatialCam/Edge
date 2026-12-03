@@ -333,6 +333,13 @@ namespace edge::graph {
             // 알려진 한계: 카메라 축 방향으로만 움직이면(다가오기·멀어지기) 떠남·Transit 을 놓칠 수 있다
             // (박스 높이 변화로 보완하는 안은 1차 범위 밖 — 기록만). false = 기존 동작(3D 단독 판정).
             bool move_require_2d = true;
+            // F1 의 반대(post-freeze V5): 화면상(2D) 이동이 2D 반경 × 이 값을 넘으면 3D 와 무관하게 이동이고, 정착 구간이어도
+            // 떠남 대기(loiter_leave) 없이 바로 끝난다.
+            // 이유: 12/3 촬영본에서 걸어 나가는 중 Loitering STARTED 4건(구간 2D 최대 137–209 px) — 2건은 3D 로 반경 안
+            // (Z 가 작으면 옆 이동이 3D 에서 작게 잡힘), 2건은 떠남 대기 1 s 가 0.1–0.5 s 짧게 나간 것을 흡수.
+            // 2배(128 px)면 4건 모두 없어지고 나머지 19건(착석·체류 14건 = 발화까지 구간 2D 최대 ≤ 73 px)은 그대로
+            // [계산: 12/3 서버 재생 로그 프레임별 재계산, runs/V/b_recalc.py B2=1]. 0 = 끔(기존 동작).
+            float move_2d_far_k = 2.0f;
             // ② 박스 크기 비례 2D 반경. 2D "같은 자리" 반경 R(h) = clamp(k·h, loiter_radius_ratio·W, radius_max_ratio·W),
             // h = 구간의 반경 내 관측 박스 높이 median (순간 박스가 아님 — 다가오며 커지는 박스가 반경을 키우지 않게).
             // 적용: F1 의 2D 이동 문턱과 2D 폴백 반경(R), F2 의 같은 자리(2R, 두 구간 중 큰 h),
@@ -477,6 +484,8 @@ namespace edge::graph {
             long long ended_expired = 0;       // F2: 보류 시간 초과 → Ended
             long long ended_lost = 0;          // F2: 보류 중 트랙 소멸·관측 단절 → Ended
             long long z_only_moves = 0;        // F1: 3D 로는 반경 밖인데 2D 로는 안이라 이동으로 보지 않은 관측
+            long long far_2d_moves = 0;        // F1 반대: 3D 로는 반경 안인데 2D 이동이 move_2d_far_k × 반경을 넘어 이동으로 본 관측
+            long long far_2d_leaves = 0;       // F1 반대: 정착 구간이 2D 로 멀리 가서 떠남 대기 없이 끝난 수
             long long transit_2d_rejected = 0; // F1: 3D 거리는 넘었지만 2D 거리 미달로 Transit 아님
         };
         const SettleStats& settleStats() const { return settle_stats_; }
@@ -677,6 +686,7 @@ namespace edge::graph {
         std::uint64_t loiter_leave_ns_;
         std::uint64_t loiter_merge_ns_;
         bool move_require_2d_;
+        float move_2d_far_k_;
         float radius_box_k_;     // ② (0 = 끔)
         float radius_max_px_;    // ② R 상한 px
         bool radius_box_f1_only_;   // ② 정지 판정에만 적용 (F2·Transit 은 고정 반경)
