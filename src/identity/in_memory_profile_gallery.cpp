@@ -225,6 +225,43 @@ namespace edge::identity {
         }
     }
 
+    bool InMemoryProfileGallery::remove(const std::string& id) {
+        const auto it = std::find_if(profiles_.begin(), profiles_.end(), [&](const Profile& p) { return p.id == id; });
+        if (it == profiles_.end()) return false;
+        // 지운 벡터 메모리를 0 으로 덮고 놓는다(생체 정보 — 파일은 호출자가 바로 다시 써서 사라진다)
+        for (auto& s : it->subs) {
+            std::fill(s.sum.begin(), s.sum.end(), 0.0f);
+            std::fill(s.prototype.begin(), s.prototype.end(), 0.0f);
+        }
+        spdlog::info("gallery: removed {} ({} sub-prototype(s))", id, it->subs.size());
+        profiles_.erase(it);
+        return true;
+    }
+
+    bool InMemoryProfileGallery::adopt(const std::string& source_id, const std::string& new_id, const std::string& label) {
+        if (source_id.empty() || new_id.empty() || (source_id != new_id && hasId(new_id))) return false;
+        for (auto& p : profiles_) {
+            if (p.id != source_id) continue;
+            p.id = new_id;
+            p.known = true;
+            p.label = label;
+            p.from_server = true;
+            return true;
+        }
+        return false;
+    }
+
+    bool InMemoryProfileGallery::markServer(const std::string& id, const std::string& label) {
+        for (auto& p : profiles_) {
+            if (p.id != id) continue;
+            p.known = true;
+            p.label = label;
+            p.from_server = true;
+            return true;
+        }
+        return false;
+    }
+
     bool InMemoryProfileGallery::restore(Profile p) {
         if (p.id.empty() || p.subs.empty() || p.subs.size() > params_.max_subs) return false;
         for (const auto& s : p.subs)

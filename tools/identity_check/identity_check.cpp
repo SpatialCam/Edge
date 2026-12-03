@@ -19,6 +19,8 @@
 //  13) 갤러리 touch: last_seen 만 갱신(대표 벡터 그대로) → Top-N 축출에서 살아남음, 없는 id 는 false / 클립 기본값 고정
 //  14) 멀티 프로토타입(G): absorb → 하위 벡터 2개, 점수 = 최고 하위 벡터, observe 는 가장 닮은 하위 벡터에만,
 //      상한 초과 시 가장 오래 매칭 안 된 것 버림, 하위 1개뿐이면 v1 로 저장(롤백), 여러 개면 v2 왕복, 깨진 v2 거부
+//  15) 서버 동기화 적용(G): merged_from 채택·흡수·remap, 이름만 갱신 멱등, embedding 후퇴, 매칭 불가, Remove, reset·카메라 변경
+//      (로컬 unknown 유지), 갤러리 파일에 sync_version·camera·origin 왕복, 동기화 전 파일은 키 없음
 //   (5 의 fork 실패는 kill/waitpid 로 가지 않고 실패 처리 — kill(-1) 은 같은 사용자 프로세스 전부를 죽인다)
 //
 // 실행: ./identity_check [작업 폴더 기준, 기본 /tmp]   (실패 시 exit 1)
@@ -27,6 +29,7 @@
 #include "config/pipeline_config.hpp"
 #include "identity/gallery_file.hpp"
 #include "identity/in_memory_profile_gallery.hpp"
+#include "identity/profile_sync_apply.hpp"
 #include "identity/unknown_id.hpp"
 
 #include <spdlog/spdlog.h>
@@ -642,6 +645,96 @@ namespace {
         CHECK(!identity::loadGallery(path("t14bad3.yaml"), b3).ok && b3.size() == 0, "a v2 sub with the wrong dim is rejected");
     }
 
+    void t15_syncApply() {
+        std::printf("[15] profile sync apply (merged_from, rename, embedding fallback, remove, reset, file)\n");
+        using identity::SyncBatch;
+        using identity::SyncChange;
+        auto up = [](std::string id, std::string name, std::vector<std::string> merged, std::vector<float> emb = {}) {
+            SyncChange c;
+            c.upsert.profile_id = std::move(id);
+            c.upsert.display_name = std::move(name);
+            c.upsert.merged_from = std::move(merged);
+            c.upsert.embedding = std::move(emb);
+            return c;
+        };
+        auto rm = [](std::string id) {
+            SyncChange c;
+            c.remove = true;
+            c.upsert.profile_id = std::move(id);
+            return c;
+        };
+        InMemoryProfileGallery g;
+        const auto black = g.addUnknown(vec(0), 1), green = g.addUnknown(vec(1), 2), kid = g.addUnknown(vec(2), 3);
+        SyncBatch b;
+        b.camera_id = "cam-1";
+        b.version = 5;
+        b.changes = {up("p-dad", "아빠", {black, green, "unknown-gone"})};
+        auto r = identity::applyProfileChanges(g, b);
+        const auto rk = g.rank(vec(1), 1);
+        CHECK(r.changed && g.has("p-dad") && !g.has(black) && !g.has(green) && g.has(kid) && g.size() == 2,
+              "merged_from: first unknown adopted as p-dad, second absorbed, others untouched (size %zu)", g.size());
+        CHECK(r.remaps.size() == 2 && r.remaps[0] == std::make_pair(black, std::string("p-dad")) &&
+                  r.remaps[1] == std::make_pair(green, std::string("p-dad")) && r.ignored_merged == 1,
+              "remaps (%zu) for both local ids, unknown-gone ignored (%d)", r.remaps.size(), r.ignored_merged);
+        CHECK(!rk.empty() && rk[0].profile_id == "p-dad" && rk[0].known && rk[0].score > 0.99f,
+              "both outfits now match p-dad as known");
+        CHECK(g.syncVersion() == 5 && g.syncCamera() == "cam-1", "sync version/camera stored");
+        // 같은 변경 다시(크래시 뒤 재수신) → 멱등, 이름만 바뀌면 이름만
+        auto r2 = identity::applyProfileChanges(g, b);
+        CHECK(g.size() == 2 && r2.remaps.empty() && g.has("p-dad"), "replaying the same change is idempotent");
+        b.changes = {up("p-dad", "아버지", {})};
+        b.version = 6;
+        identity::applyProfileChanges(g, b);
+        std::string label;
+        for (const auto& p : g.profiles()) if (p.id == "p-dad") label = p.label;
+        CHECK(label == "아버지", "rename only updates the label ('%s')", label.c_str());
+        // 로컬에 없음 + embedding → 후퇴 생성 / embedding 차원 틀림·없음 → 매칭 불가
+        b.changes = {up("p-mom", "엄마", {"unknown-evicted"}, vec(5)), up("p-x", "x", {}, std::vector<float>(4, 0.5f)),
+                     up("p-y", "y", {})};
+        b.version = 7;
+        auto r3 = identity::applyProfileChanges(g, b);
+        CHECK(g.has("p-mom") && !g.has("p-x") && !g.has("p-y") && r3.created_from_embedding == 1 && r3.unmatched == 2,
+              "embedding fallback creates p-mom; wrong-dim and empty embeddings stay unmatched (%d)", r3.unmatched);
+        // 저장 → 로드: origin·sync 왕복
+        CHECK(identity::saveGallery(path("t15.yaml"), g), "save synced gallery");
+        const std::string y = readAll(path("t15.yaml"));
+        InMemoryProfileGallery l;
+        const auto lr = identity::loadGallery(path("t15.yaml"), l);
+        int server = 0;
+        for (const auto& p : l.profiles()) server += p.from_server ? 1 : 0;
+        CHECK(lr.ok && l.syncVersion() == 7 && l.syncCamera() == "cam-1" && server == 2 &&
+                  y.find("origin: server") != std::string::npos,
+              "file keeps sync_version 7, camera, origin (server profiles %d)", server);
+        // Remove → 지움, removed 목록
+        b.changes = {rm("p-mom"), rm("p-none")};
+        b.version = 8;
+        auto r4 = identity::applyProfileChanges(g, b);
+        CHECK(!g.has("p-mom") && r4.removed == std::vector<std::string>{"p-mom"}, "remove deletes p-mom only");
+        // reset: 서버 출처 전부 지우고 받은 것으로, 로컬 unknown·파일 편집 Known 은 유지
+        g.upsertKnown("hand-edited", "수동", vec(6));
+        b.reset = true;
+        b.changes = {up("p-new", "새", {}, vec(7))};
+        b.version = 2;
+        auto r5 = identity::applyProfileChanges(g, b);
+        CHECK(!g.has("p-dad") && g.has(kid) && g.has("hand-edited") && g.has("p-new") && g.syncVersion() == 2 &&
+                  std::find(r5.removed.begin(), r5.removed.end(), "p-dad") != r5.removed.end(),
+              "reset removes server profiles, keeps local unknown and hand-edited known, version goes back to 2");
+        // 다른 카메라 갤러리 → reset 처럼
+        b.reset = false;
+        b.camera_id = "cam-2";
+        b.changes = {};
+        auto r6 = identity::applyProfileChanges(g, b);
+        CHECK(!g.has("p-new") && g.has(kid) && g.syncCamera() == "cam-2" && r6.removed.size() == 1,
+              "gallery moved to another camera -> server profiles dropped, local kept");
+        // 동기화 전 갤러리 파일에는 sync 키가 없다(기존 파일 그대로)
+        InMemoryProfileGallery fresh;
+        fresh.addUnknown(vec(3), 1);
+        CHECK(identity::saveGallery(path("t15f.yaml"), fresh) &&
+                  readAll(path("t15f.yaml")).find("sync_version") == std::string::npos &&
+                  readAll(path("t15f.yaml")).find("origin") == std::string::npos,
+              "a never-synced gallery file has no sync keys");
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -671,6 +764,7 @@ int main(int argc, char** argv) {
     t12_filePipeline();
     t13_touchAndDefaults();
     t14_multiPrototype();
+    t15_syncApply();
 
     std::printf("\nidentity_check: %d passed, %d failed\n", g_pass, g_fail);
     // 성공이면 작업 폴더 정리 (실패면 남겨 조사). 셸 없이 지운다 — system() 반환값 무시 경고·경로 따옴표 문제 없음.

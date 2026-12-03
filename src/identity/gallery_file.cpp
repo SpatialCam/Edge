@@ -6,6 +6,7 @@
 #include <opencv2/core/persistence.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <set>
@@ -55,6 +56,8 @@ namespace edge::identity {
         // 전부 검사한 뒤 한 번에 넣는다 (부분 로드 금지).
         std::vector<InMemoryProfileGallery::Profile> staged;
         int saved_next = 0;
+        double sync_version = 0;   // FileStorage 는 int64 가 없다 → double(2^53 까지 정확)로 읽고 쓴다
+        std::string sync_camera;
         try {
             cv::FileStorage fs(path, cv::FileStorage::READ);
             if (!fs.isOpened()) {
@@ -72,6 +75,9 @@ namespace edge::identity {
             }
             const int dim = static_cast<int>(fs["dim"]);
             saved_next = static_cast<int>(fs["next_unknown"]);
+            // 서버 동기화 상태(없으면 0 / 빈 값 = 처음부터 전체 요청). 예전 엣지는 이 키를 모르고 무시한다.
+            sync_version = static_cast<double>(fs["sync_version"]);
+            sync_camera = static_cast<std::string>(fs["sync_camera"]);
 
             const cv::FileNode list = fs["profiles"];
             if (!list.isSeq() && !list.empty()) {
@@ -84,6 +90,7 @@ namespace edge::identity {
                 p.id = static_cast<std::string>(n["id"]);
                 p.known = static_cast<int>(n["known"]) != 0;
                 p.label = static_cast<std::string>(n["label"]);
+                p.from_server = static_cast<std::string>(n["origin"]) == "server";
                 if (version == kVersionSingle) {
                     InMemoryProfileGallery::Sub sub;
                     sub.observations = static_cast<int>(n["observations"]);
@@ -144,6 +151,7 @@ namespace edge::identity {
             }
         }
         gallery.setLegacyNextUnknown(next);
+        gallery.setSync(sync_version > 0 ? static_cast<std::int64_t>(sync_version) : 0, sync_camera);
         r.profiles = gallery.size();
         r.ok = true;
         return r;
@@ -165,12 +173,17 @@ namespace edge::identity {
             fs << "version" << (multi ? kVersionMulti : kVersionSingle);
             fs << "dim" << static_cast<int>(gallery.dim());
             fs << "next_unknown" << gallery.legacyNextUnknown();   // 예전 카운터 보존 (롤백 안전)
+            if (gallery.syncVersion() > 0 || !gallery.syncCamera().empty()) {   // 동기화 전에는 안 씀(파일 그대로)
+                fs << "sync_version" << static_cast<double>(gallery.syncVersion());
+                fs << "sync_camera" << gallery.syncCamera();
+            }
             fs << "profiles" << "[";
             for (const auto& p : gallery.profiles()) {
                 fs << "{";
                 fs << "id" << p.id;
                 fs << "known" << (p.known ? 1 : 0);
                 fs << "label" << p.label;
+                if (p.from_server) fs << "origin" << "server";
                 if (!multi) {
                     fs << "observations" << (p.subs.empty() ? 0 : p.subs.front().observations);
                     fs << "sum" << (p.subs.empty() ? std::vector<float>{} : p.subs.front().sum);

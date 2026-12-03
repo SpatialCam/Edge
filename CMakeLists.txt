@@ -119,6 +119,7 @@ list(APPEND EDGE_SOURCES
     # identity 모듈 (정체성 갤러리 — CUDA 무관)
     src/identity/in_memory_profile_gallery.cpp
     src/identity/gallery_file.cpp
+    src/identity/profile_sync_apply.cpp
     src/identity/unknown_id.cpp
     src/common/durable_file.cpp
 )
@@ -279,6 +280,7 @@ add_executable(identity_check
     tools/identity_check/identity_check.cpp
     src/identity/in_memory_profile_gallery.cpp
     src/identity/gallery_file.cpp
+    src/identity/profile_sync_apply.cpp
     src/identity/unknown_id.cpp
     src/common/durable_file.cpp
     src/config/pipeline_config.cpp

@@ -59,6 +59,7 @@ namespace edge::identity {
             std::string id;
             bool known = false;
             std::string label;              // Known: 사용자가 붙인 이름. Unknown: 빈 값
+            bool from_server = false;       // 서버 동기화로 생긴/바뀐 프로필 (reset 때 지움). 파일 편집 Known 은 false
             std::vector<Sub> subs;          // 하위 대표 벡터 (1..max_subs)
             int observations = 0;           // 하위 벡터 관측 합 (진단)
             std::uint64_t first_seen_ns = 0;
@@ -90,6 +91,19 @@ namespace edge::identity {
         // 호출자 몫(동기화 2단계): 직후 저장(지운 source 의 생체 벡터가 파일에서도 사라지게), 살아 있는 트랙의
         // source id → target id 변경, orchestrator 스레드에서 부르기(thread-safe 아님).
         bool absorb(const std::string& target_id, const std::string& source_id);
+
+        // 프로필과 하위 벡터를 지운다(서버 Remove — 사용자가 그 사람을 삭제). 호출자가 바로 저장해야 파일에서도 사라진다.
+        bool remove(const std::string& id);
+        // source 프로필의 id 를 new_id 로 바꾸고 Known·label·from_server 로 만든다(서버가 merged_from 으로 새 등록 프로필을
+        // 만들 때 첫 로컬 unknown 을 그대로 쓰기 — 관측 누적 유지). 거부: source 없음, new_id 가 이미 있음, 빈 값.
+        bool adopt(const std::string& source_id, const std::string& new_id, const std::string& label);
+        // 있으면 Known·label·from_server 로 표시(이름 변경). 없으면 false.
+        bool markServer(const std::string& id, const std::string& label);
+        bool has(const std::string& id) const { return hasId(id); }
+        // 서버 동기화 상태 — 갤러리 파일에 함께 저장(한 번의 rename 이라 내용과 어긋나지 않음, proto 계약)
+        std::int64_t syncVersion() const { return sync_version_; }
+        const std::string& syncCamera() const { return sync_camera_; }
+        void setSync(std::int64_t version, std::string camera) { sync_version_ = version; sync_camera_ = std::move(camera); }
 
         const std::vector<Profile>& profiles() const { return profiles_; }  // 영속화/진단
         std::size_t dim() const { return dim_; }
@@ -124,6 +138,8 @@ namespace edge::identity {
         std::vector<Profile> profiles_;
         std::size_t dim_ = 0;
         int legacy_next_unknown_ = 0;
+        std::int64_t sync_version_ = 0;
+        std::string sync_camera_;
         IdGenerator id_gen_;
         long long id_collisions_ = 0;
     };
