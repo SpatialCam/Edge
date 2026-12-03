@@ -197,6 +197,11 @@ namespace probe {
         cp.server_address = gp.server_address;
         cp.security = sec.channel;
         cp.credential = sec.credential;
+        // 엣지 본체와 같은 클립 시한(CLIP_RPC_TIMEOUT_MS / CLIP_STALL_TIMEOUT_MS / CLIP_FINISH_TIMEOUT_MS)
+        const auto& ct = cfg.clip_tuning;
+        if (ct.rpc_timeout_ms) cp.stream_timeout = std::chrono::milliseconds(*ct.rpc_timeout_ms);
+        if (ct.stall_timeout_ms) cp.stall_timeout = std::chrono::milliseconds(*ct.stall_timeout_ms);
+        if (ct.finish_timeout_ms) cp.finish_timeout = std::chrono::milliseconds(*ct.finish_timeout_ms);
         transmit::GrpcClipSender clips(cp);
 
         const auto start_ms = std::chrono::duration_cast<std::chrono::milliseconds>(

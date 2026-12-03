@@ -32,6 +32,7 @@
 // 실행: ./transmit_auth_check   (실패 시 exit 1)
 
 #include "clip/clip_spool.hpp"
+#include "common/progress_watchdog.hpp"
 #include "clip/clip_uploader.hpp"
 #include "common/bounded_queue.hpp"
 #include "graph/spatio_temporal_graph.hpp"
@@ -1483,6 +1484,61 @@ namespace {
                                 "spool15e_elsewhere", "spool15f"})
             std::filesystem::remove_all(g_dir + "/" + sub, ec);
     }
+    // [16] 클립 업로드 진행 감시자(post-freeze C): 기한 안에 arm 이 없으면 한 번만 fire, arm 이 이어지면 안 함,
+    //      arm(0) 은 해제, fire 뒤 arm 은 무시. 시간 여유는 넉넉히(Jetson 이 바빠도 흔들리지 않게 10배 이상).
+    void testProgressWatchdog() {
+        std::printf("[16] clip upload progress watchdog (stall detection without server keepalive)\n");
+        using namespace std::chrono_literals;
+        using Clock = std::chrono::steady_clock;
+        {   // 16a: arm(50 ms) 뒤 진행 없음 → 한 번 fire
+            std::atomic<int> n{0};
+            const auto t0 = Clock::now();
+            std::atomic<std::int64_t> at_ms{-1};
+            common::ProgressWatchdog wd([&] {
+                at_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                ++n;
+            });
+            wd.arm(50ms);
+            std::this_thread::sleep_for(600ms);
+            CHECK(n == 1 && wd.fired() && at_ms >= 50, "16a: no progress -> fired once after the limit (n %d, at %lld ms)",
+                  n.load(), static_cast<long long>(at_ms.load()));
+        }
+        {   // 16b: 20 ms 마다 arm(150 ms) 를 400 ms 동안 → fire 없음, 멈추면 fire
+            std::atomic<int> n{0};
+            common::ProgressWatchdog wd([&] { ++n; });
+            for (int i = 0; i < 20; ++i) {
+                wd.arm(150ms);
+                std::this_thread::sleep_for(20ms);
+            }
+            const int during = n;
+            std::this_thread::sleep_for(800ms);
+            CHECK(during == 0 && n == 1, "16b: steady progress -> no fire (%d), stalled -> one fire (%d)", during, n.load());
+        }
+        {   // 16c: arm(0) 해제 → fire 없음; fire 뒤의 arm 은 무시(두 번째 fire 없음)
+            std::atomic<int> n{0};
+            common::ProgressWatchdog wd([&] { ++n; });
+            wd.arm(50ms);
+            wd.arm(0ms);
+            std::this_thread::sleep_for(300ms);
+            const int disarmed = n;
+            wd.arm(30ms);
+            std::this_thread::sleep_for(400ms);
+            wd.arm(30ms);
+            std::this_thread::sleep_for(400ms);
+            CHECK(disarmed == 0 && n == 1, "16c: arm(0) disarms (%d fires), re-arm after a fire is ignored (%d total)",
+                  disarmed, n.load());
+        }
+        {   // 16d: 기한이 먼 상태에서 소멸 → 바로 끝남(감시 스레드가 종료를 기다리게 하지 않음), fire 없음
+            std::atomic<int> n{0};
+            const auto t0 = Clock::now();
+            {
+                common::ProgressWatchdog wd([&] { ++n; });
+                wd.arm(60000ms);
+            }
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            CHECK(n == 0 && ms < 1000.0, "16d: destroyed while armed -> returns at once (%.1f ms), no fire", ms);
+        }
+    }
 }  // namespace
 
 int main() {
@@ -1509,6 +1565,7 @@ int main() {
     testUploaderTransientLogs();
     testClipSenderDefaults();
     testSpoolPermissions();
+    testProgressWatchdog();
 
     ::rmdir(g_dir.c_str());
     std::printf("\ntransmit_auth_check: %d passed, %d failed, %d skipped\n", g_pass, g_fail, g_skip);

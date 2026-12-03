@@ -468,6 +468,8 @@ PipelineConfig PipelineConfig::from_env() {
     ct.spool_min_free_gb = get_env_opt_float("CLIP_SPOOL_MIN_FREE_GB",  0.0f, 10000.0f);
     ct.dead_max          = get_env_opt_int  ("CLIP_DEAD_MAX",           0, 1000000);
     ct.rpc_timeout_ms    = get_env_opt_int  ("CLIP_RPC_TIMEOUT_MS",     500, 600000);
+    ct.stall_timeout_ms  = get_env_opt_int  ("CLIP_STALL_TIMEOUT_MS",   0, 600000);
+    ct.finish_timeout_ms = get_env_opt_int  ("CLIP_FINISH_TIMEOUT_MS",  0, 600000);
     cfg.clip_spool_dir   = get_env("CLIP_SPOOL_DIR", cfg.clip_spool_dir);
     if (const char* ty = std::getenv("CLIP_EVENT_TYPES"))
         cfg.clip_event_types = parse_event_type_csv("CLIP_EVENT_TYPES", ty);

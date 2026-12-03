@@ -53,6 +53,8 @@ struct PipelineConfig
         std::optional<float> spool_min_free_gb;  //            파일시스템 여유 하한
         std::optional<int>   dead_max;           //            dead-letter 개수 상한
         std::optional<int>   rpc_timeout_ms;     // GrpcClipSender: 스트림 1회 deadline
+        std::optional<int>   stall_timeout_ms;   // GrpcClipSender: 조각 Write 정체 한도 (0 = 끔)
+        std::optional<int>   finish_timeout_ms;  // GrpcClipSender: 마지막 조각 뒤 서버 응답 한도 (0 = 끔)
     };
     ClipTuning clip_tuning;
     // 스풀 경로는 config 가 기본값을 갖는다: ClipSpool 기본("" = 메모리만)은 테스트용이고,
