@@ -161,7 +161,9 @@ namespace edge::graph {
           fall_aspect_standing_(params.fall_aspect_standing),
           fall_aspect_fallen_(params.fall_aspect_fallen),
           fall_window_ns_(toNs(params.fall_window_sec)),
-          onset_lead_ns_(toNs(params.onset_lead_sec)),
+          lead_loiter_ns_(toNs(params.lead_loiter_sec)),
+          lead_fall_ns_(toNs(params.lead_fall_sec)),
+          lead_transit_ns_(toNs(params.lead_transit_sec)),
           fall_descent_min_(params.fall_descent_min),
           fall_z_consistency_(params.fall_z_consistency),
           // 음수 = 0(끔), hits 는 1 이상 (갓 생성 트랙 hits=1)
@@ -982,10 +984,12 @@ namespace edge::graph {
             const bool merged = resolvePending(ss, seg, r);
             if (ss.origin) {
                 if (!merged) {
-                    // 피드 순서(감수, 12-03): 걸어와 앉으면 이 Settled(구간 시작 + settle 1 s)보다 같은 구간의 STARTED
-                    // (판정 − dwell − lead ≈ 구간 시작 − 0.5 s)가 wall_time 상 약 1.5 s 앞선다 — 발생 시각 규칙의 결과.
-                    if (auto d = makeTransit(*ss.origin, seg.loc(), TransitEnd::Settled))
-                        r.transit = Event::transit(trk.track_id, trk.class_id, trk.box, ts_ns, *d);
+                    // 시각 = 판정(도착 + settle) − lead_transit. 기본값이면 구간 시작 − 0.5 s 로, 같은 구간 STARTED
+                    // (판정 − dwell − lead_loiter = 구간 시작 − 0.5 s)와 같은 시각(프레임 반올림 ±1)이 된다. box·keyframe 은 판정 프레임.
+                    if (auto d = makeTransit(*ss.origin, seg.loc(), TransitEnd::Settled)) {
+                        r.transit = Event::transit(trk.track_id, trk.class_id, trk.box, backFrom(ts_ns, lead_transit_ns_), *d);
+                        r.transit->judged_ns = ts_ns;
+                    }
                 }
                 ss.origin.reset();
             }
@@ -1013,12 +1017,12 @@ namespace edge::graph {
                 d.anchor = cv::Point3f(seg.anchor.x, seg.anchor.y, 0.0f);
                 d.metric_3d = false;
             }
-            // 시각 = 판정 − (dwell + onset_lead): 머물기 시작한 때보다 여유만큼 앞(고정 간격 — 판정 프레임 기준).
+            // 시각 = 판정 − (dwell + lead_loiter): 머물기 시작한 때보다 여유만큼 앞(고정 간격 — 판정 프레임 기준).
             // box·장면·대표 프레임은 판정 프레임(judged_ns). episode_start_ns 는 실제 구간 시작 그대로.
-            // 순서 역전(감수, 12-03): GRAPH_LOITER_MERGE_SEC=0 이거나 loiter_leave_sec < onset_lead 이면 같은 트랙이 다시
+            // 순서 역전(감수, 12-03): GRAPH_LOITER_MERGE_SEC=0 이거나 loiter_leave_sec < lead_loiter 이면 같은 트랙이 다시
             // 앉을 때 이 STARTED 가 직전 구간 ENDED 보다 wall_time 상 앞설 수 있다(새 구간 시작 ≈ 떠남 확정 − lead).
             r.loitering = Event::loitering(trk.track_id, trk.class_id, trk.box,
-                                           backFrom(ts_ns, loiter_dwell_ns_ + onset_lead_ns_), d);
+                                           backFrom(ts_ns, loiter_dwell_ns_ + lead_loiter_ns_), d);
             r.loitering->judged_ns = ts_ns;
         }
         return r;
@@ -1112,7 +1116,11 @@ namespace edge::graph {
 
         auto d = makeTransit(*a, ss.lastLoc(), TransitEnd::ExitedFrame);
         if (!d) return std::nullopt;
-        Event e = Event::transit(track_id, ss.class_id, ss.last_box, ss.last_seen_ns, *d);
+        // 시각 = 마지막 관측 − lead_transit (나가는 움직임부터 보이게). judged_ns = 마지막 관측: 클립 끝 = 그 + POST, 지금(소멸 판정)
+        // 프레임은 주체가 없어 keyframe 을 싣지 않는다. 순서(감수, 12-03): 걸어 나가는 데 lead_transit 보다 짧게 걸리면 이 이벤트가
+        // 같은 트랙의 트랙 소멸 Loitering ENDED(마지막 반경 내 관측)보다 wall_time 상 앞선다.
+        Event e = Event::transit(track_id, ss.class_id, ss.last_box, backFrom(ss.last_seen_ns, lead_transit_ns_), *d);
+        e.judged_ns = ss.last_seen_ns;
         e.profile_id = ss.profile_id;
         e.profile_known = ss.profile_known;
         return e;
@@ -1190,9 +1198,9 @@ namespace edge::graph {
                     d.depth_confirmed = (dz <= fall_z_consistency_) &&
                                         (trk.position.y > it->position.y);
                 }
-                // 시각 = 판정 − (window + onset_lead): 판정 window 의 시작보다 여유만큼 앞(고정 간격 — transition_sec 와
+                // 시각 = 판정 − (window + lead_fall): 판정 window 의 시작보다 여유만큼 앞(고정 간격 — transition_sec 와
                 // 무관해 마커 위치가 늘 같다). box 는 판정 프레임.
-                ev = Event::fall(trk.track_id, trk.class_id, trk.box, backFrom(ts_ns, fall_window_ns_ + onset_lead_ns_), d);
+                ev = Event::fall(trk.track_id, trk.class_id, trk.box, backFrom(ts_ns, fall_window_ns_ + lead_fall_ns_), d);
                 ev->judged_ns = ts_ns;
                 fs.fired = true;
                 break;

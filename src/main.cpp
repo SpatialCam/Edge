@@ -338,7 +338,9 @@ int main() {
         overridden += override_if_set(graph_params.fall_aspect_standing, g.fall_aspect_standing);
         overridden += override_if_set(graph_params.fall_aspect_fallen,   g.fall_aspect_fallen);
         overridden += override_if_set(graph_params.fall_window_sec,      g.fall_window_sec);
-        overridden += override_if_set(graph_params.onset_lead_sec,       g.onset_lead_sec);
+        overridden += override_if_set(graph_params.lead_loiter_sec,      g.lead_loiter_sec);
+        overridden += override_if_set(graph_params.lead_fall_sec,        g.lead_fall_sec);
+        overridden += override_if_set(graph_params.lead_transit_sec,     g.lead_transit_sec);
         overridden += override_if_set(graph_params.fall_descent_min,     g.fall_descent_min);
         overridden += override_if_set(graph_params.fall_z_consistency,   g.fall_z_consistency);
         overridden += override_if_set(graph_params.scene_max_objects,    g.scene_max_objects);
@@ -393,17 +395,18 @@ int main() {
                  graph_params.fall_aspect_standing, graph_params.fall_aspect_fallen,
                  graph_params.fall_window_sec, graph_params.fall_descent_min,
                  graph_params.fall_z_consistency);
-    spdlog::info("event time: lead={}s -> Loitering STARTED = judged - {:.1f}s, Fall = judged - {:.1f}s "
-                 "(clip [that - PRE, judged + POST])", graph_params.onset_lead_sec,
-                 graph_params.loiter_dwell_sec + graph_params.onset_lead_sec,
-                 graph_params.fall_window_sec + graph_params.onset_lead_sec);
-    // Loitering STARTED 의 발생 시각 = 판정 - (dwell + onset_lead). 서버는 로컬 id(unknown-N)를 "이벤트 시각 + 5 s 이전의
+    const float stamp_back_loiter = graph_params.loiter_dwell_sec + graph_params.lead_loiter_sec;
+    const float stamp_back_fall = graph_params.fall_window_sec + graph_params.lead_fall_sec;
+    spdlog::info("event time: Loitering STARTED = judged - {:.1f}s, Fall = judged - {:.1f}s, Transit = judged/last seen - "
+                 "{:.1f}s (leads loiter={}s fall={}s transit={}s; clip [that - PRE, judged + POST])",
+                 stamp_back_loiter, stamp_back_fall, graph_params.lead_transit_sec, graph_params.lead_loiter_sec,
+                 graph_params.lead_fall_sec, graph_params.lead_transit_sec);
+    // 발생 시각이 판정보다 이르다(위). 서버는 로컬 id(unknown-N)를 "이벤트 시각 + 5 s 이전의
     // 최신 감지"로 푼다(server LocalIdResolution.AS_OF_TOLERANCE_SECONDS). 판정 때 이미 해석된 id 라도 dwell 이 그 여유를
     // 넘으면 감지가 이벤트 시각 + 5 s 뒤일 수 있어 이름이 안 풀린다.
-    if (graph_params.loiter_dwell_sec + graph_params.onset_lead_sec > 4.0f)
-        spdlog::warn("graph settle: dwell {}s + onset lead {}s > 4 s -> Loitering STARTED is stamped that long before it is "
-                     "judged; the server's 5 s as-of tolerance may not resolve unknown-N names on it",
-                     graph_params.loiter_dwell_sec, graph_params.onset_lead_sec);
+    if (const float back = std::max({stamp_back_loiter, stamp_back_fall, graph_params.lead_transit_sec}); back > 4.0f)
+        spdlog::warn("event time: an event is stamped {:.1f}s before it is judged (> 4 s) -> the server's 5 s as-of "
+                     "tolerance may not resolve unknown-N names on it", back);
     spdlog::info("depth sampler: inner_ratio={}, percentile={}, max_samples={}",
                  depth_params.inner_ratio, depth_params.percentile, depth_params.max_samples);
 
@@ -607,11 +610,14 @@ int main() {
                   graph_params.tracker.max_missed_sec + 1.0
             : 0.0;
         // onset: Fall·STARTED 는 발생 시각(넘어지기·머물기 시작)이 판정보다 window·dwell 만큼 이르다 → 그만큼 더 거슬러 올라간다
-        const double onset_late_sec = std::max(static_cast<double>(graph_params.loiter_dwell_sec),
-                                               static_cast<double>(graph_params.fall_window_sec)) +
-                                      graph_params.onset_lead_sec + 1.0;
+        // 발생 시각 앞당김: STARTED·Fall·Settled 는 판정보다 dwell/window + lead 만큼, ExitedFrame 은 마지막 관측보다 lead_transit
+        // 만큼(그리고 max_missed_sec 늦게 판정) 이르다 → 그만큼 더 거슬러 올라간다
+        const double onset_late_sec = std::max({static_cast<double>(graph_params.loiter_dwell_sec + graph_params.lead_loiter_sec),
+                                                static_cast<double>(graph_params.fall_window_sec + graph_params.lead_fall_sec),
+                                                static_cast<double>(graph_params.lead_transit_sec)}) + 1.0;
+        const double exit_late_sec = static_cast<double>(graph_params.tracker.max_missed_sec) + graph_params.lead_transit_sec + 1.0;
         const double late_sec = std::max({6.0, static_cast<double>(graph_params.tracker.max_missed_sec) + 1.0,
-                                          merge_late_sec, onset_late_sec});
+                                          merge_late_sec, onset_late_sec, exit_late_sec});
         rp.ring.window_ns = rp.pre_ns + rp.post_ns + 1'000'000'000ULL + secToNs(static_cast<float>(late_sec));
         // 바이트 상한 = 설정 비트레이트로 window 를 채우는 양의 2배(키프레임/장면 변화 여유), 최소 16 MiB.
         const double ring_bytes = cfg.clip.bitrate_kbps * 1000.0 / 8.0 * (rp.ring.window_ns / 1e9) * 2.0;
@@ -621,7 +627,7 @@ int main() {
         if (ring_bytes > kRingCapBytes)
             spdlog::warn("clip ring: {:.0f} s window would need {:.0f} MB -> capped at 256 MB (late clips may be "
                          "truncated; check GRAPH_LOITER_MERGE_SEC / TRACKER_MAX_MISSED_SEC / GRAPH_LOITER_DWELL_SEC / "
-                         "EVENT_ONSET_LEAD_SEC)",
+                         "EVENT_LEAD_*_SEC)",
                          rp.ring.window_ns / 1e9, ring_bytes / (1024.0 * 1024.0));
         rp.ring.max_bytes = std::max<std::size_t>(16u << 20,
                                                   static_cast<std::size_t>(std::min(ring_bytes, kRingCapBytes)));
@@ -917,7 +923,7 @@ int main() {
                 // F2 보류 ENDED)는 시각·박스가 지난 관측이라 지금 프레임은 주체가 없는 엉뚱한 그림 → 싣지 않는다
                 // (endObservation 과 같음). 서버는 keyframe 이 없으면 person crop·frame 벡터를 건너뛰고,
                 // 클립 자체는 [이벤트 시각 − PRE, 판정 + POST] 로 정상 잘린다.
-                // 판정 시각으로 본다: Fall·STARTED 는 발생 시각이 판정보다 이르지만(window·dwell + lead) 이 프레임에서 판정됐다.
+                // 판정 시각으로 본다: Fall·STARTED·Settled 는 발생 시각이 판정보다 이르지만(lead) 이 프레임에서 판정됐다.
                 if (clip_frames && clipWanted(cfg.clip_event_types, ev.type) && ev.judgedNs() == best->timestamp_ns)
                     ev.keyframe = clipKeyframe(best->frame, cfg.clip.width, cfg.clip.height);
                 event_queue.push(std::move(ev));

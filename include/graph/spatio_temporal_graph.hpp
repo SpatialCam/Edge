@@ -92,9 +92,9 @@ namespace edge::graph {
         int track_id = -1;
         int class_id = -1;
         cv::Rect box;                  // 판정 프레임 박스(원본 좌표, 클립/시각화용)
-        // 발생 시각(steady) → EventDTO.wall_time_unix_ms. 판정 프레임보다 이를 수 있다: Fall = 판정 − (window + lead),
-        // Loitering STARTED = 판정 − (dwell + lead) (행동 직전부터 보이게, Params.onset_lead_sec), 트랙 소멸 뒤 판정
-        // (ENDED·ExitedFrame) = 마지막 (반경 내) 관측.
+        // 발생 시각(steady) → EventDTO.wall_time_unix_ms. 판정 프레임보다 이르다(행동 직전부터 보이게, Params.lead_*_sec):
+        // Loitering STARTED = 판정 − (dwell + lead_loiter), Fall = 판정 − (window + lead_fall), Transit Settled = 판정 −
+        // lead_transit, ExitedFrame = 마지막 관측 − lead_transit, 트랙 소멸 뒤 Loitering ENDED = 마지막 반경 내 관측.
         std::uint64_t timestamp_ns = 0;
         // 판정한 프레임의 시각. 0 = timestamp_ns 와 같음. 대표 프레임 첨부(이 프레임에서 판정됐는가)와 클립 끝(판정 + POST)에 쓴다.
         std::uint64_t judged_ns = 0;
@@ -352,10 +352,15 @@ namespace edge::graph {
             // 서 있던 관측 → 현재 까지 허용 시간. 천천히 눕기(> window)와 구분.
             // ~5fps(MX450) 샘플링에서 0.6s 는 표본 2~3개뿐이라 1.0s 로 둠. 실측 튜닝.
             float fall_window_sec = 1.0f;
-            // 발생 시각 앞당김 여유(초, EVENT_ONSET_LEAD_SEC). 시각은 판정 프레임에서 고정으로 당긴다(사용자 결정 12-03):
-            //   Loitering STARTED = 판정 − (loiter_dwell_sec + 이 값), Fall = 판정 − (fall_window_sec + 이 값)
-            //   → 기본 3.5 s / 1.5 s. 클립 마커·창이 행동 직전 상황부터 보이게. Transit·ENDED 에는 쓰지 않는다.
-            float onset_lead_sec = 0.5f;
+            // 발생 시각 앞당김(초, EVENT_LEAD_*_SEC). 판정(관측) 프레임에서 고정으로 당긴다(사용자 결정 12-03) — 클립 마커·창이
+            // 행동 직전 상황부터 보이게. box·keyframe·장면은 판정 프레임 그대로. Loitering ENDED 에는 쓰지 않는다.
+            //   Loitering STARTED = 판정 − (loiter_dwell_sec + lead_loiter_sec)   기본 3.5 s
+            //   Fall              = 판정 − (fall_window_sec + lead_fall_sec)      기본 2.0 s
+            //   Transit Settled   = 판정 − lead_transit_sec                       기본 1.5 s (= 도착 − 0.5 s)
+            //   Transit Exited    = 마지막 관측 − lead_transit_sec                기본 1.5 s
+            float lead_loiter_sec = 0.5f;
+            float lead_fall_sec = 1.0f;
+            float lead_transit_sec = 1.5f;
             // centroid 하강량 / 프레임 높이 ≥ 이 값. 줍기·숙이기(중심 하강 작음) 배제.
             float fall_descent_min = 0.05f;
             // depth_confirmed: 전·후 3D 의 |ΔZ|/Z ≤ 이 값 (같은 거리의 같은 물체).
@@ -657,7 +662,7 @@ namespace edge::graph {
         float fall_aspect_standing_;
         float fall_aspect_fallen_;
         std::uint64_t fall_window_ns_;
-        std::uint64_t onset_lead_ns_;
+        std::uint64_t lead_loiter_ns_, lead_fall_ns_, lead_transit_ns_;
         static std::uint64_t backFrom(std::uint64_t ts_ns, std::uint64_t back_ns) { return ts_ns > back_ns ? ts_ns - back_ns : 0; }
         float fall_descent_min_;
         float fall_z_consistency_;

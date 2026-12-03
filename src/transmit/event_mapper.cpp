@@ -67,7 +67,7 @@ namespace edge::transmit {
                 if (d.episode_seq != 0)
                     p->set_episode_id(stamp.instance_id + "-ep" + std::to_string(d.episode_seq));
                 // 시작 시각(표시용) = 이 이벤트의 wall − (이벤트 − 체류 시작). 같은 스탬프 기준 환산이라 dwell 과 일관.
-                // STARTED 는 시각이 체류 시작보다 onset_lead 만큼 이르다(마커 여유) → 부호 있는 차이로 실제 시작을 낸다.
+                // STARTED 는 시각이 체류 시작보다 lead_loiter 만큼 이르다(마커 여유) → 부호 있는 차이로 실제 시작을 낸다.
                 const std::int64_t back_ms =
                     (static_cast<std::int64_t>(ev.timestamp_ns) - static_cast<std::int64_t>(d.episode_start_ns)) / 1'000'000LL;
                 p->set_episode_start_wall_ms(stamp.wall_time_unix_ms - back_ms);

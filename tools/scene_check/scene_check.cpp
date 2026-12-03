@@ -36,8 +36,8 @@
 //  18) ② 박스 크기 비례 2D 반경 R = clamp(k·h, 0.05W, 0.15W): a) F1 — 큰 박스(h 600) 100 px 흔들림은 떠남 아님(k 0 은 떠남),
 //      작은 박스·12a Z 흐름은 k 0 과 이벤트 동일, F2 켬이면 떠남→재병합 왕복이 없어짐 b) 상한 0.15W
 //      c) Transit 2D 문턱 = max(0.15W, 2R) d) F2 같은 자리 = 2R(큰 h)
-//  22) 발생 시각: Loitering STARTED = 판정 − (dwell + lead), Fall = 판정 − (window + lead) (lead 기본 0.5 s, 판정 프레임은
-//      judged_ns, episode_start 는 실제 구간 시작). 트랙 소멸 뒤 Loitering ENDED = 마지막 반경 내 관측(걸어 나간 경우
+//  22) 발생 시각: Loitering STARTED = 판정 − (dwell + 0.5), Fall = 판정 − (window + 1.0), Transit = 판정/마지막 관측 − 1.5 (판정
+//      프레임은 judged_ns, episode_start 는 실제 구간 시작). 트랙 소멸 뒤 Loitering ENDED = 마지막 반경 내 관측(걸어 나간 경우
 //      화면 이탈보다 이르다), ExitedFrame 은 그대로 마지막 관측.
 //  19) ② 적용 범위 f1(GRAPH_RADIUS_BOX_SCOPE=f1): a) F1 이득은 그대로(100 px 흔들림 떠남 아님) b) F2 같은 자리는 고정 2R(128) —
 //      180 px 실제 이동은 all 이면 이어 붙고 f1 이면 다른 자리 c) Transit 2D 는 고정 0.15W — 220 px 는 all 이면 기각, f1 이면 Transit
@@ -398,8 +398,10 @@ namespace {
             if (e.type == EventType::Transit && e.track_id == a &&
                 std::get<graph::TransitData>(e.payload).end == graph::TransitEnd::ExitedFrame) ex = &e;
         checkBAt(ex, b, L, "6b ExitedFrame");
-        if (ex) CHECK(frameIndex(ex->timestamp_ns) == L, "6b ts frame=%d want %d",
-                      frameIndex(ex->timestamp_ns), L);
+        // 판정(관측) 기준 = 마지막 관측 L, 시각 = 그 − lead_transit 1.5 s
+        if (ex) CHECK(frameIndex(ex->judgedNs()) == L && ex->timestamp_ns == ex->judgedNs() - 1'500'000'000ULL,
+                      "6b judged frame=%d want %d, ts %lld ms before it (want 1500)", frameIndex(ex->judgedNs()), L,
+                      static_cast<long long>((ex->judgedNs() - ex->timestamp_ns) / 1'000'000ULL));
     }
 
     // ================= 6c: endObservation (관측 단절 Ended) — 정확히 마지막 update 프레임 L =================
@@ -479,7 +481,10 @@ namespace {
             if (e.type == EventType::Transit && e.track_id == a &&
                 std::get<graph::TransitData>(e.payload).end == graph::TransitEnd::Settled) { settled = &e; break; }
         CHECK(settled != nullptr, "6e: no Transit Settled");
-        if (settled) checkBAt(settled, b, frameIndex(settled->timestamp_ns), "6e Transit Settled");
+        if (settled) checkBAt(settled, b, frameIndex(settled->judgedNs()), "6e Transit Settled");
+        if (settled) CHECK(settled->timestamp_ns + 1'500'000'000ULL == settled->judgedNs() || settled->timestamp_ns == 0,
+                           "6e Settled stamped judged - 1.5 s (got %lld ms before)",
+                           static_cast<long long>((settled->judgedNs() - settled->timestamp_ns) / 1'000'000ULL));
     }
 
     // ================= 9: 클래스 흔들림 — 주체와 동반이 같은 정체성 규칙 =================
@@ -2492,7 +2497,9 @@ namespace {
         {   // 22a: 앉아 있음, dwell 0.5 s(+ lead 기본 0.5) → 판정 프레임 5, 시각 = 판정 − 1.0 s, episode_start = 구간 시작(프레임 0)
             auto p = baseParams();
             p.loiter_dwell_sec = 0.5f;
-            CHECK(p.onset_lead_sec == 0.5f, "22: onset lead default %.2f want 0.50", p.onset_lead_sec);
+            CHECK(p.lead_loiter_sec == 0.5f && p.lead_fall_sec == 1.0f && p.lead_transit_sec == 1.5f,
+                  "22: lead defaults loiter %.2f fall %.2f transit %.2f (want 0.5 / 1.0 / 1.5)", p.lead_loiter_sec,
+                  p.lead_fall_sec, p.lead_transit_sec);
             graph::SpatioTemporalGraph g(kW, kH, p);
             std::vector<Event> all;
             int a = -1;
@@ -2509,7 +2516,7 @@ namespace {
             CHECK(st && std::get<graph::LoiteringData>(st->payload).episode_start_ns == B + kStep,
                   "22a: episode_start stays the real segment start (frame 0)");
         }
-        {   // 22c: 직립(h/w 2.5) 6 프레임 → 프레임 6 숙임 → 프레임 7 넘어짐(0.5) = 판정. 시각 = 판정 − (window 1.0 + lead 0.5),
+        {   // 22c: 직립(h/w 2.5) 6 프레임 → 프레임 6 숙임 → 프레임 7 넘어짐(0.5) = 판정. 시각 = 판정 − (window 1.0 + lead 1.0),
             //      transition(0.2 s)과 무관하게 고정
             auto p = baseParams();
             graph::SpatioTemporalGraph g(kW, kH, p);
@@ -2521,8 +2528,8 @@ namespace {
                 for (auto& e : g.update(d, B + (i + 1) * kStep))
                     if (e.type == EventType::Fall && !fall) fall = std::move(e);
             }
-            CHECK(fall && fall->judgedNs() == B + 8 * kStep && fall->timestamp_ns == B + 8 * kStep - 1'500'000'000ULL,
-                  "22c: Fall stamped judged - 1.5 s (judged %lld ms, ts %lld ms, transition %.2f s)",
+            CHECK(fall && fall->judgedNs() == B + 8 * kStep && fall->timestamp_ns == B + 8 * kStep - 2'000'000'000ULL,
+                  "22c: Fall stamped judged - 2.0 s (judged %lld ms, ts %lld ms, transition %.2f s)",
                   fall ? static_cast<long long>(fall->judgedNs() / 1'000'000ULL) : -1LL,
                   fall ? static_cast<long long>(fall->timestamp_ns / 1'000'000ULL) : -1LL,
                   fall ? std::get<graph::FallData>(fall->payload).transition_sec : -1.0f);
@@ -2563,8 +2570,9 @@ namespace {
             CHECK(en && std::fabs(std::get<graph::LoiteringData>(en->payload).dwell_sec - ef * 0.1f) < 0.051f,
                   "22b: ENDED dwell matches its time (dwell %.2f s, ts frame %d)",
                   en ? std::get<graph::LoiteringData>(en->payload).dwell_sec : -1.0f, ef);
-            CHECK(ex && frameIndex(ex->timestamp_ns) == L, "22b: ExitedFrame still at the last observation (ts %d want %d)",
-                  ex ? frameIndex(ex->timestamp_ns) : -1, L);
+            CHECK(ex && frameIndex(ex->judgedNs()) == L && ex->timestamp_ns == ex->judgedNs() - 1'500'000'000ULL,
+                  "22b: ExitedFrame judged at the last observation (%d want %d), stamped 1.5 s before",
+                  ex ? frameIndex(ex->judgedNs()) : -1, L);
             CHECK(en && ex && en->profile_id.empty() && !ex->profile_id.empty(),
                   "22b: ENDED keeps the in-radius identity (empty, got '%s'), ExitedFrame has the later one ('%s')",
                   en ? en->profile_id.c_str() : "-", ex ? ex->profile_id.c_str() : "-");

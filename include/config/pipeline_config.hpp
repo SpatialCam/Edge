@@ -131,7 +131,9 @@ struct PipelineConfig
         std::optional<float> fall_aspect_standing;
         std::optional<float> fall_aspect_fallen;
         std::optional<float> fall_window_sec;
-        std::optional<float> onset_lead_sec;      // EVENT_ONSET_LEAD_SEC
+        std::optional<float> lead_loiter_sec;     // EVENT_LEAD_LOITER_SEC
+        std::optional<float> lead_fall_sec;       // EVENT_LEAD_FALL_SEC
+        std::optional<float> lead_transit_sec;    // EVENT_LEAD_TRANSIT_SEC
         std::optional<float> fall_descent_min;
         std::optional<float> fall_z_consistency;
         std::optional<int>   scene_max_objects;   // 0 = present 끔
