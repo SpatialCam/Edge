@@ -1,4 +1,5 @@
 #include "clip/clip_spool.hpp"
+#include "common/safe_parent.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -109,16 +110,17 @@ namespace edge::clip {
         // 사용자가 정한 경로라 외장 디스크 링크 등 허용, 대신 그 끝이 내 소유여야 함). 하위 디렉터리는 링크 거부 —
         // 남이 바꿔 둔 링크로 클립이 다른 곳에 쓰이지 않게. 남의 소유·링크·디렉터리 아님 → false(+errno).
         // quiet = 방금 만든 디렉터리(umask 로 0755 등이 된 것)라 좁혀도 경고하지 않음 — 이미 있던 열린 디렉터리만 warn.
-        bool privateDir(const std::string& d, bool follow, bool quiet) {
+        // 거부 사유는 why 에 담는다(로그는 호출자가 상태가 바뀔 때만 — 디스크 재시도마다 같은 error 를 찍지 않게).
+        bool privateDir(const std::string& d, bool follow, bool quiet, std::string& why) {
             struct stat st{};
             if ((follow ? ::stat(d.c_str(), &st) : ::lstat(d.c_str(), &st)) != 0) return false;
             if (!S_ISDIR(st.st_mode)) {
-                spdlog::error("clip spool: {} is not a directory{} -> disk not used", d, follow ? "" : " (symlink?)");
+                why = d + " is not a directory" + (follow ? "" : " (symlink?)");
                 errno = ENOTDIR;
                 return false;
             }
             if (st.st_uid != ::geteuid()) {
-                spdlog::error("clip spool: {} is owned by uid {} (not {}) -> disk not used", d, st.st_uid, ::geteuid());
+                why = d + " is owned by uid " + std::to_string(st.st_uid) + " (not " + std::to_string(::geteuid()) + ")";
                 errno = EPERM;
                 return false;
             }
@@ -128,9 +130,10 @@ namespace edge::clip {
                 struct stat again{};
                 if ((follow ? ::stat(d.c_str(), &again) : ::lstat(d.c_str(), &again)) != 0) return false;
                 if ((again.st_mode & 077) != 0) {
-                    spdlog::error("clip spool: {} stays mode {:o} after chmod 0700 (filesystem ignores permissions, e.g. "
-                                  "vfat/exfat) -> disk not used; mount it with uid=<this user>,dmask=077,fmask=177 or "
-                                  "choose a Linux filesystem", d, again.st_mode & 0777);
+                    char mode[8];
+                    std::snprintf(mode, sizeof(mode), "%o", static_cast<unsigned>(again.st_mode & 0777));
+                    why = d + " stays mode " + mode + " after chmod 0700 (filesystem ignores permissions, e.g. "
+                          "vfat/exfat); mount it with uid=<this user>,dmask=077,fmask=177 or choose a Linux filesystem";
                     errno = EPERM;
                     return false;
                 }
@@ -165,22 +168,61 @@ namespace edge::clip {
     }
 
     bool ClipSpool::ensureDirs() {
+        std::string why;
+        const bool ok = ensureDirsOnce(why);
+        const int saved = errno;
+        // 거부 사유(남의 소유·권한 무시 파일시스템 등)는 처음 생겼을 때·바뀌었을 때 1회만 error. 재시도마다(retry_disk_ms)
+        // 같은 줄이 쌓이지 않게 하고, 다시 쓸 수 있게 되면 잊는다(다음에 같은 사유가 생기면 다시 알림).
+        if (ok) { last_disk_why_.clear(); return true; }
+        if (!why.empty() && why != last_disk_why_) spdlog::error("clip spool: {} -> disk not used", why);
+        last_disk_why_ = why;
+        errno = saved ? saved : EIO;
+        return false;
+    }
+
+    bool ClipSpool::ensureDirsOnce(std::string& why) {
         std::error_code ec;
         // root 먼저: 하위를 만들기 전에 root 소유·권한을 확인(0700) — 하위가 잠깐이라도 열린 부모 아래 생기지 않게
         for (const auto* d : {&p_.root, &tmp_, &pending_, &dead_}) {
             const bool created = fs::create_directories(*d, ec);
             if (ec) { errno = ec.value(); return false; }
-            if (!privateDir(*d, d == &p_.root, created)) return false;
+            if (!privateDir(*d, d == &p_.root, created, why)) return false;
+            // root 의 부모도 본다(mux 임시 디렉터리와 같은 규칙): root 를 확인한 뒤에도 하위는 경로로 다시 연다.
+            // 부모가 남에게 sticky 없이 쓰기 가능하면 그 사이에 root 를 바꿔치기할 수 있다(TOCTOU).
+            if (d == &p_.root && !trustedRootParent(why)) return false;
         }
-        // 실제로 쓸 수 있는지(읽기 전용 마운트 등)는 작은 파일로 확인
+        // 실제로 쓸 수 있는지(읽기 전용 마운트 등)는 작은 파일로 확인. 실패해도 파일은 생겼을 수 있다(fchmod/fstat
+        // 거부·write 실패) → 성공·실패 모두 지운다(남기면 다음 recover 가 tmp 잔여로 세는 것 외에 이득이 없음).
         const std::string probe = tmp_ + "/.probe";
-        if (!writeAll(probe, "", false)) {   // EPERM = 0600 이 안 먹는 파일시스템(디렉터리 검사를 통과한 경우: fmask 만 열림)
-            if (errno == EPERM)
-                spdlog::error("clip spool: files under {} cannot be made 0600 (filesystem ignores permissions) -> disk "
-                              "not used; mount with fmask=177", p_.root);
+        const bool wrote = writeAll(probe, "", false);
+        const int e = errno;
+        unlinkQuiet(probe);
+        if (!wrote) {   // EPERM = 0600 이 안 먹는 파일시스템(디렉터리 검사를 통과한 경우: fmask 만 열림)
+            if (e == EPERM)
+                why = "files under " + p_.root + " cannot be made 0600 (filesystem ignores permissions); mount with fmask=177";
+            errno = e;
             return false;
         }
-        unlinkQuiet(probe);
+        return true;
+    }
+
+    bool ClipSpool::trustedRootParent(std::string& why) const {
+        // 끝의 '/' 를 떼고 부모를 구한다. 상대 경로 "spool" 의 부모 = 실행 디렉터리(".").
+        fs::path root = fs::path(p_.root).lexically_normal();
+        if (!root.has_filename() && root.has_parent_path()) root = root.parent_path();
+        fs::path parent = root.parent_path();
+        if (parent.empty()) parent = ".";
+        struct stat ps{};
+        if (::stat(parent.c_str(), &ps) != 0) {   // 링크는 따라감: 사용자가 고른 경로(외장 디스크 링크 등)
+            why = "cannot stat spool parent " + parent.string() + ": " + std::strerror(errno);
+            return false;
+        }
+        if (!edge::common::trustedParent(ps, ::geteuid())) {
+            why = "spool parent " + parent.string() + " is not safe (want a directory owned by this user or root, "
+                  "with the sticky bit or without group/other write)";
+            errno = EPERM;
+            return false;
+        }
         return true;
     }
 

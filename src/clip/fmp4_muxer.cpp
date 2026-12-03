@@ -1,4 +1,5 @@
 #include "clip/fmp4_muxer.hpp"
+#include "common/safe_parent.hpp"
 
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
@@ -77,11 +78,8 @@ namespace edge::clip {
                 setErr(why, "stat temp parent " + parent + ": " + std::strerror(errno));
                 return {};
             }
-            // 소유자는 항상 나 또는 root: sticky 여도 부모의 주인은 그 안의 항목을 지우거나 바꿀 수 있다.
-            const bool trusted_owner = ps.st_uid == me || ps.st_uid == 0;
-            const bool sticky = (ps.st_mode & S_ISVTX) != 0;
-            const bool closed = (ps.st_mode & (S_IWGRP | S_IWOTH)) == 0;
-            if (!S_ISDIR(ps.st_mode) || !trusted_owner || (!sticky && !closed)) {
+            // 규칙은 common/safe_parent.hpp (클립 스풀 root 의 부모와 같은 규칙)
+            if (!edge::common::trustedParent(ps, me)) {
                 setErr(why, "temp parent " + parent + " is not safe (want a directory owned by this user or root, "
                             "with the sticky bit or without group/other write)");
                 return {};
@@ -244,10 +242,13 @@ namespace edge::clip {
             if (s) {
                 GstBuffer* b = gst_sample_get_buffer(s.get());
                 GstMapInfo m;
-                if (b && gst_buffer_map(b, &m, GST_MAP_READ)) {
-                    const MapGuard unmap{b, &m};
-                    out.append(reinterpret_cast<const char*>(m.data), m.size);
+                // 버퍼를 못 읽으면 그 바이트가 빠진 MP4 가 된다(moov offset 이 어긋남) → 조용히 건너뛰지 않고 실패
+                if (!b || !gst_buffer_map(b, &m, GST_MAP_READ)) {
+                    setErr(error, "mux: cannot map output buffer");
+                    return std::nullopt;
                 }
+                const MapGuard unmap{b, &m};
+                out.append(reinterpret_cast<const char*>(m.data), m.size);
                 continue;
             }
             if (gst_app_sink_is_eos(GST_APP_SINK(sink.get()))) { eos = true; break; }
@@ -314,15 +315,23 @@ namespace edge::clip {
         // NAL 길이 바이트 수 = avcC 의 lengthSizeMinusOne + 1. 문자열 "avcC" 를 찾지 않고 구조대로 내려간다:
         // stsd = version/flags(4) + entry_count(4) + 첫 sample entry(avc1/avc3). entry 는 box 머리 8 +
         // SampleEntry 8(reserved 6 + data_reference_index 2) + visual 필드 70 = 86 바이트 뒤에 자식 box(avcC).
-        if (boxLen(*stsd) < 16 + 8 || rd32(b, stsd->off + 12) == 0) return fail("stsd has no sample entry");
+        // sample entry 는 정확히 1개만 받는다: 우리 mux 는 1개만 쓰고, 2개 이상이면 stsc 의 sample_description_index
+        // 가 다른 entry(다른 NAL 길이 바이트 수)를 가리킬 수 있는데 아래 검사는 첫 entry 만 본다.
+        if (boxLen(*stsd) < 16 + 8) return fail("stsd has no sample entry");
+        const std::uint32_t n_entries = rd32(b, stsd->off + 12);
+        if (n_entries != 1) return fail("stsd has " + std::to_string(n_entries) + " sample entries (want 1)");
         const std::size_t entry = stsd->off + 16;
         const std::uint32_t entry_size = rd32(b, entry);
         if (entry_size < 86 || entry_size > stsd->end - entry) return fail("bad sample entry size in stsd");
-        if (b.compare(entry + 4, 4, "avc1") != 0 && b.compare(entry + 4, 4, "avc3") != 0)
-            return fail("sample entry is not avc1/avc3 (" + b.substr(entry + 4, 4) + ")");
+        const std::string entry_type = b.substr(entry + 4, 4);
+        if (entry_type != "avc1" && entry_type != "avc3")
+            return fail("sample entry is not avc1/avc3 (" + entry_type + ")");
         const auto avcc = findChild(b, entry + 86, entry + entry_size, "avcC");
-        // avcC 내용: configurationVersion · profile · compatibility · level · (reserved 6비트 + lengthSizeMinusOne 2비트)
-        if (!avcc || boxLen(*avcc) < 8 + 5) return fail("no avcC in the avc1 sample entry");
+        // avcC 내용: configurationVersion · profile · compatibility · level · (reserved 6비트 + lengthSizeMinusOne 2비트).
+        // avc3 은 SPS/PPS 가 샘플 안(in-band)에 있어도 되지만 avcC box 자체(NAL 길이 바이트 수)는 둘 다 필수.
+        if (!avcc || boxLen(*avcc) < 8 + 5)
+            return fail("no avcC in the " + entry_type + " sample entry" +
+                        (entry_type == "avc3" ? " (avc3 keeps SPS/PPS in-band but still needs avcC for the NAL length size)" : ""));
         const std::size_t len_bytes = (std::uint8_t(b[avcc->off + 8 + 4]) & 0x3) + 1;
 
         // 시간축: mdhd(FullBox) — version 0 은 32비트 시각이라 timescale 이 내용의 12, duration 16;
@@ -401,6 +410,8 @@ namespace edge::clip {
             }
         }
         if (s != n_samples) return fail("stsz has " + std::to_string(n_samples) + " samples, chunks cover " + std::to_string(s));
+        // edts/elst(edit list)는 보지 않는다: 우리 mux 는 쓰지 않고, 재생 길이는 stts 로 잰다. 다른 도구가 만든
+        // 파일의 elst 가 앞부분을 잘라 보이게 해도 duration_sec 는 그만큼 길게 나온다(구조 검사이지 재생 시뮬레이션이 아님).
         return Mp4Check{s, static_cast<double>(stts_ticks) / timescale};
     }
 

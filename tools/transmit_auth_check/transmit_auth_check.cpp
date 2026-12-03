@@ -1326,7 +1326,7 @@ namespace {
     }
 
     void testSpoolPermissions() {
-        std::printf("[15] clip spool permissions (dirs 0700, files 0600)\n");
+        std::printf("[15] clip spool permissions (dirs 0700, files 0600, safe parent, refusal logged once)\n");
         const mode_t old = ::umask(022);   // 흔한 기본값: 그냥 만들면 0755 / 0644 가 된다
         // 15a 새 스풀
         {
@@ -1380,9 +1380,62 @@ namespace {
                   "15c: symlinked pending/ -> disk not used, clip kept in memory, link target untouched (disk_ok %d)",
                   spool.stats().disk_ok);
         }
+        // 15d root 의 부모가 남에게 쓰기 가능(sticky 없음) → 디스크 안 씀. sticky 를 켜면(/tmp 1777 처럼) 씀.
+        {
+            const std::string open = g_dir + "/spool15d_open";
+            ::mkdir(open.c_str(), 0700);
+            ::chmod(open.c_str(), 0777);   // umask 와 무관하게 확정
+            LogCapture cap;
+            clip::ClipSpool::Params sp;
+            sp.root = open + "/spool";
+            sp.fsync = false;
+            {
+                clip::ClipSpool spool(sp);
+                CHECK(!spool.stats().disk_ok && cap.count("spool parent") == 1,
+                      "15d: parent 0777 without sticky -> disk not used, one error (disk_ok %d, errors %zu)",
+                      spool.stats().disk_ok, cap.count("spool parent"));
+            }
+            ::chmod(open.c_str(), 01777);
+            clip::ClipSpool spool(sp);
+            CHECK(spool.stats().disk_ok, "15d: same parent with the sticky bit (1777) -> disk used (disk_ok %d)",
+                  spool.stats().disk_ok);
+        }
+        // 15e 거부 사유는 상태가 바뀔 때만 error 1회: 재시도(retry_disk_ms=0 → put 마다)해도 같은 줄이 쌓이지 않고,
+        // 고쳐지면 디스크로 돌아간다
+        {
+            const std::string root = g_dir + "/spool15e", elsewhere = g_dir + "/spool15e_elsewhere";
+            ::mkdir(root.c_str(), 0700);
+            ::mkdir(elsewhere.c_str(), 0700);
+            const int sl = ::symlink(elsewhere.c_str(), (root + "/pending").c_str());
+            LogCapture cap;
+            clip::ClipSpool::Params sp;
+            sp.root = root;
+            sp.fsync = false;
+            sp.retry_disk_ms = 0;
+            clip::ClipSpool spool(sp);
+            for (int i = 0; i < 3; ++i) spool.put("ev-e" + std::to_string(i), 4000 + i, ".mp4", "m", std::string(8, 'e'));
+            CHECK(sl == 0 && !spool.stats().disk_ok && cap.count("is not a directory") == 1,
+                  "15e: 1 start + 3 retries with the same refusal -> one error line (errors %zu)",
+                  cap.count("is not a directory"));
+            ::unlink((root + "/pending").c_str());
+            const auto r = spool.put("ev-e9", 4009, ".mp4", "m", std::string(8, 'e'));
+            CHECK(r == clip::ClipSpool::PutResult::Disk && spool.stats().disk_ok && cap.count("is not a directory") == 1,
+                  "15e: refusal fixed -> back on disk, no extra error (disk_ok %d)", spool.stats().disk_ok);
+        }
+        // 15f 쓰기 확인용 .probe 는 남지 않는다(성공 경로)
+        {
+            clip::ClipSpool::Params sp;
+            sp.root = g_dir + "/spool15f";
+            sp.fsync = false;
+            clip::ClipSpool spool(sp);
+            struct stat st{};
+            CHECK(spool.stats().disk_ok && ::lstat((sp.root + "/tmp/.probe").c_str(), &st) != 0,
+                  "15f: no .probe left in tmp/ after the write check");
+        }
         ::umask(old);
         std::error_code ec;
-        for (const char* sub : {"spool15a", "spool15b", "spool15c", "spool15c_elsewhere"})
+        for (const char* sub : {"spool15a", "spool15b", "spool15c", "spool15c_elsewhere", "spool15d_open", "spool15e",
+                                "spool15e_elsewhere", "spool15f"})
             std::filesystem::remove_all(g_dir + "/" + sub, ec);
     }
 }  // namespace

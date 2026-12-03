@@ -50,6 +50,7 @@ namespace edge::clip {
      * avcC 의 길이 바이트 수)이 샘플 크기와 정확히 맞는지, 첫 샘플에 IDR(NAL 5)이 있는지 본다. 위치·길이가
      * 어긋나면 디코더가 프레임을 잃는다(12-03 fMP4 결함: NAL 길이 788 > 샘플 크기).
      * 시간축도 본다: stts 의 샘플 수 = stsz 의 샘플 수, 길이 > 0, mdhd 의 timescale·duration 이 0 이 아님.
+     * sample entry(stsd)는 정확히 1개만 받는다. edts/elst(edit list)는 보지 않는다(우리 mux 는 쓰지 않음, 길이는 stts 기준).
      * 입력은 신뢰하지 않는다(서버에서 받은 파일도 --verify 로 넣는다) — 크기·offset 은 넘침 없이 비교한다.
      * @return 샘플 수 + 길이. 구조가 틀리면 nullopt + why. 패킷 수와 같은지는 호출자가 비교한다.
      */

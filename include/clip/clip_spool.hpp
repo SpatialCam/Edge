@@ -94,7 +94,9 @@ namespace edge::clip {
         struct Entry { std::string ext; std::uint64_t bytes = 0; std::int64_t wall_ms = 0; std::string event_id; };
 
         void recover();
-        bool ensureDirs();
+        bool ensureDirs();                              // ensureDirsOnce + 거부 사유를 바뀔 때만 error 로그
+        bool ensureDirsOnce(std::string& why);
+        bool trustedRootParent(std::string& why) const; // root 의 부모 = common::trustedParent 규칙
         bool diskUsable(std::uint64_t now_ms);
         bool writeCommitted(const std::string& name, const std::string& ext,
                             const std::string& meta, const std::string& payload);
@@ -112,6 +114,7 @@ namespace edge::clip {
         std::string inflight_;                       // 전송 중인 이름(퇴출 금지)
         bool disk_ok_ = false;
         std::uint64_t disk_retry_at_ms_ = 0;
+        std::string last_disk_why_;                  // 마지막으로 알린 디스크 거부 사유(같으면 다시 안 찍음)
         Stats st_;
     };
 

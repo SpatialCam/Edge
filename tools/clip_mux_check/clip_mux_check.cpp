@@ -316,6 +316,15 @@ namespace {
             CHECK(walked && idr > 0, "first sample: NAL walk %s, %d IDR NAL(s)", walked ? "ok" : "broken", idr);
             expectRejected(b, "first sample non-IDR", "IDR");
         }
+        {   // stsd entry_count 2 → 첫 entry 만 보는 검사가 다른 entry 를 놓치지 않게 거부 (post-freeze A)
+            const std::size_t stsd = findInMoov(g_good, L, "stsd");
+            CHECK(stsd != std::string::npos && rd32(g_good, stsd + 12) == 1, "stsd with one entry not found in the good file");
+            if (stsd != std::string::npos) {
+                std::string b = g_good;
+                wr32(b, stsd + 12, 2);
+                expectRejected(b, "stsd entry_count 2", "sample entries");
+            }
+        }
         // 표·상자 손상 (리뷰 후속): 각각 정상 파일의 복사본에서 한 가지만 바꾼다
         const std::size_t stts = findInMoov(g_good, L, "stts");
         CHECK(stts != std::string::npos && rd32(g_good, stts + 12) > 0, "stts not found in the good file");
@@ -405,7 +414,10 @@ namespace {
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             CHECK(!r && !err.empty(), "junk input: %s (%zu bytes)", r ? "muxed" : "failed without a reason",
                   r ? r->size() : std::size_t(0));
-            CHECK(sec < 3.0, "junk input took %.2f s ('%s') — waited for the deadline", sec, err.c_str());
+            // 판정은 사유 문구로: bus 오류로 끝나야지 전체 기한(5 s)까지 기다리면 안 된다. 시간은 느린 기기·부하를
+            // 감안해 기한보다 조금 짧게만 본다(벽시계 3 s 는 Jetson 이 바쁠 때 흔들릴 수 있었다).
+            CHECK(err.find("timed out") == std::string::npos && sec < 4.5,
+                  "junk input ended by a pipeline error, not the deadline (%.2f s, '%s')", sec, err.c_str());
             CHECK(countEntries(muxDir()) == 0, "temp file left after a failed mux (%d entries)", countEntries(muxDir()));
         }
     }
@@ -464,6 +476,8 @@ int main(int argc, char** argv) {
     ::setenv("TMPDIR", base.c_str(), 1);
 
     // 시험 영상을 만드는 플러그인(videotestsrc: base, x264enc: ugly)이 없는 기기에서는 건너뛴다 — 운영 경로(mp4mux)와 무관.
+    // 건너뜀은 통과가 아니다: exit 77(automake/ctest 의 SKIP 관례)과 요약 줄 "SKIPPED" 로 구분한다. 0 passed 를
+    // "실패 0" 으로 읽어 동결 시험을 통과로 적는 일이 없게.
     for (const char* f : {"videotestsrc", "x264enc"}) {
         if (GstElementFactory* fac = gst_element_factory_find(f)) { gst_object_unref(fac); continue; }
         std::printf("clip_mux_check: SKIP (GStreamer element %s not installed)\n", f);
@@ -471,8 +485,8 @@ int main(int argc, char** argv) {
         else ::unsetenv("TMPDIR");
         std::error_code ec;
         std::filesystem::remove_all(base, ec);
-        std::printf("\nclip_mux_check: 0 passed, 0 failed, 1 skipped\n");
-        return 0;
+        std::printf("\nclip_mux_check: SKIPPED — 0 passed, 0 failed, 1 skipped (exit 77, not a pass)\n");
+        return 77;
     }
 
     testPackets();
