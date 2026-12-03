@@ -796,6 +796,32 @@ namespace {
         return std::chrono::duration<double, std::milli>(at[i] - at[i - 1]).count();
     }
 
+    // J1: forwarder 가 스탬프에 판정 시각을 넘기는지 (judged − wall = steady 간격, judged 0 → 같음)
+    void testForwarderJudgedStamp() {
+        std::printf("[8j] EventForwarder: stamp carries the judged wall time\n");
+        common::BoundedQueue<graph::Event> q(16);
+        FakeSender s;
+        std::vector<long long> diff;
+        transmit::EventForwarder f(fastParams(), q, s, nullptr,
+                                   [&](const graph::Event& ev, const transmit::EventStamp& st) {
+                                       diff.push_back(st.judged_wall_ms - st.wall_time_unix_ms);
+                                       return encodeTs(ev, st);
+                                   });
+        const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                        std::chrono::steady_clock::now().time_since_epoch()).count());
+        graph::Event fall;
+        fall.timestamp_ns = now - 3'000'000'000ULL;   // 발생 = 판정 − 2 s
+        fall.judged_ns = now - 1'000'000'000ULL;
+        graph::Event plain;
+        plain.timestamp_ns = now - 500'000'000ULL;   // judged_ns 0
+        q.push(fall);
+        q.push(plain);
+        const bool ok = runUntil(f, [&] { return diff.size() == 2; }, std::chrono::milliseconds(2000));
+        CHECK(ok && diff[0] == 2000 && diff[1] == 0, "judged - wall = 2000 ms and 0 (got %lld, %lld)",
+              diff.empty() ? -1LL : diff[0], diff.size() < 2 ? -1LL : diff[1]);
+        drain(f, q);
+    }
+
     void testForwarderUnauthorized() {
         std::printf("[8] EventForwarder: Unauthorized holds records\n");
         using O = transmit::SendOutcome;
@@ -1565,6 +1591,7 @@ int main() {
     testLoopback();
     testClassification();
     testAuthGate();
+    testForwarderJudgedStamp();
     testForwarderUnauthorized();
     testUploaderUnauthorized();
     testSharedGate();
