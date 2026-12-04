@@ -116,7 +116,7 @@ namespace edge::clip {
             std::uint64_t merge_tol_ns = 2'500'000'000ULL;
             // 한 세션에 든 요청들의 판정 시각 폭 상한(CLIP_MERGE_MAX_SPAN_SEC). tol 보다 작으면 사실상 이 값이 허용 차가 된다.
             // 5 s: tol 2.5 s 의 연쇄 두 번(같은 사람의 도착 SETTLED·STARTED + 앞선 SETTLED, 12/3 최대 4.3 s [계산])을 덮고,
-            // 클립 길이를 PRE 8 + 발생~판정 3.5 + 폭 5 + POST 5 = 약 21.5 s 로 묶는다.
+            // 클립 길이를 PRE 8 + 발생~판정 최대 6(Transit 출발 상한 EVENT_TRANSIT_BACK_MAX_SEC) + 폭 5 + POST 5 = 약 24 s 로 묶는다.
             std::uint64_t merge_max_span_ns = 5'000'000'000ULL;
             std::size_t merge_max_extra = 7;   // 클립 하나에 더 붙는 이벤트 상한(헤더 크기·서버 연결 수 제한)
         };

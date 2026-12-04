@@ -70,7 +70,8 @@
 //      미관측 1.9 s → 1 프레임 재관측에 dwell 이 차도 STARTED·ENDED 없음(끔이면 둘 다 나감) c) 같은 구간에서 관측이 1.5 s 가
 //      되면 그 프레임에 STARTED(미룸), 뒤에 ENDED 짝 d) 해석된 트랙은 관측 시간이 짧아도 주체·동반 e) Transit SETTLED 도
 //      자격이 생기는 프레임으로 미룸, 그 전에 구간이 끝나면 없음 f) 0.5 s 짜리 트랙의 ExitedFrame 없음 g) Fall 은 면제
-//      (관측 0.7 s 에도 나감), Fall 의 present 는 같은 조건 h) 기본값 1.5
+//      (관측 0.7 s 에도 나감), Fall 의 present 는 같은 조건 h) 기본값 1.5 i) 미뤄진 SETTLED 와 STARTED 가 같은 프레임에
+//      풀려도(가끔만 관측되는 도착) STARTED 는 다음 관측 프레임에 나간다 — ENDED 만 나가지 않음. settle == dwell 도 같음
 //  29) Fall 직후 Transit 억제(GRAPH_FALL_TRANSIT_SUPPRESS_SEC, 기본 5): a) 넘어지며 220 px 옮겨 가 멈춤 → Fall 만(끔이면
 //      SETTLED 도) b) 누운 채 1.5 s 놓쳤다 같은 id 로 다시 잡혀 정착 → 억제 유지(끔이면 재관측 프레임에 SETTLED)
 //      c) 억제 시간(2 s)이 지난 뒤 누운 채 다시 옮겨 가 멈춤 → SETTLED, 출발점은 누운 자리(억제가 A 를 소비)
@@ -81,6 +82,9 @@
 //      상한 0 이면 시각 = 판정 d) ExitedFrame: 이동 중 이탈(보존된 출발점)도 출발 기준, 상한은 마지막 관측 기준
 //      e) 같은 도착의 STARTED 보다 앞, present 는 판정 프레임 그대로 f) 입장 구간이 출발점이면 그 구간의 마지막 반경 내 관측
 //      g) 기본값
+//      h) 출발점이 지금 구간인 채 소멸(떠남 확정 전: 정착 구간 / 입장 구간) → 그 구간의 마지막 반경 내 관측 기준
+//  31) 기본 Params 그대로(settle 1.0, dwell 3.0, min_seen 1.5, far_k 2, Fall 억제 5 s, max_missed 2 s): 들어옴 → 머묾 → 왼쪽으로 나감
+//      → SETTLED, STARTED, ENDED, EXITED_FRAME 각 1 건, 순서와 시각
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -3937,6 +3941,29 @@ namespace {
             CHECK(fall && fall->present.empty(), "28g: Fall companions use the same scene condition (present %s want [])",
                   fall ? str(ids(fall->present)).c_str() : "-");
         }
+        // i) 미뤄진 SETTLED 와 STARTED 가 같은 프레임에 풀림: 40 px/프레임으로 240 px(관측 0.6 s) → 도착 뒤에는 4 프레임에 한 번만
+        //    관측 → 자격(1.5 s)이 생기는 프레임에 SETTLED 와 STARTED(dwell 1.0 s 는 이미 참)가 함께 조건을 채운다. Transit 이
+        //    arbitration 에서 이기므로 STARTED 는 소비하지 않고 다음 관측 프레임에 낸다(예전: SETTLED 1, STARTED 0, ENDED 1)
+        for (const float settle : {0.2f, 1.0f}) {
+            auto p = baseParams();
+            p.min_seen_sec = settle < 1.0f ? 1.5f : 0.0f;   // settle == dwell 은 자격과 무관하게 같은 프레임
+            p.settle_sec = settle;
+            p.loiter_dwell_sec = 1.0f;
+            p.tracker.max_missed_sec = 2.0f;
+            const bool sparse = settle < 1.0f;
+            const SeenRun r = runSeen(p, 130, [sparse](int i) {
+                std::vector<inference::Detection> d;
+                if (i <= 6) d.push_back(det(100 + 40 * i, 100, 100, 250));
+                else if (i <= 70 && (!sparse || (i - 6) % 4 == 0)) d.push_back(det(340, 100, 100, 250));
+                return d;
+            });
+            const int se = r.count(EventType::Transit, kSettledEnd), st = r.count(EventType::Loitering, kStarted),
+                      en = r.count(EventType::Loitering, kEnded);
+            const int fse = r.frameOf(EventType::Transit, kSettledEnd), fst = r.frameOf(EventType::Loitering, kStarted);
+            CHECK(se == 1 && st == 1 && en == 1 && fst > fse && fst <= fse + (sparse ? 4 : 1),
+                  "28i: settle %.1f, SETTLED and STARTED due on the same frame -> both go out, STARTED on the next observed "
+                  "frame (SETTLED %d @%d, STARTED %d @%d, ENDED %d)", settle, se, fse, st, fst, en);
+        }
     }
 
     // ================= 29: Fall 직후 Transit 억제 (GRAPH_FALL_TRANSIT_SUPPRESS_SEC) =================
@@ -4198,6 +4225,86 @@ namespace {
                   se ? static_cast<long long>(se->timestamp_ns / 1'000'000ULL) - static_cast<long long>((B + kStep) / 1'000'000ULL)
                      : 0LL);
         }
+        {   // h) 출발점 = 지금 구간(checkExit 의 seg->last_inside_ns 분기): 떠남 확정(leave 5 s) 전에 화면 밖으로.
+            //    x 480 정착 → 프레임 10 부터 40 px/프레임 → 마지막 반경 내 = 프레임 10 → 시각 0.6 s (d 는 떠남 확정 뒤 = 보존된 출발점)
+            auto p = baseParams();
+            p.loiter_leave_sec = 5.0f;
+            const auto leave_left = [](int i) {
+                std::vector<inference::Detection> d;
+                const int x = 480 - (i < 10 ? 0 : 40 * (i - 9));
+                if (x >= 0) d.push_back(det(x, 100, 100, 250));
+                return d;
+            };
+            const SeenRun r = runSeen(p, 70, leave_left);
+            const Event* e = firstTransit(r, graph::TransitEnd::ExitedFrame);
+            CHECK(e && e->timestamp_ns == 11 * kStep - kHalf && frameIndex(e->judgedNs()) == 21,
+                  "30h: ExitedFrame from the current settled segment -> its last in-radius observation - 0.5 s (time %lld ms "
+                  "want 600, judged frame %d want 21)",
+                  e ? static_cast<long long>(e->timestamp_ns / 1'000'000ULL) : -1LL, e ? frameIndex(e->judgedNs()) : -1);
+            // 입장 구간(정착 전): 프레임 0 부터 바로 걸어 나감. lead 0 으로 0 에서 잘리지 않게 → 시각 = 프레임 1(40 px, 0.2 s)
+            auto q = baseParams();
+            q.lead_transit_depart_sec = 0.0f;
+            const SeenRun r2 = runSeen(q, 70, [](int i) {
+                std::vector<inference::Detection> d;
+                if (480 - 40 * i >= 0) d.push_back(det(480 - 40 * i, 100, 100, 250));
+                return d;
+            });
+            const Event* e2 = firstTransit(r2, graph::TransitEnd::ExitedFrame);
+            CHECK(e2 && e2->timestamp_ns == 2 * kStep && frameIndex(e2->judgedNs()) == 12,
+                  "30h: ExitedFrame of a track that never settled -> the entry segment's last in-radius observation (time %lld "
+                  "ms want 200, judged frame %d want 12)",
+                  e2 ? static_cast<long long>(e2->timestamp_ns / 1'000'000ULL) : -1LL, e2 ? frameIndex(e2->judgedNs()) : -1);
+        }
+    }
+
+    // ================= 31: 기본 Params 통합 시나리오 =================
+    // baseParams() 는 min_seen·far_k 를 끄고 settle 0.2 s 를 쓴다 → 기본값 조합(실제 실행 설정)을 그대로 도는 시나리오.
+    // 프레임 0: x 1080 에 나타나 40 px/프레임 왼쪽으로 → x 600 (프레임 12) 에 머묾(프레임 12–69, 5.8 s) → 프레임 70 부터 다시
+    // 왼쪽으로 → x 0 (프레임 84) 뒤 사라짐 → 소멸(max_missed 2 s).
+    void testDefaultParamsScenario() {
+        std::printf("[31] default Params: enter -> stay -> exit left\n");
+        const graph::SpatioTemporalGraph::Params p{};
+        const SeenRun r = runSeen(p, 130, [](int i) {
+            std::vector<inference::Detection> d;
+            int x = 1080 - 40 * std::min(i, 12);
+            if (i >= 70) x = 600 - 40 * (i - 69);
+            if (x >= 0) d.push_back(det(x, 100, 100, 250));
+            return d;
+        });
+        constexpr int kStarted = static_cast<int>(graph::LoiterPhase::Started);
+        constexpr int kEnded = static_cast<int>(graph::LoiterPhase::Ended);
+        constexpr int kSettledEnd = static_cast<int>(graph::TransitEnd::Settled);
+        constexpr int kExitedEnd = static_cast<int>(graph::TransitEnd::ExitedFrame);
+        const int se = r.count(EventType::Transit, kSettledEnd), st = r.count(EventType::Loitering, kStarted),
+                  en = r.count(EventType::Loitering, kEnded), ex = r.count(EventType::Transit, kExitedEnd);
+        CHECK(se == 1 && st == 1 && en == 1 && ex == 1 && r.all.size() == 4,
+              "31: SETTLED %d, STARTED %d, ENDED %d, EXITED_FRAME %d (want 1 each), %zu events in all (want 4)", se, st, en,
+              ex, r.all.size());
+        const Event *eSe = nullptr, *eSt = nullptr, *eEn = nullptr, *eEx = nullptr;
+        for (const auto& e : r.all) {
+            if (e.type == EventType::Transit)
+                (std::get<graph::TransitData>(e.payload).end == graph::TransitEnd::Settled ? eSe : eEx) = &e;
+            else if (e.type == EventType::Loitering)
+                (std::get<graph::LoiteringData>(e.payload).phase == graph::LoiterPhase::Started ? eSt : eEn) = &e;
+        }
+        const auto ms = [](const Event* e) { return e ? static_cast<long long>(e->timestamp_ns / 1'000'000ULL) : -1LL; };
+        const auto jf = [](const Event* e) { return e ? frameIndex(e->judgedNs()) : -1; };
+        std::printf("       SETTLED t=%lld ms judged f%d | STARTED t=%lld ms f%d | ENDED t=%lld ms f%d | EXITED t=%lld ms f%d\n",
+                    ms(eSe), jf(eSe), ms(eSt), jf(eSt), ms(eEn), jf(eEn), ms(eEx), jf(eEx));
+        // SETTLED: 도착(프레임 12) + settle 1.0 s 에 판정, 시각 = 입장 구간의 마지막 반경 내 관측(프레임 1) − 0.5 → 0 에서 잘림
+        CHECK(eSe && jf(eSe) >= 21 && jf(eSe) <= 24 && eSe->timestamp_ns <= 2 * kStep,
+              "31: SETTLED judged about 1 s after arriving (frame %d want 21..24), stamped at the departure (%lld ms <= 200)",
+              jf(eSe), ms(eSe));
+        // STARTED: dwell 3.0 s 에 판정, 시각 = 판정 − 3.5 s. SETTLED 보다 뒤
+        CHECK(eSt && jf(eSt) >= 40 && jf(eSt) <= 45 && eSt->timestamp_ns == eSt->judgedNs() - 3'500'000'000ULL && eSe &&
+                  eSe->timestamp_ns < eSt->timestamp_ns && eSe->judgedNs() < eSt->judgedNs(),
+              "31: STARTED judged 3 s into the stay (frame %d want 40..45), judged - 3.5 s, after SETTLED", jf(eSt));
+        // ENDED = 마지막 반경 내 관측(프레임 70 근처), EXITED 시각 = 같은 출발 − 0.5 s, 판정 = 마지막 관측(프레임 84)
+        CHECK(eEn && eEx && frameIndex(eEn->timestamp_ns) >= 69 && frameIndex(eEn->timestamp_ns) <= 72 &&
+                  eEx->timestamp_ns + 500'000'000ULL == eEn->timestamp_ns && jf(eEx) == 84,
+              "31: ENDED at the last in-radius frame (%d want 69..72), EXITED_FRAME 0.5 s before it (%lld ms), judged at the "
+              "last observation (frame %d want 84)",
+              eEn ? frameIndex(eEn->timestamp_ns) : -1, ms(eEx), jf(eEx));
     }
 
 }  // namespace
@@ -4234,6 +4341,7 @@ int main() {
     testMinSeen();
     testFallTransitSuppress();
     testTransitDepartureTime();
+    testDefaultParamsScenario();
 #ifdef USE_GRPC
     testMapper();
     testProfileChangeMapper();

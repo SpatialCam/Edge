@@ -1312,10 +1312,13 @@ namespace edge::graph {
         if (!seg.loiter_fired && dwell_ns >= loiter_dwell_ns_ && ss.pending) resolvePending(ss, seg, r);
 
         // 주체 자격이 없으면 dwell 이 찼어도 내지 않는다(episode 도 열지 않음) — 자격이 생기는 프레임에 낸다.
-        if (!seg.loiter_fired && dwell_ns >= loiter_dwell_ns_ && ss.qualified) {
+        // 이 프레임에 같은 트랙의 Transit Settled 가 나가면 Started 는 arbitration(Transit > Loitering)에 밀려 버려진다 →
+        // 소비하지 않고 다음 관측 프레임에 낸다. 자격(min_seen_sec)으로 미뤄진 Settled 와 Started 는 같은 프레임에 풀리고
+        // (둘 다 ss.qualified), settle_sec == loiter_dwell_sec 설정도 같은 프레임이다. 예전엔 Started 없이 Ended 만 나갔다.
+        if (!seg.loiter_fired && dwell_ns >= loiter_dwell_ns_ && ss.qualified && !r.transit) {
             seg.loiter_fired = true; // 구간당 1회(밀려도 소비)
             // episode 는 arbitration 에 밀려 Started 가 안 나가도 열린다 → Ended 는 나간다.
-            // 서버는 Started 없는 Ended 를 받을 수 있음(드묾: 같은 프레임 Fall/Transit).
+            // 서버는 Started 없는 Ended 를 받을 수 있음(드묾: 같은 프레임 Fall).
             seg.episode_seq = next_episode_seq_++;
             seg.episode_anchor = seg.anchor;
             LoiteringData d;

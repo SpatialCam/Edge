@@ -1,4 +1,5 @@
 #include "config/pipeline_config.hpp"
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <sstream>
@@ -377,10 +378,11 @@ PipelineConfig PipelineConfig::from_env() {
     g.exit_margin_px       = get_env_opt_int  ("GRAPH_EXIT_MARGIN_PX",       0, 500);
     // ExitedFrame 으로 치는 변: lr(기본) = 좌·우만, all = 네 변(예전 동작). 모르는 값은 warn 후 기본값.
     if (const char* ee = std::getenv("GRAPH_EXIT_EDGES"); ee && *ee) {
-        const std::string s(ee);
+        std::string s(ee);   // 대소문자 무시 (LR, All)
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         if (s == "lr") g.exit_edges_lr = true;
         else if (s == "all") g.exit_edges_lr = false;
-        else spdlog::warn("GRAPH_EXIT_EDGES='{}' is not lr|all -> ignored (default lr)", s);
+        else spdlog::warn("GRAPH_EXIT_EDGES='{}' is not lr|all -> ignored (default lr)", ee);
     }
     g.fall_aspect_standing = get_env_opt_float("GRAPH_FALL_ASPECT_STANDING", 0.1f, 10.0f);
     g.fall_aspect_fallen   = get_env_opt_float("GRAPH_FALL_ASPECT_FALLEN",   0.1f, 10.0f);

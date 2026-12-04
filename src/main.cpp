@@ -427,6 +427,12 @@ int main() {
     // Transit 은 고정 간격이 아니라 출발 시각이다: 판정 − 시각이 상한까지 갈 수 있다(12/3 재생 중앙값 2.4 s, 최대 5.2 s [계산]).
     // 상한이 5 s 를 넘으면 그런 Transit 의 unknown-N 은 감지가 출발 + 5 s 보다 늦을 때 이름이 안 풀릴 수 있다 — 기본값(6 s)에서도
     // 해당하므로 warn 이 아니라 info 로 남긴다.
+    // 상한이 lead 보다 작으면 lead 가 온전히 적용되지 못한다: 시각은 판정 − 상한에서 잘려, 출발이 방금이어도 출발 − lead 가 안 된다.
+    if (graph_params.transit_back_max_sec < graph_params.lead_transit_depart_sec)
+        spdlog::warn("event time: EVENT_TRANSIT_BACK_MAX_SEC ({:.1f}s) < EVENT_LEAD_TRANSIT_DEPART_SEC ({:.1f}s) -> a Transit is "
+                     "never stamped more than {:.1f}s before it is judged, so the departure lead is cut short",
+                     graph_params.transit_back_max_sec, graph_params.lead_transit_depart_sec,
+                     graph_params.transit_back_max_sec);
     if (graph_params.transit_back_max_sec > 5.0f)
         spdlog::info("event time: a Transit can be stamped up to {:.1f}s before it is judged (EVENT_TRANSIT_BACK_MAX_SEC) "
                      "-> beyond the server's 5 s as-of tolerance an unknown-N detected later than that may stay unresolved "

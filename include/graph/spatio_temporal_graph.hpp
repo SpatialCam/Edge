@@ -455,7 +455,9 @@ namespace edge::graph {
             int scene_max_objects = 16;
             // 이 hits 미만 트랙 제외 = 1~2 프레임짜리 오검출 깜빡임 거르기. 주체 이벤트 판정과 달리
             // 동반 대상은 상태 기계를 거치지 않아 오검출이 그대로 실린다. Re-ID min_hits(5)·min_track_sec(1.5 s) 보다 낮게:
-            // 막 들어온 사람도 장면에는 넣는다(5fps 에서 ≈0.6s, 30fps 에서 ≈0.1s).
+            // (5fps 에서 ≈0.6s, 30fps 에서 ≈0.1s). 기본 설정에서는 아래 min_seen_sec(1.5 s)가 더 엄격해 이 값은 사실상
+            // 쓰이지 않는다(정체성이 해석된 트랙은 Re-ID min_hits 를 이미 넘었다). min_seen_sec = 0 일 때만 이 값이 거른다 —
+            // 그때는 막 들어온 사람도 장면에 들어간다.
             int scene_min_hits = 3;
             // 잠깐 보인 트랙 제외 (GRAPH_MIN_SEEN_SEC, 사용자 결정 12-04). 트랙의 자격 = 관측 누적 시간(Track::seen_ns —
             // 매칭된 프레임의 프레임 간격 합, 미관측 구간 제외) ≥ 이 값 이거나 정체성이 해석됨(profile_id 있음).
