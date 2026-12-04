@@ -104,7 +104,8 @@ namespace edge::identity {
                 p.known = static_cast<int>(n["known"]) != 0;
                 p.label = static_cast<std::string>(n["label"]);
                 p.from_server = static_cast<std::string>(n["origin"]) == "server";
-                p.rebuild_version = readInt64(n["rebuild_version"]);   // 없는 옛 파일 = 0
+                // 없는 옛 파일 = 0. 음수(깨진 값 — 서버는 0 이상만 보낸다)도 0 → 다음 Upsert 가 맞춘다
+                p.rebuild_version = std::max<std::int64_t>(0, readInt64(n["rebuild_version"]));
                 if (version == kVersionSingle) {
                     InMemoryProfileGallery::Sub sub;
                     sub.observations = static_cast<int>(n["observations"]);

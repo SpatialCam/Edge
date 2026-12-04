@@ -98,6 +98,10 @@ namespace edge::identity {
                 } else {
                     spdlog::info("profile sync: {} rebuild_version {} -> {}: rebuilt from {} server vector(s)", u.profile_id,
                                  cur->rebuild_version, u.rebuild_version, vecs.size());
+                    if (!cur->from_server)   // 파일 편집 Known·로컬 프로필이 서버 id 와 같음: 그 벡터를 버리고 서버 것으로 바꾼다
+                        spdlog::warn("profile sync: {} was not a server profile ({}) -> its vectors are replaced by the "
+                                     "server's (rebuild_version {})", u.profile_id,
+                                     cur->known ? "hand-edited known" : "local unknown", u.rebuild_version);
                     g.remove(u.profile_id);
                     r.graph_ops.push_back({true, u.profile_id, {}});   // 화면 안 p 트랙은 새 p 와 다시 맞춰 본다
                     ++r.rebuilt;
@@ -198,14 +202,21 @@ namespace edge::identity {
                          server_ids.size());
         }
         for (const auto& c : batch.changes) {
+            // reset 목록에 나온 id 는 sweep 대상이 아니다 — 무시하는 쌍의 Remove 도 "서버에 그 프로필이 있다"는 뜻이므로
+            // 먼저 뺀다(Upsert 없이 Remove(p, rv > 0) 만 와도 p 를 지우지 않는다).
+            if (st.in_reset)
+                st.unseen.erase(std::remove(st.unseen.begin(), st.unseen.end(), c.upsert.profile_id), st.unseen.end());
             if (c.remove && c.upsert.rebuild_version > 0) {
                 // 다시 만들기 쌍의 Remove(옛 엣지용 표시) → 항상 무시. 다시 만들지는 이어지는 Upsert 의 rebuild_version 으로 판단한다.
                 ++r.pair_removes_ignored;
                 continue;
             }
-            if (st.in_reset)
-                st.unseen.erase(std::remove(st.unseen.begin(), st.unseen.end(), c.upsert.profile_id), st.unseen.end());
             if (c.remove) {
+                // 음수는 계약에 없는 값(0 = 삭제, > 0 = 쌍). 삭제를 놓치는 쪽이 더 나쁘므로(생체 벡터가 남는다) 삭제로 적용한다 —
+                // 잘못 지웠다면 다음 Upsert 가 서버 벡터로 다시 만든다.
+                if (c.upsert.rebuild_version < 0)
+                    spdlog::warn("profile sync: Remove({}) carries a negative rebuild_version {} -> applied as a delete",
+                                 c.upsert.profile_id, c.upsert.rebuild_version);
                 if (g.remove(c.upsert.profile_id)) {
                     noteRemoved(r, c.upsert.profile_id);
                     r.changed = true;

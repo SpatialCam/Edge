@@ -36,7 +36,10 @@ namespace edge::identity {
      *      · 같음 → A.   · p 없음 → B, 프로필이 만들어졌을 때만 값을 저장(unmatched 면 저장 안 함).
      *    값은 갤러리 파일에 벡터·응답 version 과 한 번의 rename 으로 함께 실린다 → 크래시하면 함께 옛값으로 돌아가 다시 받아
      *    다시 만들고, 이미 적용한 엣지는 since=0·reset 에서도 관측을 잃지 않는다.
-     *  - Remove.rebuild_version > 0 = 다시 만들기 쌍의 Remove(옛 엣지용) → 항상 무시(pair_removes_ignored). 0 = 진짜 삭제.
+     *    여러 페이지 reset 도중에는 다시 만든 프로필과 그 값이 응답 version 보다 먼저 저장될 수 있다(프로필과 값은 한 레코드·
+     *    한 rename). 그때 죽으면 옛 version 으로 reset 을 다시 받고, 값이 이미 같으므로 A 로 적용된다(관측 유지).
+     *  - Remove.rebuild_version > 0 = 다시 만들기 쌍의 Remove(옛 엣지용) → 항상 무시(pair_removes_ignored). reset 중이면
+     *    그 id 는 "다시 온 것"으로 본다(sweep 대상 아님). 0 = 진짜 삭제. 음수는 계약에 없다 → warn 후 삭제로 적용.
      *  - Remove: 프로필과 하위 벡터 삭제(없으면 무시).
      *  - reset(첫 페이지에만 옴): 표시만 하고(mark) 받은 것을 적용한 뒤, 마지막 페이지(has_more=false)에서 다시 오지 않은
      *    서버 출처 프로필만 지운다(sweep). 다시 온 프로필은 쌓아 둔 하위 벡터를 그대로 유지하고, 화면 안 트랙도 그대로다
@@ -92,7 +95,9 @@ namespace edge::identity {
         int upserts = 0, created_from_embedding = 0, unmatched = 0, ignored_merged = 0;
         int created_from_subs = 0;   // sub_embeddings 로 만든 프로필 수 (created_from_embedding 과 겹치지 않음)
         int bad_vectors = 0;         // 적용 B·다시 만들기 판단에서 버린 서버 벡터 수 (차원·유한·norm)
-        int rebuilt = 0;             // rebuild_version 이 달라 다시 만든 프로필 수 (graph_ops 에 forget 1개씩)
+        // rebuild_version 이 달라 다시 만든 프로필 수 (graph_ops 에 forget 1개씩). B 를 거치므로 created_from_subs 또는
+        // created_from_embedding 에도 1 씩 들어간다(removed 에는 들어가지 않는다).
+        int rebuilt = 0;
         int rebuild_skipped = 0;     // 값은 다르지만 쓸 수 있는 서버 벡터가 없어 그대로 둔 수
         int pair_removes_ignored = 0;   // 무시한 다시 만들기 쌍의 Remove 수
         bool rejected = false;  // camera 없음 / version 역행 → 적용 안 함

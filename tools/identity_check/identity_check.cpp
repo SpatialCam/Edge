@@ -1281,6 +1281,61 @@ namespace {
                   g.has("p") && g.has("a") && g.syncVersion() == 15 && score(g, vec(1)) > 0.99f,
               "rebuild inside a multi-page reset: p rebuilt and kept, only the profile that was not re-sent is swept");
 
+        // reset 의 마지막 페이지에 쌍의 Remove 만 오고 Upsert 가 없어도 p 는 "목록에 있는 것" → sweep 이 지우지 않는다
+        {
+            const auto lone = identity::applyProfileChanges(g, batch(16, {rm("p", 50), ups("a", "a", 9, {})}, true), st, 8);
+            CHECK(g.has("p") && rvOf(g, "p") == 50 && lone.pair_removes_ignored == 1 && lone.removed.empty() &&
+                      lone.graph_ops.empty() && g.syncVersion() == 16,
+                  "reset with a lone pair Remove(p, rv > 0): ignored, and p is not swept (removed %zu)", lone.removed.size());
+        }
+        // reset 도중 저장 → 크래시: 파일에는 옛 응답 version + 다시 만든 p 와 새 값이 함께 있다 → reset 을 다시 받으면 값이
+        // 같으므로 A(다시 만들지 않고 그 사이 쌓은 관측을 지킨다)
+        {
+            InMemoryProfileGallery m;
+            identity::SyncApplyState ms;
+            identity::applyProfileChanges(m, batch(3, {ups("p", "아빠", 0, {vec(0), vec(1), vec(3)}, mix(0, 1))}), ms, 8);
+            const auto page1 = batch(9, {rm("p", 60), ups("p", "아빠", 60, {vec(0), vec(1)}, mix(0, 1))}, true, true);
+            const auto m1 = identity::applyProfileChanges(m, page1, ms, 8);
+            m.observe("p", vec(0), 70);
+            m.observe("p", vec(0), 71);
+            CHECK(m1.rebuilt == 1 && m.syncVersion() == 3 && rvOf(m, "p") == 60 && identity::saveGallery(path("t16mid.yaml"), m),
+                  "mid-reset: p rebuilt and saved before the response version (version still %lld)",
+                  static_cast<long long>(m.syncVersion()));
+            InMemoryProfileGallery n;
+            identity::SyncApplyState ns;
+            const auto lr = identity::loadGallery(path("t16mid.yaml"), n);
+            CHECK(lr.ok && n.syncVersion() == 3 && rvOf(n, "p") == 60 && prof(n, "p") && prof(n, "p")->observations == 4,
+                  "mid-reset file: old response version 3 with the new rebuild_version 60 and the rebuilt vectors");
+            const auto n1 = identity::applyProfileChanges(n, page1, ns, 8);
+            const auto n2 = identity::applyProfileChanges(n, batch(10, {}), ns, 8);
+            CHECK(n1.rebuilt == 0 && n1.graph_ops.empty() && n2.removed.empty() && prof(n, "p") &&
+                      prof(n, "p")->subs.size() == 2 && prof(n, "p")->observations == 4 && rvOf(n, "p") == 60 &&
+                      n.syncVersion() == 10,
+                  "the reset received again applies rule A: not rebuilt, observations kept (%d), version stored at the end",
+                  prof(n, "p") ? prof(n, "p")->observations : -1);
+        }
+        // 음수 rebuild_version: Remove 는 삭제로 적용(삭제를 놓치지 않는 쪽), 갤러리 파일의 음수는 0 으로 읽는다
+        {
+            InMemoryProfileGallery x;
+            identity::SyncApplyState xs;
+            identity::applyProfileChanges(x, batch(1, {ups("p", "아빠", 5, {vec(0)}, vec(0))}), xs, 8);
+            const auto x1 = identity::applyProfileChanges(x, batch(2, {rm("p", -3)}), xs, 8);
+            CHECK(!x.has("p") && x1.removed == std::vector<std::string>{"p"} && x1.pair_removes_ignored == 0,
+                  "a Remove with a negative rebuild_version is applied as a delete");
+            writeRaw(path("t16neg.yaml"),
+                     "%YAML:1.0\n---\nformat: spatialcam-gallery\nversion: 1\ndim: 8\nnext_unknown: 0\nprofiles:\n"
+                     "   - { id: p-neg, known: 1, label: n, origin: server, rebuild_version: \"-5\", observations: 1, "
+                     "sum: [ 1., 0., 0., 0., 0., 0., 0., 0. ] }\n");
+            InMemoryProfileGallery y;
+            CHECK(identity::loadGallery(path("t16neg.yaml"), y).ok && rvOf(y, "p-neg") == 0,
+                  "a negative rebuild_version in the gallery file loads as 0 (%lld)", rvOf(y, "p-neg"));
+            // 파일 편집 Known 이 서버 id 와 같고 rebuild_version 이 다름 → 서버 벡터로 바뀌고 서버 출처가 된다(warn)
+            x.upsertKnown("hand", "수동", vec(6));
+            const auto x2 = identity::applyProfileChanges(x, batch(3, {ups("hand", "서버", 4, {vec(1)}, vec(1))}), xs, 8);
+            CHECK(x2.rebuilt == 1 && x2.created_from_subs == 1 && prof(x, "hand") && prof(x, "hand")->from_server &&
+                      prof(x, "hand")->label == "서버" && rvOf(x, "hand") == 4 && score(x, vec(6)) < 0.5f,
+                  "a hand-edited known with the server's id is rebuilt from the server vectors (also counted in created_*)");
+        }
         // 크래시 뒤 재적용: 파일은 다시 만들기 전 상태(벡터·값·version 이 함께 옛값) → 같은 응답을 다시 받아 다시 만든다
         {
             InMemoryProfileGallery c;
