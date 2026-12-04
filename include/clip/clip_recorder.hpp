@@ -125,6 +125,11 @@ namespace edge::clip {
         ClipRecorder(Params p, Sink sink);
 
         void onPacket(capture::EncodedPacket&& pkt);
+        // 이미 공유 포인터로 만든 패킷(호출자가 같은 패킷을 다른 소비자 — StayRecorder — 와 나눠 쓸 때). 복사 없음.
+        void onPacket(PacketPtr pkt);
+        // 링 읽기(ClipRing::from 과 같은 계약, 락을 잡고 복사해 돌려준다). 체류 녹화(StayRecorder)가 run 을 열 때 쓴다 —
+        // 링을 둘로 두지 않게(같은 패킷을 두 번 들고 있지 않는다).
+        ClipRing::Slice ringFrom(std::uint64_t target_ns) const;
         // 이벤트 1건의 클립을 연다. 링에 그 시각의 데이터가 없으면(클립 분기 꺼짐/기동 직후) false.
         bool request(ClipRequest req);
         // 주기 호출(메인 루프): stall_timeout 지난 세션을 truncated 로 마감.

@@ -38,7 +38,16 @@ namespace edge::clip {
     }
 
     void ClipRecorder::onPacket(capture::EncodedPacket&& pkt) {
-        auto sp = std::make_shared<const capture::EncodedPacket>(std::move(pkt));
+        onPacket(std::make_shared<const capture::EncodedPacket>(std::move(pkt)));
+    }
+
+    ClipRing::Slice ClipRecorder::ringFrom(std::uint64_t target_ns) const {
+        std::lock_guard<std::mutex> lk(m_);
+        return ring_.from(target_ns);
+    }
+
+    void ClipRecorder::onPacket(PacketPtr sp) {
+        if (!sp) return;
         std::vector<RawClip> done;
         {
             std::lock_guard<std::mutex> lk(m_);

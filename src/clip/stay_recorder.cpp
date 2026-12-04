@@ -1,0 +1,274 @@
+#include "clip/stay_recorder.hpp"
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <utility>
+
+namespace edge::clip {
+
+    namespace {
+        constexpr std::size_t kInterruptedKeep = 256;   // 중단된 체류 id 기억 상한(ENDED 는 곧 온다 — 넘으면 오래된 것부터)
+    }
+
+    StayRecorder::StayRecorder(Params p, RingFrom ring_from, Sink sink)
+        : p_(p), ring_from_(std::move(ring_from)), sink_(std::move(sink)) {
+        if (p_.segment_ns == 0) p_.segment_ns = 1;
+    }
+
+    std::int64_t StayRecorder::toWallMs(const Run& r, std::uint64_t steady_ns) const {
+        const auto d = static_cast<std::int64_t>(steady_ns) - static_cast<std::int64_t>(r.stamp_ts_ns);
+        return r.stamp_wall_ms + (d >= 0 ? d + 500'000 : d - 500'000) / 1'000'000;   // 반올림(부호 대칭)
+    }
+
+    std::size_t StayRecorder::openCount() const {
+        return static_cast<std::size_t>(
+            std::count_if(stays_.begin(), stays_.end(), [](const Stay& s) { return !s.capped; }));
+    }
+
+    void StayRecorder::emit(SegmentEnd end, std::uint64_t end_ns, bool truncated) {
+        Run& r = *run_;
+        if (r.seg.empty()) return;
+        RawSegment s;
+        s.run_id = r.id;
+        s.index = r.next_index++;
+        s.end = end;
+        s.truncated = r.seg_truncated || truncated;
+        s.run_base_ns = r.base_ns;
+        s.start_ns = r.seg.front()->pts_steady_ns;
+        s.end_ns = std::max<std::uint64_t>(end_ns, s.start_ns + 1'000'000ULL);   // 배타적 끝은 시작보다 크다(서버: end <= start 는 거부)
+        s.start_wall_ms = toWallMs(r, s.start_ns);
+        s.end_wall_ms = toWallMs(r, s.end_ns);
+        s.episode_ids = std::move(r.seg_episodes);
+        if (s.episode_ids.size() > kMaxSegmentEpisodes) {
+            const std::size_t over = s.episode_ids.size() - kMaxSegmentEpisodes;
+            st_.episode_ids_dropped += over;
+            spdlog::warn("clip stay: {} had {} stays open -> listing the first {}, {} not listed in this segment "
+                         "(the server links them by the other segments of the run)",
+                         s.run_id + "-s" + std::to_string(s.index), s.episode_ids.size(), kMaxSegmentEpisodes, over);
+            s.episode_ids.resize(kMaxSegmentEpisodes);
+        }
+        s.packets = std::move(r.seg);
+        r.seg.clear();
+        r.seg_episodes.clear();
+        r.seg_truncated = false;
+        ++st_.segments;
+        if (end == SegmentEnd::RunEnd) ++st_.run_end;
+        if (end == SegmentEnd::Interrupted) ++st_.interrupted;
+        spdlog::debug("clip stay: {} cut {:.2f}s, {} packets, end={}, episodes={}{}", s.eventId(),
+                      (s.end_ns - s.start_ns) / 1e9, s.packets.size(), static_cast<int>(end), s.episode_ids.size(),
+                      s.truncated ? ", truncated" : "");
+        if (sink_) sink_(std::move(s));
+    }
+
+    void StayRecorder::append(const PacketPtr& pkt) {
+        Run& r = *run_;
+        const std::uint64_t pts = pkt->pts_steady_ns;
+        // 같은 패킷이 링 조각과 onPacket 양쪽으로 올 수 있다(run 을 여는 순간과 겹침) → PTS 가 늘 때만 받는다
+        if (!r.seg.empty() || r.next_index > 0) {
+            if (pts <= r.last_pts) return;
+        }
+        // 체류당 상한: 이 패킷이 상한을 넘긴 체류는 여기서부터 조각에 적지 않는다
+        for (auto& s : stays_) {
+            if (s.capped || pts <= s.start_ns + p_.max_stay_ns) continue;
+            s.capped = true;
+            ++st_.stays_capped;
+            r.until_ns = std::max(r.until_ns, s.start_ns + p_.max_stay_ns);
+            spdlog::info("clip stay: {} reached the per-stay limit ({:.0f}s) -> no longer covered by segments "
+                         "(its ENDED keeps its own clip)", s.id, p_.max_stay_ns / 1e9);
+        }
+        if (!r.closing && openCount() == 0) r.closing = true;
+        if (r.closing && pts > r.until_ns) {
+            finishRun();   // 끝을 넘은 첫 패킷 = 마감 신호(이 패킷은 포함하지 않음)
+            return;
+        }
+        if (pkt->keyframe && !r.seg.empty() && pts - r.seg.front()->pts_steady_ns >= p_.segment_ns)
+            emit(SegmentEnd::Continues, pts, false);   // 이 키프레임이 다음 조각의 첫 패킷 → end(k) == start(k+1)
+        if (r.seg.empty()) {
+            if (!pkt->keyframe) return;   // 조각은 키프레임으로 시작한다(링 조각·자르기 모두 키프레임이라 생기지 않는다)
+            for (const auto& s : stays_)
+                if (!s.capped) r.seg_episodes.push_back(s.id);
+            // 끝난 체류: 끝 + POST 가 이 조각에 걸치면 여기에도 적는다(체류는 ENDED + POST 까지 열린 것으로 본다)
+            r.tails.erase(std::remove_if(r.tails.begin(), r.tails.end(),
+                                         [&](const auto& t) { return t.second <= pts; }), r.tails.end());
+            for (const auto& t : r.tails) r.seg_episodes.push_back(t.first);
+        }
+        r.seg.push_back(pkt);
+        r.last_pts = pts;
+    }
+
+    // 마지막 프레임 + 1 프레임 길이. duration 을 모르면 잘려 나갈 다음 패킷의 시각, 그것도 없으면 직전 프레임 간격.
+    std::uint64_t StayRecorder::lastFrameEnd(std::size_t keep) const {
+        const auto& seg = run_->seg;
+        if (keep == 0 || keep > seg.size()) return 0;
+        const auto& last = *seg[keep - 1];
+        if (last.duration_ns > 0) return last.pts_steady_ns + last.duration_ns;
+        if (keep < seg.size()) return seg[keep]->pts_steady_ns;
+        if (keep >= 2) return last.pts_steady_ns + (last.pts_steady_ns - seg[keep - 2]->pts_steady_ns);
+        return last.pts_steady_ns;   // 프레임 하나뿐이고 길이도 모름 → emit 이 시작 + 1 ms 로 올린다
+    }
+
+    bool StayRecorder::coveredToEnd() const {
+        if (!run_ || !run_->closing || run_->seg.empty()) return false;
+        const auto& b = *run_->seg.back();
+        return b.pts_steady_ns + b.duration_ns >= run_->until_ns;
+    }
+
+    void StayRecorder::finishRun() {
+        Run& r = *run_;
+        if (!r.seg.empty()) {
+            // 끝 시각까지만. 끝 시각이 열린 조각보다 앞이면(이미 보낸 조각 안) 첫 GOP 만 남긴다 — 앞 조각이 Continues 로
+            // 나갔으므로 run 을 닫는 조각이 하나는 있어야 한다.
+            std::size_t keep = 0;
+            while (keep < r.seg.size() && r.seg[keep]->pts_steady_ns <= r.until_ns) ++keep;
+            if (keep == 0) {
+                keep = 1;
+                while (keep < r.seg.size() && !r.seg[keep]->keyframe) ++keep;
+            }
+            const std::uint64_t end_ns = lastFrameEnd(keep);
+            r.seg.resize(keep);
+            emit(SegmentEnd::RunEnd, end_ns, false);
+        }
+        spdlog::info("clip stay: run {} ended ({} segment(s))", r.id, r.next_index);
+        run_.reset();
+    }
+
+    void StayRecorder::interruptRun(const char* why) {
+        if (!run_) return;
+        if (coveredToEnd()) {   // 끝까지 받았다 → 잘린 것이 아니다
+            finishRun();
+        } else {
+            Run& r = *run_;
+            emit(SegmentEnd::Interrupted, lastFrameEnd(r.seg.size()), true);
+            spdlog::info("clip stay: run {} interrupted ({}) after {} segment(s)", r.id, why, r.next_index);
+            run_.reset();
+        }
+        // 그때 열려 있던 체류: 끊기기 전까지는 조각에 있다 → 뒤늦게 오는 ENDED 도 "덮임"
+        for (auto it = stays_.begin(); it != stays_.end();) {
+            if (it->capped) { ++it; continue; }
+            interrupted_.push_back(std::move(it->id));
+            it = stays_.erase(it);
+        }
+        while (interrupted_.size() > kInterruptedKeep) interrupted_.pop_front();
+    }
+
+    bool StayRecorder::onStayStarted(const StayStart& s) {
+        std::lock_guard<std::mutex> lk(m_);
+        if (s.episode_id.empty()) return false;
+        if (const auto it = std::find_if(stays_.begin(), stays_.end(), [&](const Stay& x) { return x.id == s.episode_id; });
+            it != stays_.end())
+            return !it->capped;   // 같은 체류의 STARTED 가 다시 옴 — 상태를 바꾸지 않는다
+        if (stays_.size() >= p_.max_stays || openCount() >= p_.max_open_stays) {
+            ++st_.stays_rejected;
+            spdlog::warn("clip stay: {} stays open ({} tracked) -> {} is not covered by segments (its ENDED keeps its own clip)",
+                         openCount(), stays_.size(), s.episode_id);
+            return false;
+        }
+        if (!run_) {
+            const std::uint64_t target = s.start_ns > p_.pre_ns ? s.start_ns - p_.pre_ns : 0;
+            ClipRing::Slice sl = ring_from_ ? ring_from_(target) : ClipRing::Slice{};
+            if (sl.packets.empty() || !sl.packets.front()->keyframe) {
+                ++st_.stays_rejected;
+                spdlog::warn("clip stay: ring empty -> no recording for {}", s.episode_id);
+                return false;
+            }
+            Run r;
+            r.id = s.instance_id + "-r" + std::to_string(next_run_seq_++);
+            r.base_ns = sl.packets.front()->pts_steady_ns;
+            r.stamp_ts_ns = s.stamp_ts_ns;
+            r.stamp_wall_ms = s.stamp_wall_ms;
+            r.seg_truncated = sl.truncated;
+            run_ = std::move(r);
+            ++st_.runs;
+            stays_.push_back({s.episode_id, s.start_ns, false});
+            spdlog::info("clip stay: run {} started for {} ({:.1f}s before the stay start{})", run_->id, s.episode_id,
+                         (static_cast<double>(s.start_ns) - static_cast<double>(run_->base_ns)) / 1e9,
+                         sl.truncated ? ", ring shorter than PRE -> truncated" : "");
+            // 링에 이미 있는 구간(체류 시작 − PRE ~ 지금)을 같은 규칙으로 흘려 넣는다 — 조각 길이를 넘으면 여기서도 자른다
+            for (const auto& pk : sl.packets) {
+                if (!run_) break;   // 상한이 조각 길이보다 짧은 설정 등으로 흘려 넣는 중에 run 이 끝남
+                append(pk);
+            }
+        } else {
+            // 열린 run 에 합류. 끝을 기다리던 중이면 다시 이어 간다.
+            run_->closing = false;
+            stays_.push_back({s.episode_id, s.start_ns, false});
+            if (!run_->seg.empty() &&
+                std::find(run_->seg_episodes.begin(), run_->seg_episodes.end(), s.episode_id) == run_->seg_episodes.end())
+                run_->seg_episodes.push_back(s.episode_id);
+            spdlog::debug("clip stay: {} joins run {} ({} open)", s.episode_id, run_->id, openCount());
+        }
+        ++st_.stays_covered;
+        return true;
+    }
+
+    bool StayRecorder::onStayEnded(const std::string& episode_id, std::uint64_t end_ns) {
+        std::lock_guard<std::mutex> lk(m_);
+        const auto it = std::find_if(stays_.begin(), stays_.end(), [&](const Stay& x) { return x.id == episode_id; });
+        if (it == stays_.end()) {
+            const auto in = std::find(interrupted_.begin(), interrupted_.end(), episode_id);
+            if (in != interrupted_.end()) {
+                interrupted_.erase(in);
+                ++st_.ended_covered;
+                return true;
+            }
+            ++st_.ended_uncovered;
+            return false;
+        }
+        if (it->capped) {
+            stays_.erase(it);
+            ++st_.ended_uncovered;
+            return false;
+        }
+        stays_.erase(it);
+        ++st_.ended_covered;
+        if (run_) {
+            Run& r = *run_;
+            r.until_ns = std::max(r.until_ns, end_ns + p_.post_ns);
+            r.tails.emplace_back(episode_id, end_ns + p_.post_ns);   // POST 꼬리가 걸친 다음 조각에도 적는다
+            if (openCount() == 0) {
+                r.closing = true;
+                // ENDED 는 늦게 온다(떠남 확정·F2 보류·소멸 판정) → 대개 끝 시각의 패킷이 이미 있다
+                if (r.last_pts > r.until_ns) finishRun();
+            }
+        }
+        return true;
+    }
+
+    void StayRecorder::onPacket(const PacketPtr& pkt) {
+        if (!pkt) return;
+        std::lock_guard<std::mutex> lk(m_);
+        if (run_) append(pkt);
+    }
+
+    void StayRecorder::tick(std::uint64_t now_steady_ns) {
+        std::lock_guard<std::mutex> lk(m_);
+        if (!run_ || !run_->closing) return;
+        if (now_steady_ns > run_->until_ns + p_.stall_timeout_ns) {
+            if (!coveredToEnd())
+                spdlog::warn("clip stay: run {} stalled (no packets up to its end) -> closing with {} packets", run_->id,
+                             run_->seg.size());
+            interruptRun("stalled");
+        }
+    }
+
+    void StayRecorder::flush() {
+        std::lock_guard<std::mutex> lk(m_);
+        interruptRun("shutdown");
+    }
+
+    void StayRecorder::onInputRestart() {
+        std::lock_guard<std::mutex> lk(m_);
+        interruptRun("input restart");
+    }
+
+    StayRecorder::Stats StayRecorder::stats() const {
+        std::lock_guard<std::mutex> lk(m_);
+        Stats s = st_;
+        s.open_stays = openCount();
+        s.run_open = run_.has_value();
+        s.segment_packets = run_ ? run_->seg.size() : 0;
+        return s;
+    }
+
+}

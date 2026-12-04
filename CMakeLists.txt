@@ -129,6 +129,7 @@ list(APPEND EDGE_SOURCES
 list(APPEND EDGE_SOURCES
     src/clip/clip_ring.cpp
     src/clip/clip_recorder.cpp
+    src/clip/stay_recorder.cpp
     src/clip/mp4_muxer.cpp
     src/clip/segment_muxer.cpp
     src/clip/fmp4_segment_muxer.cpp
@@ -267,6 +268,17 @@ add_executable(clip_merge_check
 )
 target_include_directories(clip_merge_check PRIVATE include)
 target_link_libraries(clip_merge_check PRIVATE spdlog::spdlog pthread)
+
+# 체류 전체 영상(카메라 연속 녹화 조각) 자가 검증: 합성 패킷 → ClipRecorder 의 링 + StayRecorder → 조각.
+# 조각 이어짐·키프레임 시작·episode_ids·체류 상한·중단·run 경계. 카메라·GStreamer·서버 불필요.
+add_executable(clip_stay_check
+    tools/clip_stay_check/clip_stay_check.cpp
+    src/clip/clip_ring.cpp
+    src/clip/clip_recorder.cpp
+    src/clip/stay_recorder.cpp
+)
+target_include_directories(clip_stay_check PRIVATE include)
+target_link_libraries(clip_stay_check PRIVATE spdlog::spdlog pthread)
 
 # MJPEG 프레임 가드 자가 검증: JPEG 파일 주입(깨진/1080p/720p) → FrameGrabber → drop 개수. 카메라·Jetson 불필요
 # (HW 디코더 대신 jpegdec). gst-plugins-good(multifilesrc, jpegdec) + -bad(jpegparse) 필요.
