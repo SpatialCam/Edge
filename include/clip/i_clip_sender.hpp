@@ -6,6 +6,14 @@
 
 namespace edge::clip {
 
+    // 카메라 연속 녹화 조각의 마감 사유 (proto SegmentEnd 와 같은 값). 이벤트 클립은 None.
+    enum class SegmentEnd {
+        None = 0,          // 조각이 아님(이벤트 클립)
+        Continues = 1,     // 조각 길이 경계에서 자름 — 같은 run 의 다음 index 가 이어진다(그 start == 이 end)
+        RunEnd = 2,        // run 의 마지막 조각 — 녹화가 필요한 동안이 끝남
+        Interrupted = 3,   // run 의 마지막 조각 — 입력 끊김·재시작·종료로 중간에 끝남
+    };
+
     // 클립 1개의 메타데이터 (wire 형식과 무관한 평범한 값). 직렬화는 sender 가 한다.
     struct ClipMeta {
         std::string event_id;
@@ -13,11 +21,22 @@ namespace edge::clip {
         std::int64_t start_wall_ms = 0;
         std::int64_t end_wall_ms = 0;
         std::int64_t event_wall_ms = 0;
-        std::string content_type;     // "video/mp4" | "video/h264"
+        std::string content_type;     // "video/mp4" | "video/h264" | 조각: "video/mp2t" | "video/mp4"(fragmented)
         int width = 0, height = 0, fps = 0;
         bool truncated = false;
         std::string keyframe_jpeg;
         std::vector<std::string> extra_event_ids;   // 병합된 다른 이벤트 (ClipHeader.extra_event_ids, 비면 없음)
+
+        // ---- 카메라 연속 녹화 조각 (ClipHeader 14–18). recording_run_id 가 비어 있으면 이벤트 클립이고 아래는 쓰지 않는다 ----
+        // 조각일 때: event_id = "<recording_run_id>-s<segment_index>", event_wall_ms = start_wall_ms,
+        // keyframe_jpeg·extra_event_ids 는 비운다(채워져 있어도 sender 가 싣지 않는다).
+        std::string recording_run_id;               // "<camera>-<process_start_ms>-r<seq>"
+        int segment_index = 0;                      // run 안 순번, 0 부터
+        SegmentEnd segment_end = SegmentEnd::None;
+        std::vector<std::string> episode_ids;       // 이 조각을 녹화하는 동안 열려 있던 체류(LoiteringData.episode_id)
+        std::uint32_t segment_init_size = 0;        // fMP4 조각의 init 길이, TS 는 0
+
+        bool isSegment() const { return !recording_run_id.empty(); }
     };
 
     enum class ClipOutcome {

@@ -22,7 +22,12 @@ namespace edge::clip {
                    std::to_string(m.end_wall_ms - m.start_wall_ms) + "ms event_at=+" +
                    std::to_string(m.event_wall_ms - m.start_wall_ms) + "ms keyframe=" +
                    std::to_string(m.keyframe_jpeg.size()) + "B" + (m.truncated ? " truncated" : "") +
-                   (m.extra_event_ids.empty() ? "" : " +" + std::to_string(m.extra_event_ids.size()) + " merged");
+                   (m.extra_event_ids.empty() ? "" : " +" + std::to_string(m.extra_event_ids.size()) + " merged") +
+                   (m.isSegment() ? " segment run=" + m.recording_run_id + " index=" + std::to_string(m.segment_index) +
+                                        " end=" + std::to_string(static_cast<int>(m.segment_end)) + " episodes=" +
+                                        std::to_string(m.episode_ids.size()) + " init=" +
+                                        std::to_string(m.segment_init_size) + "B"
+                                  : "");
         }
 
         ClipSendResult sendOnce(const std::string& meta, const std::string& payload) override {

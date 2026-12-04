@@ -124,11 +124,14 @@ list(APPEND EDGE_SOURCES
     src/common/durable_file.cpp
 )
 
-# clip 모듈 (이벤트 클립 링/세션 — GStreamer 무관 / faststart MP4 mux — GStreamer appsrc·mp4mux)
+# clip 모듈 (이벤트 클립 링/세션 — GStreamer 무관 / faststart MP4 mux — GStreamer appsrc·mp4mux /
+# 녹화 조각 mux — appsrc·mpegtsmux, fMP4 는 fmp4_segment_muxer.cpp)
 list(APPEND EDGE_SOURCES
     src/clip/clip_ring.cpp
     src/clip/clip_recorder.cpp
     src/clip/mp4_muxer.cpp
+    src/clip/segment_muxer.cpp
+    src/clip/fmp4_segment_muxer.cpp
     src/clip/clip_spool.cpp
     src/clip/clip_uploader.cpp
     src/clip/clip_packager.cpp
@@ -150,6 +153,7 @@ if(USE_GRPC)
         src/transmit/grpc_client_agent.cpp
         src/transmit/grpc_channel.cpp
         src/transmit/grpc_clip_sender.cpp
+        src/transmit/clip_header_mapper.cpp
         src/transmit/event_forwarder.cpp
         src/transmit/grpc_profile_source.cpp
         src/transmit/profile_change_mapper.cpp
@@ -225,10 +229,13 @@ target_link_libraries(clip_check PRIVATE ${GST_LIBRARIES} ${OpenCV_LIBS} spdlog:
 
 # 클립 mux 자가 검증(자동): videotestsrc → x264enc 로 만든 진짜 H.264 패킷 → muxMp4 → verifyMp4Samples,
 # 손상시킨 파일 거부, 임시 디렉터리 권한·부모 검사. 카메라·모델·CUDA·서버·.env 불필요
-# (gst-plugins-base videotestsrc + -ugly x264enc + -good mp4mux + -bad h264parse 필요 — edge_capture 와 같음).
+# (gst-plugins-base videotestsrc + -ugly x264enc + -good mp4mux + -bad h264parse·mpegtsmux 필요 — edge_capture 와 같음).
+# 녹화 조각(muxSegment: TS)도 여기서: 조각 3개의 구조·run 기준 PTS 연속·손상 거부·형식 전환.
 add_executable(clip_mux_check
     tools/clip_mux_check/clip_mux_check.cpp
     src/clip/mp4_muxer.cpp
+    src/clip/segment_muxer.cpp
+    src/clip/fmp4_segment_muxer.cpp
 )
 target_include_directories(clip_mux_check PRIVATE include ${GST_INCLUDE_DIRS})
 target_link_libraries(clip_mux_check PRIVATE ${GST_LIBRARIES} spdlog::spdlog pthread)
@@ -287,7 +294,8 @@ add_executable(scene_check
 target_include_directories(scene_check PRIVATE include ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(scene_check PRIVATE ${OpenCV_LIBS} spdlog::spdlog)
 if(USE_GRPC)
-    target_sources(scene_check PRIVATE src/transmit/event_mapper.cpp src/transmit/profile_change_mapper.cpp ${PROTO_SRCS})
+    target_sources(scene_check PRIVATE src/transmit/event_mapper.cpp src/transmit/profile_change_mapper.cpp
+                                       src/transmit/clip_header_mapper.cpp ${PROTO_SRCS})
     target_include_directories(scene_check PRIVATE ${PROTO_GEN_DIR})
     target_link_libraries(scene_check PRIVATE protobuf::libprotobuf)
 endif()
@@ -344,6 +352,7 @@ if(USE_GRPC)
         src/transmit/grpc_channel.cpp
         src/transmit/grpc_client_agent.cpp
         src/transmit/grpc_clip_sender.cpp
+        src/transmit/clip_header_mapper.cpp
         ${PROTO_SRCS}
         ${GRPC_SRCS}
     )

@@ -70,6 +70,28 @@ struct PipelineConfig
     // 스풀 경로는 config 가 기본값을 갖는다: ClipSpool 기본("" = 메모리만)은 테스트용이고,
     // 운영 의도는 write-ahead(디스크 먼저). 상대 경로는 실행 디렉터리 기준 → 배포는 SSD 절대 경로 권장.
     std::string clip_spool_dir = "data/clip_spool";
+    // ---- 체류 전체 영상: 카메라 연속 녹화 조각 (proto ClipHeader 14–18, 사용자 결정 12-04) ----
+    // 상한에 걸리지 않은 열린 Loitering 체류가 하나라도 있는 동안 카메라 영상을 이어서 녹화하고, 조각(segment)으로 잘라
+    // 자르는 대로 올린다. 이벤트 클립과 스풀·업로더·채널이 따로다(조각이 밀려도 Fall·STARTED 클립은 막히지 않는다).
+    // 소비자가 여럿(recorder·packager·spool)이라 기본값의 단일 출처는 여기(ClipEncode 와 같은 원칙).
+    struct ClipStay {
+        // 기본 꺼짐: 조각 필드를 모르는 서버는 조각을 짝 없는 이벤트 클립으로 저장한다(proto 주석) → 서버 구현 뒤에 켠다.
+        // CLIP_ENABLED=0 이거나 Loitering 이 CLIP_EVENT_TYPES 에 없으면 켜도 동작하지 않는다.
+        bool enabled = false;
+        // "ts"(MPEG-TS, video/mp2t) | "fmp4"(fragmented MP4, video/mp4 + segment_init_size). config 는 clip 헤더를 모르므로 이름.
+        std::string format = "ts";
+        // 조각 길이: 조각 시작에서 이만큼 지난 뒤의 첫 키프레임에서 자른다(그 키프레임이 다음 조각의 첫 프레임).
+        // 실제 길이 = 이 값 ~ 이 값 + GOP(1 s). 짧을수록 서버에 빨리 보이고(전송 지연 ≈ 조각 길이), 조각 수·요청 수가 는다.
+        float segment_sec = 10.0f;
+        // 체류 하나를 조각으로 덮는 상한(체류 시작부터). 넘으면 그 체류는 조각의 episode_ids 에서 빠지고, 다른 체류가 없으면
+        // 녹화가 끝난다. 그 체류의 ENDED 는 원래대로 자기 이벤트 클립을 받는다. 하루 종일 앉아 있는 사람이 스풀·서버를
+        // 채우지 않게(1200 kbps × 2 h ≈ 1.1 GB [계산]).
+        float max_sec = 7200.0f;
+        // 조각 스풀(<CLIP_SPOOL_DIR>/stay)의 pending 상한. 넘으면 가장 오래된 조각부터 버린다(서버는 빠진 index 를
+        // "그 구간 없음"으로 본다). 이벤트 클립 스풀(CLIP_SPOOL_MAX_GB)과 따로 센다. 2 GiB ≈ 1200 kbps 로 약 3.7 h [계산].
+        float spool_max_gb = 2.0f;
+    };
+    ClipStay clip_stay;
     // 클립을 만들 이벤트 종류. config 는 graph 헤더를 모르므로 소문자 이름(fall/loitering/transit/unknown).
     // unknown 기본 제외: 정체성 이벤트라 영상 증거보다 스냅샷(+임베딩)이 목적.
     std::set<std::string> clip_event_types{"fall", "loitering", "transit"};

@@ -786,6 +786,9 @@ int main() {
                      cfg.clip_shutdown_grace_ms / 1000.0);
         clip_recorder = std::make_unique<clip::ClipRecorder>(
             rp, [k = clip_packager.get()](clip::RawClip&& c) { k->submit(std::move(c)); });
+        if (cfg.clip_stay.enabled)
+            spdlog::warn("clip stay: CLIP_STAY_ENABLED=1 but this build has no stay recorder yet -> no recording segments, "
+                         "Loitering ENDED keeps its own clip");
     } else {
         spdlog::info("clip: disabled (CLIP_ENABLED=0) -> events are sent without clips");
     }

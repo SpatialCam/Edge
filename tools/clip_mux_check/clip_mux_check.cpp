@@ -11,6 +11,9 @@
 //   6) 키프레임으로 시작하지 않는 패킷·빈 입력은 거부, H.264 가 아닌 입력은 5 s 기한을 다 쓰지 않고 실패
 //   7) 임시 디렉터리의 부모(TOCTOU): 0777(sticky 없음) → 부모를 이유로 실패하고 아무것도 만들지 않음,
 //      1777(sticky) → 성공, 부모가 없음 → 실패
+//   8) 녹화 조각(muxSegment, MPEG-TS): GOP 3개를 조각 3개로 — 구조 검사 통과, 프레임 수 = 패킷 수, PTS 가 run 기준으로
+//      이어짐(경계 간격 = 프레임 하나), run 기준을 옮기면 그만큼 밀림, 키프레임으로 시작하지 않는 조각·빈 조각·run 기준보다
+//      앞선 조각 거부, fmp4 는 구현 전이라 오류, 손상 거부(길이 / sync / continuity counter / 첫 프레임 non-IDR / 두 조각을 한 파일로)
 //
 // TMPDIR 은 시험 동안 mkdtemp 로 만든 디렉터리(0700, 내 소유)로 돌린다 → /tmp 를 건드리지 않고, 같은 기기에서 도는
 // edge_capture 의 임시 파일과 섞이지 않는다. 끝나면 지우고 TMPDIR 을 되돌린다.
@@ -18,6 +21,7 @@
 // 실행: ./clip_mux_check   (실패 시 exit 1)
 
 #include "clip/mp4_muxer.hpp"
+#include "clip/segment_muxer.hpp"
 
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
@@ -29,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -462,6 +467,168 @@ namespace {
 
 }
 
+    // ---- 녹화 조각 (muxSegment) ----
+    // g_packets(90 프레임, GOP 30)를 키프레임에서 3 조각으로 나눠 run 기준으로 mux 한다.
+    std::vector<std::vector<clip::PacketPtr>> splitAtKeyframes(const std::vector<clip::PacketPtr>& in) {
+        std::vector<std::vector<clip::PacketPtr>> out;
+        for (const auto& p : in) {
+            if (p->keyframe || out.empty()) out.emplace_back();
+            out.back().push_back(p);
+        }
+        return out;
+    }
+
+    void testSegments() {
+        std::printf("[8] recording segments (muxSegment: MPEG-TS)\n");
+        const auto parts = splitAtKeyframes(g_packets);
+        CHECK(parts.size() == 3, "want 3 GOPs, got %zu", parts.size());
+        if (parts.size() != 3) return;
+        const std::uint64_t base = g_packets.front()->pts_steady_ns;
+        const std::uint64_t frame_ns = 1'000'000'000ULL / kFps;
+        const std::uint64_t frame_90k = 90000 / kFps;
+
+        std::vector<std::string> ts;
+        std::vector<clip::TsCheck> chk;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            clip::SegmentMuxRequest rq;
+            rq.packets = &parts[i];
+            rq.run_base_ns = base;
+            rq.segment_index = static_cast<std::uint32_t>(i);
+            rq.end_ns = i + 1 < parts.size() ? parts[i + 1].front()->pts_steady_ns : 0;
+            std::string err;
+            const auto t0 = std::chrono::steady_clock::now();
+            auto seg = clip::muxSegment(clip::SegmentFormat::Ts, rq, &err);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            CHECK(seg.has_value(), "segment %zu mux failed: %s", i, err.c_str());
+            if (!seg) return;
+            CHECK(seg->content_type == "video/mp2t" && seg->ext == ".ts" && seg->init_size == 0,
+                  "segment %zu: content type %s ext %s init %u (want video/mp2t, .ts, 0)", i, seg->content_type.c_str(),
+                  seg->ext.c_str(), seg->init_size);
+            std::string why;
+            const auto c = clip::verifyTsSegment(seg->bytes, &why);
+            CHECK(c.has_value(), "segment %zu verify failed: %s", i, why.c_str());
+            if (!c) return;
+            std::printf("    segment %zu: %zu packets -> %zu bytes, mux %.1f ms, pts %llu..%llu\n", i, parts[i].size(),
+                        seg->bytes.size(), ms, static_cast<unsigned long long>(c->first_pts_90k),
+                        static_cast<unsigned long long>(c->last_pts_90k));
+            CHECK(c->frames == parts[i].size(), "segment %zu: %zu frames, %zu packets", i, c->frames, parts[i].size());
+            ts.push_back(std::move(seg->bytes));
+            chk.push_back(*c);
+        }
+        // 시간축은 run 기준으로 이어진다: 조각 k 의 첫 PTS − 조각 0 의 첫 PTS = 두 패킷의 steady 간격(90 kHz, ±1 tick),
+        // 조각 경계의 간격 = 프레임 하나. mux 가 모든 조각에 같은 상수를 더하는 것은 괜찮다(차이만 본다).
+        for (std::size_t i = 1; i < chk.size(); ++i) {
+            const std::uint64_t want = clip::nsTo90k(parts[i].front()->pts_steady_ns - base);
+            const std::uint64_t got = chk[i].first_pts_90k - chk[0].first_pts_90k;
+            CHECK(got + 1 >= want && got <= want + 1, "segment %zu starts at +%llu ticks, want +%llu (run timeline)", i,
+                  static_cast<unsigned long long>(got), static_cast<unsigned long long>(want));
+            const std::uint64_t gap = chk[i].first_pts_90k - chk[i - 1].last_pts_90k;
+            CHECK(gap + 1 >= frame_90k && gap <= frame_90k + 1, "boundary %zu: gap %llu ticks, want one frame (%llu)", i,
+                  static_cast<unsigned long long>(gap), static_cast<unsigned long long>(frame_90k));
+        }
+        // 같은 조각을 다른 run 기준으로 mux 하면 그만큼 밀린다(조각마다 0 부터 다시 매기지 않는다)
+        {
+            clip::SegmentMuxRequest rq;
+            rq.packets = &parts[0];
+            rq.run_base_ns = base - 10 * frame_ns;
+            std::string err;
+            const auto seg = clip::muxSegment(clip::SegmentFormat::Ts, rq, &err);
+            const auto c = seg ? clip::verifyTsSegment(seg->bytes) : std::nullopt;
+            CHECK(c && c->first_pts_90k - chk[0].first_pts_90k + 1 >= 10 * frame_90k &&
+                      c->first_pts_90k - chk[0].first_pts_90k <= 10 * frame_90k + 1,
+                  "an earlier run base shifts the segment by 10 frames (%lld ticks)",
+                  c ? static_cast<long long>(c->first_pts_90k - chk[0].first_pts_90k) : -1LL);
+        }
+
+        // 거부: 키프레임으로 시작하지 않음 · 빈 입력 · run 기준보다 앞
+        {
+            std::vector<clip::PacketPtr> tail(parts[0].begin() + 1, parts[0].end());
+            clip::SegmentMuxRequest rq;
+            rq.packets = &tail;
+            rq.run_base_ns = base;
+            std::string err;
+            CHECK(!clip::muxSegment(clip::SegmentFormat::Ts, rq, &err) && contains(err, "keyframe"),
+                  "a segment that does not start with a keyframe must be rejected (%s)", err.c_str());
+            std::vector<clip::PacketPtr> none;
+            rq.packets = &none;
+            CHECK(!clip::muxSegment(clip::SegmentFormat::Ts, rq, &err), "an empty segment must be rejected");
+            rq.packets = &parts[0];
+            rq.run_base_ns = base + 1;
+            CHECK(!clip::muxSegment(clip::SegmentFormat::Ts, rq, &err) && contains(err, "run base"),
+                  "a segment before the run base must be rejected (%s)", err.c_str());
+        }
+        // 형식 전환: fmp4 는 아직 구현되지 않았다 → 오류(조각은 raw 로 후퇴하지 않는다). 이름 ↔ 형식.
+        {
+            clip::SegmentMuxRequest rq;
+            rq.packets = &parts[0];
+            rq.run_base_ns = base;
+            std::string err;
+            const auto seg = clip::muxSegment(clip::SegmentFormat::Fmp4, rq, &err);
+            if (seg) {
+                CHECK(seg->content_type == "video/mp4" && seg->ext == ".mp4" && seg->init_size > 0 &&
+                          seg->init_size < seg->bytes.size(),
+                      "fmp4 segment: content type %s ext %s init %u of %zu bytes", seg->content_type.c_str(),
+                      seg->ext.c_str(), seg->init_size, seg->bytes.size());
+            } else {
+                CHECK(!err.empty(), "a format that cannot mux must say why");
+                std::printf("    fmp4: %s\n", err.c_str());
+            }
+            CHECK(clip::parseSegmentFormat("ts") == clip::SegmentFormat::Ts &&
+                      clip::parseSegmentFormat("fmp4") == clip::SegmentFormat::Fmp4 && !clip::parseSegmentFormat("mp4") &&
+                      std::string(clip::segmentFormatName(clip::SegmentFormat::Ts)) == "ts" &&
+                      std::string(clip::segmentFormatName(clip::SegmentFormat::Fmp4)) == "fmp4",
+                  "format names: ts / fmp4, anything else is unknown");
+        }
+
+        // 손상 거부 (좋은 조각의 복사본마다 한 곳만)
+        const auto rejected = [&](std::string bytes, const char* what, const char* expect) {
+            std::string why;
+            const auto c = clip::verifyTsSegment(bytes, &why);
+            CHECK(!c.has_value() && contains(why, expect), "%s: want rejection with '%s', got %s", what, expect,
+                  c ? "accepted" : why.c_str());
+        };
+        const std::string& good = ts[0];
+        rejected(good.substr(0, good.size() - 1), "one byte short", "188");
+        rejected(std::string(), "empty", "188");
+        {
+            std::string b = good;
+            b[188 * 3] = 0x48;
+            rejected(b, "sync byte broken", "sync");
+        }
+        // 비디오 PID 의 두 번째 패킷을 지움 → continuity counter 가 건너뛴다
+        {
+            const auto* d = reinterpret_cast<const std::uint8_t*>(good.data());
+            const auto pidOf = [&](std::size_t i) { return ((d[i * 188 + 1] & 0x1F) << 8) | d[i * 188 + 2]; };
+            // 비디오 PID = 가장 많이 나오는 PID
+            std::map<int, int> count;
+            for (std::size_t i = 0; i < good.size() / 188; ++i) ++count[pidOf(i)];
+            int vpid = -1, best = 0;
+            for (const auto& [pid, n] : count) if (n > best) { best = n; vpid = pid; }
+            std::size_t seen = 0, drop = 0, first = 0;
+            for (std::size_t i = 0; i < good.size() / 188; ++i) {
+                if (pidOf(i) != vpid) continue;
+                if (seen == 0) first = i;
+                if (++seen == 2) { drop = i; break; }
+            }
+            std::string b = good;
+            b.erase(drop * 188, 188);
+            rejected(b, "a video packet removed", "continuity");
+            // 첫 프레임의 IDR(NAL 5)을 non-IDR(1)로 → 단독 디코드 불가
+            std::string c = good;
+            int changed = 0;
+            for (std::size_t i = first * 188; i + 4 < c.size() && i < (first + 40) * 188; ++i)
+                if (c[i] == 0 && c[i + 1] == 0 && c[i + 2] == 1 && (static_cast<std::uint8_t>(c[i + 3]) & 0x1F) == 5) {
+                    c[i + 3] = static_cast<char>((static_cast<std::uint8_t>(c[i + 3]) & 0xE0) | 1);
+                    ++changed;
+                }
+            CHECK(changed > 0, "test setup: no IDR NAL found in the first frame");
+            rejected(c, "first frame IDR turned into non-IDR", "IDR");
+            // 두 번째 조각을 첫 조각 뒤에 그대로 붙이면 한 파일로는 PAT 가 다시 나오지만 PTS 는 이어진다 — 검사는
+            // 조각 하나를 본다: 붙인 파일은 continuity counter 가 다시 시작해 거부된다(조각은 하나씩 보낸다).
+            rejected(good + ts[1], "two segments in one file", "continuity");
+        }
+    }
+
 int main(int argc, char** argv) {
     gst_init(&argc, &argv);
 
@@ -497,6 +664,7 @@ int main(int argc, char** argv) {
         testCorruptions();
         testBadInput();
         testTempParent(base);
+        testSegments();
     }
 
     if (saved) ::setenv("TMPDIR", saved->c_str(), 1);

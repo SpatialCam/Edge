@@ -534,6 +534,34 @@ PipelineConfig PipelineConfig::from_env() {
                      types.empty() ? std::string("(none)") : types);
     }
 
+    // ---- 체류 전체 영상: 카메라 연속 녹화 조각 ----
+    // 범위 밖·모르는 형식은 warn 후 기본값. 조각 길이 하한 2 s = GOP(1 s) 두 개(그보다 짧으면 조각마다 GOP 하나라
+    // 요청 수만 는다), 상한 600 s. 체류 상한은 조각 길이보다 길어야 뜻이 있다(아래에서 맞춘다).
+    auto& cs = cfg.clip_stay;
+    if (const auto en = get_env_opt_int("CLIP_STAY_ENABLED", 0, 1)) cs.enabled = (*en == 1);
+    cs.segment_sec  = get_env_opt_float("CLIP_STAY_SEGMENT_SEC",  2.0f, 600.0f).value_or(cs.segment_sec);
+    cs.max_sec      = get_env_opt_float("CLIP_STAY_MAX_SEC",      10.0f, 86400.0f).value_or(cs.max_sec);
+    cs.spool_max_gb = get_env_opt_float("CLIP_STAY_SPOOL_MAX_GB", 0.01f, 10000.0f).value_or(cs.spool_max_gb);
+    if (const char* f = std::getenv("CLIP_STAY_FORMAT"); f && *f) {
+        std::string name = f;
+        for (auto& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (name == "ts" || name == "fmp4")
+            cs.format = name;
+        else
+            spdlog::warn("CLIP_STAY_FORMAT='{}' is not ts or fmp4 -> using {}", f, cs.format);
+    }
+    if (cs.max_sec < cs.segment_sec) {
+        spdlog::warn("CLIP_STAY_MAX_SEC ({:.0f}s) is below CLIP_STAY_SEGMENT_SEC ({:.0f}s) -> using the segment length",
+                     cs.max_sec, cs.segment_sec);
+        cs.max_sec = cs.segment_sec;
+    }
+    spdlog::info("clip stay: enabled={}, format={}, segment={:.0f}s, per-stay max={:.0f}s, spool={}/stay max={:.2f} GB",
+                 cs.enabled, cs.format, cs.segment_sec, cs.max_sec, cfg.clip_spool_dir, cs.spool_max_gb);
+    if (cs.enabled && !c.enabled)
+        spdlog::warn("CLIP_STAY_ENABLED=1 but CLIP_ENABLED=0 -> no recording segments (the clip branch is off)");
+    if (cs.enabled && c.enabled && !cfg.clip_event_types.count("loitering"))
+        spdlog::warn("CLIP_STAY_ENABLED=1 but CLIP_EVENT_TYPES has no loitering -> no recording segments");
+
     // ---- 입력 끊김 감지 / 재시작 ----
     // 하한: stall 0.5 s 미만은 소스 지터(웹캠 노출 변경 등)로 오탐, restart 1 s 미만은 장치 재열기 전 재시도.
     auto& iw = cfg.input;

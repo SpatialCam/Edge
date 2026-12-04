@@ -106,6 +106,7 @@
 #include "transmit/event_frames.hpp"
 
 #ifdef USE_GRPC
+#include "transmit/clip_header_mapper.hpp"
 #include "transmit/event_mapper.hpp"
 #include "transmit/event_stamp.hpp"
 #include "transmit/profile_change_mapper.hpp"
@@ -891,6 +892,82 @@ namespace {
     }
 
     // ================= 8: toDto / encode round-trip =================
+    // 녹화 조각 헤더(ClipHeader 14–18) — ClipMeta → wire round-trip. 계약(proto 주석)을 고정한다.
+    void testClipHeaderMapper() {
+        std::printf("[8c] ClipMeta -> ClipHeader round-trip (event clip / recording segment)\n");
+        namespace pb = edge::event::v1;
+        clip::ClipMeta ev;
+        ev.event_id = "cam-1-1700000000000-7";
+        ev.camera_id = "cam-1";
+        ev.start_wall_ms = 1700000001000LL;
+        ev.end_wall_ms = 1700000011000LL;
+        ev.event_wall_ms = 1700000009000LL;
+        ev.content_type = "video/mp4";
+        ev.width = 640; ev.height = 360; ev.fps = 30;
+        ev.keyframe_jpeg = "JPEG";
+        ev.extra_event_ids = {"cam-1-1700000000000-8", "", "cam-1-1700000000000-7", "cam-1-1700000000000-8"};
+        pb::ClipHeader h;
+        CHECK(h.ParseFromString(transmit::encodeClipHeader(ev)), "event clip header parse failed");
+        CHECK(h.event_id() == ev.event_id && h.event_wall_ms() == ev.event_wall_ms && h.keyframe_jpeg() == "JPEG" &&
+                  h.extra_event_ids_size() == 1 && h.extra_event_ids(0) == "cam-1-1700000000000-8",
+              "event clip: id/event time/keyframe kept, extra ids deduplicated (%d)", h.extra_event_ids_size());
+        CHECK(h.recording_run_id().empty() && h.segment_index() == 0 && h.segment_end() == pb::SEGMENT_END_UNSPECIFIED &&
+                  h.episode_ids_size() == 0 && h.segment_init_size() == 0,
+              "event clip carries no segment fields");
+        // 이벤트 클립에 조각 값이 남아 있어도(run id 없음) 싣지 않는다
+        clip::ClipMeta stray = ev;
+        stray.segment_index = 4;
+        stray.segment_end = clip::SegmentEnd::Continues;
+        stray.episode_ids = {"cam-1-1700000000000-ep3"};
+        stray.segment_init_size = 700;
+        CHECK(transmit::encodeClipHeader(stray) == transmit::encodeClipHeader(ev),
+              "segment values without a run id are not sent (bytes equal to the plain event clip)");
+
+        clip::ClipMeta sg;
+        sg.recording_run_id = "cam-1-1700000000000-r2";
+        sg.segment_index = 3;
+        sg.event_id = sg.recording_run_id + "-s3";
+        sg.camera_id = "cam-1";
+        sg.start_wall_ms = 1700000030000LL;
+        sg.end_wall_ms = 1700000040033LL;
+        sg.event_wall_ms = 123;                 // 계약: start_wall_ms 로 나간다
+        sg.content_type = "video/mp2t";
+        sg.width = 640; sg.height = 360; sg.fps = 30;
+        sg.truncated = true;
+        sg.keyframe_jpeg = "JPEG";              // 계약: 비운다
+        sg.extra_event_ids = {"cam-1-1700000000000-9"};
+        sg.segment_end = clip::SegmentEnd::Continues;
+        sg.episode_ids = {"cam-1-1700000000000-ep3", "", "cam-1-1700000000000-ep5", "cam-1-1700000000000-ep3"};
+        sg.segment_init_size = 0;
+        pb::ClipHeader g;
+        CHECK(g.ParseFromString(transmit::encodeClipHeader(sg)), "segment header parse failed");
+        CHECK(g.recording_run_id() == "cam-1-1700000000000-r2" && g.segment_index() == 3 &&
+                  g.event_id() == "cam-1-1700000000000-r2-s3" && g.segment_end() == pb::SEGMENT_END_CONTINUES,
+              "segment: run id, index, event_id = <run>-s<index>, end = CONTINUES (%d)", static_cast<int>(g.segment_end()));
+        CHECK(g.episode_ids_size() == 2 && g.episode_ids(0) == "cam-1-1700000000000-ep3" &&
+                  g.episode_ids(1) == "cam-1-1700000000000-ep5",
+              "segment: episode ids without empty values and duplicates, order kept (%d)", g.episode_ids_size());
+        CHECK(g.event_wall_ms() == sg.start_wall_ms && g.keyframe_jpeg().empty() && g.extra_event_ids_size() == 0,
+              "segment: event_wall_ms = start_wall_ms, no keyframe, no extra event ids");
+        CHECK(g.content_type() == "video/mp2t" && g.segment_init_size() == 0 && g.truncated() &&
+                  g.start_wall_ms() == sg.start_wall_ms && g.end_wall_ms() == sg.end_wall_ms && g.total_bytes() == 0,
+              "segment: content type, init size 0 (TS), truncated, times kept, total_bytes left to the sender");
+        for (const auto& [e, want] : {std::pair{clip::SegmentEnd::RunEnd, pb::SEGMENT_END_RUN_END},
+                                      std::pair{clip::SegmentEnd::Interrupted, pb::SEGMENT_END_INTERRUPTED}}) {
+            sg.segment_end = e;
+            pb::ClipHeader k;
+            CHECK(k.ParseFromString(transmit::encodeClipHeader(sg)) && k.segment_end() == want,
+                  "segment end %d maps to wire %d", static_cast<int>(e), static_cast<int>(want));
+        }
+        sg.content_type = "video/mp4";
+        sg.segment_init_size = 742;
+        pb::ClipHeader f;
+        CHECK(f.ParseFromString(transmit::encodeClipHeader(sg)) && f.segment_init_size() == 742 &&
+                  f.content_type() == "video/mp4",
+              "fmp4 segment carries its init size (%u)", f.segment_init_size());
+        CHECK(transmit::encodeClipHeader(sg) == transmit::encodeClipHeader(sg), "segment header encoding is deterministic");
+    }
+
     void testMapper() {
         std::printf("[8] toDto/encode round-trip\n");
         const FallScenario s = runFall(16);
@@ -4748,6 +4825,7 @@ int main() {
     testOcclusionCarryOver();
 #ifdef USE_GRPC
     testMapper();
+    testClipHeaderMapper();
     testProfileChangeMapper();
 #else
     std::printf("[8] skipped (USE_GRPC=OFF)\n");

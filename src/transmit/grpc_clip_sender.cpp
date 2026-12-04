@@ -1,5 +1,6 @@
 #include "transmit/grpc_clip_sender.hpp"
 
+#include "transmit/clip_header_mapper.hpp"
 #include "transmit/grpc_channel.hpp"
 #include "common/progress_watchdog.hpp"
 #include "transmit/grpc_status_policy.hpp"   // classifyClipStatus — 분류 규칙의 단일 출처
@@ -59,31 +60,7 @@ namespace edge::transmit {
 
     GrpcClipSender::~GrpcClipSender() = default;
 
-    std::string GrpcClipSender::encodeMeta(const clip::ClipMeta& m) const {
-        pb::ClipHeader h;
-        h.set_event_id(m.event_id);
-        h.set_camera_id(m.camera_id);
-        h.set_start_wall_ms(m.start_wall_ms);
-        h.set_end_wall_ms(m.end_wall_ms);
-        h.set_event_wall_ms(m.event_wall_ms);
-        h.set_content_type(m.content_type);
-        h.set_width(m.width);
-        h.set_height(m.height);
-        h.set_fps(m.fps);
-        h.set_truncated(m.truncated);
-        h.set_keyframe_jpeg(m.keyframe_jpeg);
-        for (std::size_t i = 0; i < m.extra_event_ids.size(); ++i) {
-            const auto& id = m.extra_event_ids[i];
-            const auto seen_end = m.extra_event_ids.begin() + static_cast<std::ptrdiff_t>(i);
-            if (id.empty() || id == m.event_id || std::find(m.extra_event_ids.begin(), seen_end, id) != seen_end)
-                continue;   // 빈 값·대표와 중복·앞에 나온 것과 중복은 보내지 않음
-            h.add_extra_event_ids(id);
-        }
-        // total_bytes 는 sendOnce 가 실제 payload 로 채운다
-        std::string out;
-        h.SerializeToString(&out);
-        return out;
-    }
+    std::string GrpcClipSender::encodeMeta(const clip::ClipMeta& m) const { return encodeClipHeader(m); }
 
     void GrpcClipSender::cancel() {
         std::lock_guard<std::mutex> lk(impl_->cm);
