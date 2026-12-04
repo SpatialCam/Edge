@@ -5,8 +5,9 @@
 //   d) UNIMPLEMENTED → 느린 주기, UNAUTHENTICATED → 자격 증명 주기
 //   e) stop 이 대기 중에도 곧바로 끝남
 //   f) drain → applyProfileChanges 로 갤러리에 반영(통합)
-//   h) RESOURCE_EXHAUSTED: 일시 장애로 재시도하되 warn 을 남긴다(연속 실패의 첫 1회, OK 뒤 다시 1회)
-//   g) 다시 만들기 쌍(Remove + sub_embeddings 가 실린 Upsert)이 한 페이지로 와서 적용됨
+//   g) since=0 응답을 reset 으로 표시, resync, 깨우기 콜백, 종료 시 진행 중 fetch 취소
+//   h) 다시 만들기 쌍(Remove + sub_embeddings 가 실린 Upsert)이 한 페이지로 와서 적용됨
+//   i) RESOURCE_EXHAUSTED: 일시 장애로 재시도하되 warn 을 남긴다(연속 실패의 첫 1회, OK 뒤 다시 1회)
 #include "transmit/profile_sync_agent.hpp"
 #include "identity/in_memory_profile_gallery.hpp"
 
@@ -237,7 +238,7 @@ int main() {
         CHECK(g.has("p-dad") && !g.has(u) && g.syncVersion() == 9 && g.syncCamera() == "cam-t" && r.remaps.size() == 1,
               "applied: %s -> p-dad, gallery version 9", u.c_str());
     }
-    std::printf("[g] rebuild pair (Remove + Upsert with sub_embeddings) in one page -> drain -> apply\n");
+    std::printf("[h] rebuild pair (Remove + Upsert with sub_embeddings) in one page -> drain -> apply\n");
     {
         auto unit = [](int i) {
             std::vector<float> v(8, 0.0f);
@@ -295,7 +296,7 @@ int main() {
               "rebuild applied: p-dad has 2 subs, the removed candidate no longer matches, version 6 (subs %zu, bad %d)",
               subs(g, "p-dad"), r.bad_vectors);
     }
-    std::printf("[h] RESOURCE_EXHAUSTED -> transient retry + rate-limited warn\n");
+    std::printf("[i] RESOURCE_EXHAUSTED -> transient retry + rate-limited warn\n");
     {
         std::ostringstream log;
         auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(log);
