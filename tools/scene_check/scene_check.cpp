@@ -74,6 +74,7 @@
 #ifdef USE_GRPC
 #include "transmit/event_mapper.hpp"
 #include "transmit/event_stamp.hpp"
+#include "transmit/profile_change_mapper.hpp"
 #include "edge_event.pb.h"
 #endif
 
@@ -787,6 +788,63 @@ namespace {
     }
 
 #ifdef USE_GRPC
+    // ================= 8b: ProfileChangesResponse → SyncBatch (wire 왕복 포함) =================
+    void testProfileChangeMapper() {
+        std::printf("[8b] ProfileChangesResponse -> SyncBatch (sub_embeddings, rebuild pair order, unknown change kind)\n");
+        namespace pb = edge::event::v1;
+        pb::ProfileChangesResponse resp;
+        resp.set_version(42);
+        resp.set_reset(true);
+        resp.set_has_more(true);
+        auto* rem = resp.add_changes();
+        rem->set_version(41);
+        rem->mutable_remove()->set_profile_id("p-dad");
+        auto* up = resp.add_changes();
+        up->set_version(41);
+        auto* u = up->mutable_upsert();
+        u->set_profile_id("p-dad");
+        u->set_display_name("아빠");
+        u->add_merged_from("unknown-a");
+        u->add_merged_from("unknown-b");
+        for (const float f : {0.6f, 0.8f}) u->add_embedding(f);
+        const std::vector<std::vector<float>> subs = {{1.0f, 0.0f, 0.5f}, {}, {0.25f, -0.75f}};   // 길이가 달라도·비어도 그대로
+        for (const auto& s : subs) {
+            auto* v = u->add_sub_embeddings();
+            for (const float f : s) v->add_values(f);
+        }
+        resp.add_changes()->set_version(42);   // oneof 없음(모르는 변경 종류) → 건너뜀
+        auto* plain = resp.add_changes();
+        plain->set_version(42);
+        plain->mutable_upsert()->set_profile_id("p-old");   // 옛 서버: 필드 5 없음
+        std::string wire;
+        pb::ProfileChangesResponse back;
+        CHECK(resp.SerializeToString(&wire) && back.ParseFromString(wire), "8b: wire round-trip");
+        identity::SyncBatch b;
+        b.camera_id = "keep";
+        b.has_more = false;
+        b.changes.resize(3);   // 재사용된 batch 의 옛 내용은 지워진다
+        const bool more = transmit::toSyncBatch(back, b);
+        CHECK(more && b.version == 42 && b.reset && b.camera_id == "keep" && !b.has_more && b.changes.size() == 3,
+              "8b: version/reset copied, has_more returned, camera_id left to the agent, unknown change skipped (%zu)",
+              b.changes.size());
+        if (b.changes.size() == 3) {
+            const auto& r0 = b.changes[0];
+            const auto& r1 = b.changes[1].upsert;
+            CHECK(r0.remove && r0.version == 41 && r0.upsert.profile_id == "p-dad" && !b.changes[1].remove &&
+                      b.changes[1].version == 41 && r1.profile_id == "p-dad",
+                  "8b: the rebuild pair keeps its order (Remove, then Upsert) and versions");
+            const std::vector<std::string> want_merged = {"unknown-a", "unknown-b"};
+            const std::vector<float> want_emb = {0.6f, 0.8f};
+            CHECK(r1.display_name == "아빠" && r1.merged_from == want_merged && r1.embedding == want_emb,
+                  "8b: name, merged_from and embedding copied");
+            CHECK(r1.sub_embeddings == subs, "8b: sub_embeddings copied element by element, empty element kept (%zu)",
+                  r1.sub_embeddings.size());
+            CHECK(b.changes[2].upsert.profile_id == "p-old" && b.changes[2].upsert.sub_embeddings.empty() &&
+                      b.changes[2].upsert.embedding.empty(),
+                  "8b: an Upsert without field 5 gives no sub_embeddings");
+        }
+    }
+
     // ================= 8: toDto / encode round-trip =================
     void testMapper() {
         std::printf("[8] toDto/encode round-trip\n");
@@ -3552,6 +3610,7 @@ int main() {
     testUnknownScene();
 #ifdef USE_GRPC
     testMapper();
+    testProfileChangeMapper();
 #else
     std::printf("[8] skipped (USE_GRPC=OFF)\n");
 #endif

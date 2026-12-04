@@ -152,6 +152,7 @@ if(USE_GRPC)
         src/transmit/grpc_clip_sender.cpp
         src/transmit/event_forwarder.cpp
         src/transmit/grpc_profile_source.cpp
+        src/transmit/profile_change_mapper.cpp
         ${PROTO_SRCS}
         ${GRPC_SRCS}
     )
@@ -286,7 +287,7 @@ add_executable(scene_check
 target_include_directories(scene_check PRIVATE include ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(scene_check PRIVATE ${OpenCV_LIBS} spdlog::spdlog)
 if(USE_GRPC)
-    target_sources(scene_check PRIVATE src/transmit/event_mapper.cpp ${PROTO_SRCS})
+    target_sources(scene_check PRIVATE src/transmit/event_mapper.cpp src/transmit/profile_change_mapper.cpp ${PROTO_SRCS})
     target_include_directories(scene_check PRIVATE ${PROTO_GEN_DIR})
     target_link_libraries(scene_check PRIVATE protobuf::libprotobuf)
 endif()
