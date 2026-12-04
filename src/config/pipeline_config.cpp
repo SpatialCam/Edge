@@ -387,7 +387,16 @@ PipelineConfig PipelineConfig::from_env() {
     g.fall_window_sec      = get_env_opt_float("GRAPH_FALL_WINDOW_SEC",      0.1f, 10.0f);
     g.lead_loiter_sec      = get_env_opt_float("EVENT_LEAD_LOITER_SEC",      0.0f, 3.0f);
     g.lead_fall_sec        = get_env_opt_float("EVENT_LEAD_FALL_SEC",        0.0f, 3.0f);
-    g.lead_transit_sec     = get_env_opt_float("EVENT_LEAD_TRANSIT_SEC",     0.0f, 3.0f);
+    // Transit 시각 = 출발(출발 구간의 마지막 반경 내 관측) − DEPART lead, 판정 − BACK_MAX 보다 이르지 않게.
+    // 범위 밖은 warn 후 기본값(0.5 s / 6 s).
+    g.lead_transit_depart_sec = get_env_opt_float("EVENT_LEAD_TRANSIT_DEPART_SEC", 0.0f, 3.0f);
+    g.transit_back_max_sec    = get_env_opt_float("EVENT_TRANSIT_BACK_MAX_SEC",    0.0f, 30.0f);
+    // 예전 키: "판정(도착 + settle·마지막 관측)에서 몇 초 앞"이라는 뜻이었다. 기준이 출발로 바뀌어 값을 옮길 수 없다
+    // (1.5·2.0 을 출발 lead 로 쓰면 마커가 출발보다 1.5–2 s 앞으로 간다) → 알리고 무시한다(TRACKER_MAX_MISSED 와 같은 처리).
+    if (const char* old = std::getenv("EVENT_LEAD_TRANSIT_SEC"); old && *old)
+        spdlog::warn("EVENT_LEAD_TRANSIT_SEC={} is ignored: Transit is now stamped at its departure "
+                     "(EVENT_LEAD_TRANSIT_DEPART_SEC, default 0.5 s before the last in-radius observation; "
+                     "EVENT_TRANSIT_BACK_MAX_SEC caps judged - time, default 6 s). Remove the old key.", old);
     g.fall_descent_min     = get_env_opt_float("GRAPH_FALL_DESCENT_MIN",     0.0f, 1.0f);
     g.fall_z_consistency   = get_env_opt_float("GRAPH_FALL_Z_CONSISTENCY",   0.0f, 10.0f);
     // Fall 뒤 이 시간 안(그리고 일어서기 전)에는 그 트랙의 Transit 을 내지 않는다. 0 = 끔. 범위 밖은 warn 후 기본값.

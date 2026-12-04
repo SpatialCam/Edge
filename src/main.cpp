@@ -350,7 +350,8 @@ int main() {
         overridden += override_if_set(graph_params.fall_window_sec,      g.fall_window_sec);
         overridden += override_if_set(graph_params.lead_loiter_sec,      g.lead_loiter_sec);
         overridden += override_if_set(graph_params.lead_fall_sec,        g.lead_fall_sec);
-        overridden += override_if_set(graph_params.lead_transit_sec,     g.lead_transit_sec);
+        overridden += override_if_set(graph_params.lead_transit_depart_sec, g.lead_transit_depart_sec);
+        overridden += override_if_set(graph_params.transit_back_max_sec, g.transit_back_max_sec);
         overridden += override_if_set(graph_params.fall_descent_min,     g.fall_descent_min);
         overridden += override_if_set(graph_params.fall_z_consistency,   g.fall_z_consistency);
         overridden += override_if_set(graph_params.fall_transit_suppress_sec, g.fall_transit_suppress_sec);
@@ -411,16 +412,25 @@ int main() {
                  graph_params.fall_z_consistency, graph_params.fall_transit_suppress_sec);
     const float stamp_back_loiter = graph_params.loiter_dwell_sec + graph_params.lead_loiter_sec;
     const float stamp_back_fall = graph_params.fall_window_sec + graph_params.lead_fall_sec;
-    spdlog::info("event time: Loitering STARTED = judged - {:.1f}s, Fall = judged - {:.1f}s, Transit = judged/last seen - "
-                 "{:.1f}s (leads loiter={}s fall={}s transit={}s; clip [that - PRE, judged + POST])",
-                 stamp_back_loiter, stamp_back_fall, graph_params.lead_transit_sec, graph_params.lead_loiter_sec,
-                 graph_params.lead_fall_sec, graph_params.lead_transit_sec);
+    spdlog::info("event time: Loitering STARTED = judged - {:.1f}s, Fall = judged - {:.1f}s, Transit = departure (last "
+                 "in-radius observation at the origin) - {:.1f}s, not earlier than judged/last seen - {:.1f}s "
+                 "(leads loiter={}s fall={}s transit_depart={}s; clip [that - PRE, judged + POST])",
+                 stamp_back_loiter, stamp_back_fall, graph_params.lead_transit_depart_sec,
+                 graph_params.transit_back_max_sec, graph_params.lead_loiter_sec, graph_params.lead_fall_sec,
+                 graph_params.lead_transit_depart_sec);
     // 발생 시각이 판정보다 이르다(위). 서버는 로컬 id(unknown-N)를 "이벤트 시각 + 5 s 이전의
     // 최신 감지"로 푼다(server LocalIdResolution.AS_OF_TOLERANCE_SECONDS). 판정 때 이미 해석된 id 라도 dwell 이 그 여유를
     // 넘으면 감지가 이벤트 시각 + 5 s 뒤일 수 있어 이름이 안 풀린다.
-    if (const float back = std::max({stamp_back_loiter, stamp_back_fall, graph_params.lead_transit_sec}); back > 4.0f)
+    if (const float back = std::max(stamp_back_loiter, stamp_back_fall); back > 4.0f)
         spdlog::warn("event time: an event is stamped {:.1f}s before it is judged (> 4 s) -> the server's 5 s as-of "
                      "tolerance may not resolve unknown-N names on it", back);
+    // Transit 은 고정 간격이 아니라 출발 시각이다: 판정 − 시각이 상한까지 갈 수 있다(12/3 재생 중앙값 2.4 s, 최대 5.2 s [계산]).
+    // 상한이 5 s 를 넘으면 그런 Transit 의 unknown-N 은 감지가 출발 + 5 s 보다 늦을 때 이름이 안 풀릴 수 있다 — 기본값(6 s)에서도
+    // 해당하므로 warn 이 아니라 info 로 남긴다.
+    if (graph_params.transit_back_max_sec > 5.0f)
+        spdlog::info("event time: a Transit can be stamped up to {:.1f}s before it is judged (EVENT_TRANSIT_BACK_MAX_SEC) "
+                     "-> beyond the server's 5 s as-of tolerance an unknown-N detected later than that may stay unresolved "
+                     "on a long, slow move", graph_params.transit_back_max_sec);
     spdlog::info("depth sampler: inner_ratio={}, percentile={}, max_samples={}",
                  depth_params.inner_ratio, depth_params.percentile, depth_params.max_samples);
 
@@ -734,7 +744,8 @@ int main() {
         ri.loiter_leave_sec = graph_params.loiter_leave_sec;
         ri.loiter_back_sec = graph_params.loiter_dwell_sec + graph_params.lead_loiter_sec;
         ri.fall_back_sec = graph_params.fall_window_sec + graph_params.lead_fall_sec;
-        ri.transit_back_sec = graph_params.lead_transit_sec;
+        // Transit 시각 = 출발 − lead, 판정보다 최대 transit_back_max 이르다 → 링은 그 상한만큼 거슬러 올라간다
+        ri.transit_back_sec = std::max(graph_params.transit_back_max_sec, 0.0f);
         // 얼굴 사진 대기(F): UnknownDetected 가 클립 대상이면 해석 순간보다 최대 FACE_WAIT_SEC(+ 트랙 소멸 판정) 늦게
         // 수용된다 → 그만큼 더 거슬러 올라간다(안 하면 30 s 대기 뒤 "older than ring window -> no clip", 리뷰 F-1).
         const bool face_clip = !cfg.face_model.empty() && cfg.reid_enabled && clipWanted(cfg.clip_event_types,

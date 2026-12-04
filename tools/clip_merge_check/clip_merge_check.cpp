@@ -866,6 +866,17 @@ int main() {
             CHECK(std::fabs(def - 28.0) < 1e-9 && std::fabs(before - 25.0) < 1e-9,
                   "n5: ring window uses the longest POST: %.1f s (want 28 = 8 + 5 + 1 + 14), with every POST 2 s %.1f s (25, as before)",
                   def, before);
+            // Transit 시각 = 출발: 판정보다 최대 6 s(EVENT_TRANSIT_BACK_MAX_SEC) 이르다. 기본 설정에서는 F2 보류(14 s)가 더 커서
+            // 링은 그대로 28 s. F2 를 끄면 ExitedFrame(소멸 판정 2 s + 6 s + 1 s = 9 s)이 정한다: 8 + 5 + 1 + 9 = 23 s
+            // (판정 − 1.5 s 이던 때는 6 s 하한이 정해 20 s)
+            clip::ClipRingInputs no_f2;
+            no_f2.loiter_merge_sec = 0.0;
+            clip::ClipRingInputs no_f2_old = no_f2;
+            no_f2_old.transit_back_sec = 1.5;
+            CHECK(in.transit_back_sec == 6.0 && std::fabs(clip::clipRingWindowSec(c, no_f2) - 23.0) < 1e-9 &&
+                      std::fabs(clip::clipRingWindowSec(c, no_f2_old) - 20.0) < 1e-9,
+                  "n5: ring covers a Transit stamped up to 6 s before judged: F2 off %.1f s (want 23), with 1.5 s %.1f s (20)",
+                  clip::clipRingWindowSec(c, no_f2), clip::clipRingWindowSec(c, no_f2_old));
             clip::ClipWindowConfig longer = c;
             longer.pre_loiter_started_sec = 12.0;
             longer.post_sec = 7.0;

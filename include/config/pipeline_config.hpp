@@ -147,7 +147,8 @@ struct PipelineConfig
         std::optional<float> fall_window_sec;
         std::optional<float> lead_loiter_sec;     // EVENT_LEAD_LOITER_SEC
         std::optional<float> lead_fall_sec;       // EVENT_LEAD_FALL_SEC
-        std::optional<float> lead_transit_sec;    // EVENT_LEAD_TRANSIT_SEC
+        std::optional<float> lead_transit_depart_sec;   // EVENT_LEAD_TRANSIT_DEPART_SEC: Transit 시각 = 출발 − 이 값
+        std::optional<float> transit_back_max_sec;      // EVENT_TRANSIT_BACK_MAX_SEC: 판정 − Transit 시각의 상한
         std::optional<float> fall_descent_min;
         std::optional<float> fall_z_consistency;
         std::optional<float> fall_transit_suppress_sec;   // GRAPH_FALL_TRANSIT_SUPPRESS_SEC (0 = 끔)

@@ -60,7 +60,8 @@ namespace edge::clip {
         double loiter_leave_sec = 1.0;
         double loiter_back_sec = 3.5;     // Loitering STARTED 발생 = 판정 − (dwell + lead)
         double fall_back_sec = 2.0;       // Fall 발생 = 판정 − (window + lead)
-        double transit_back_sec = 1.5;    // Transit 발생 = 판정(Settled)·마지막 관측(Exited) − 이 값
+        // Transit 발생 = 출발 − lead: 판정(Settled)·마지막 관측(Exited)보다 최대 이 값만큼 이르다(EVENT_TRANSIT_BACK_MAX_SEC)
+        double transit_back_sec = 6.0;
         double face_late_sec = 0.0;       // UnknownDetected 가 클립 대상일 때 얼굴 사진 대기 (0 = 해당 없음)
     };
 

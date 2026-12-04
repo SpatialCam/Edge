@@ -99,8 +99,9 @@ namespace edge::graph {
         int class_id = -1;
         cv::Rect box;                  // 판정 프레임 박스(원본 좌표, 클립/시각화용)
         // 발생 시각(steady) → EventDTO.wall_time_unix_ms. 판정 프레임보다 이르다(행동 직전부터 보이게, Params.lead_*_sec):
-        // Loitering STARTED = 판정 − (dwell + lead_loiter), Fall = 판정 − (window + lead_fall), Transit Settled = 판정 −
-        // lead_transit, ExitedFrame = 마지막 관측 − lead_transit, 트랙 소멸 뒤 Loitering ENDED = 마지막 반경 내 관측.
+        // Loitering STARTED = 판정 − (dwell + lead_loiter), Fall = 판정 − (window + lead_fall),
+        // Transit(Settled·ExitedFrame) = 출발(출발 구간의 마지막 반경 내 관측) − lead_transit_depart, 단 판정(Settled = 정착 판정
+        // 프레임, ExitedFrame = 마지막 관측) − transit_back_max 보다 이르지 않게, Loitering ENDED = 마지막 반경 내 관측.
         std::uint64_t timestamp_ns = 0;
         // 판정한 프레임의 시각. 0 = timestamp_ns 와 같음. 대표 프레임 첨부(이 프레임에서 판정됐는가)와 클립 끝(판정 + POST)에 쓴다.
         std::uint64_t judged_ns = 0;
@@ -408,11 +409,27 @@ namespace edge::graph {
             // 행동 직전 상황부터 보이게. box·keyframe·장면은 판정 프레임 그대로. Loitering ENDED 에는 쓰지 않는다.
             //   Loitering STARTED = 판정 − (loiter_dwell_sec + lead_loiter_sec)   기본 3.5 s
             //   Fall              = 판정 − (fall_window_sec + lead_fall_sec)      기본 2.0 s
-            //   Transit Settled   = 판정 − lead_transit_sec                       기본 1.5 s (= 도착 − 0.5 s)
-            //   Transit Exited    = 마지막 관측 − lead_transit_sec                기본 1.5 s
+            //   Transit(Settled·Exited) = 출발 − lead_transit_depart_sec            기본 0.5 s (아래)
             float lead_loiter_sec = 0.5f;
             float lead_fall_sec = 1.0f;
-            float lead_transit_sec = 1.5f;
+            // Transit 시각 = 출발 기준 (사용자 결정 12-04, EVENT_LEAD_TRANSIT_DEPART_SEC / EVENT_TRANSIT_BACK_MAX_SEC).
+            // 출발 = 출발점 A 가 된 구간(직전 정착 구간, 없으면 입장 구간)의 마지막 반경 내 관측. 시각 = 출발 − lead_transit_depart.
+            // 예전(판정 − 1.5 s, 판정 = 도착 + settle 또는 마지막 관측)은 시각이 도착·소멸에 묶여, 걸어간 시간에 따라 실제
+            // 출발보다 −1.5 … +3.2 s 로 흩어졌다(12/3 재생 38건: 출발 ±0.5 s 안 6건). 출발 기준이면 38건 모두 출발 − lead
+            // [계산: runs/W2/item6_transit_time.py].
+            //  - lead 0.5 s: 마지막 반경 내 관측은 이미 움직이기 시작한 뒤다(반경 0.05 W 를 벗어나야 하고 3D 는 1 s 평활이
+            //    늦춘다 — 정착 구간에서 2D 변위 0.3 R 이하였던 마지막 관측부터 중앙값 약 1.1 s [계산]) → 조금 앞에서 시작.
+            //    0.5 s 까지는 38건 모두 출발 ±0.5 s 안이고 1.0 s 면 3건뿐이다. lead_loiter 와 같은 값.
+            //  - transit_back_max: 판정 − 시각의 상한(초). 멀리 천천히 간 이동은 출발이 오래전이라, 그대로 두면 클립
+            //    (시각 − PRE ~ 판정 + POST)이 길어지고 서버의 unknown-N as-of 여유(이벤트 시각 + 5 s)를 넘는다. 넘으면 시각 =
+            //    판정 − 상한(출발보다 늦은 시각). 12/3 재생: 판정 − 시각 중앙값 2.4 s, 최대 5.2 s → 6 s 에 걸린 것 없음.
+            //    0 이면 시각 = 판정. 출발을 모르면(방어: 0) 판정 − lead.
+            //  - box·keyframe·장면(present)·가구 위치는 그대로 판정 프레임(Settled) / 마지막 관측(ExitedFrame) 값이다.
+            //  - 순서(wall_time): Settled 는 같은 도착 구간의 STARTED(구간 시작 − 0.5 s)보다 앞선다(출발 ≤ 도착 구간 시작).
+            //    출발 구간의 Loitering ENDED(= 마지막 반경 내 관측 = 출발)보다는 lead 만큼 앞선다(감수 — 예전에도 Exited 가
+            //    ENDED 보다 앞설 수 있었다).
+            float lead_transit_depart_sec = 0.5f;
+            float transit_back_max_sec = 6.0f;
             // centroid 하강량 / 프레임 높이 ≥ 이 값. 줍기·숙이기(중심 하강 작음) 배제.
             float fall_descent_min = 0.05f;
             // depth_confirmed: 전·후 3D 의 |ΔZ|/Z ≤ 이 값 (같은 거리의 같은 물체).
@@ -643,6 +660,8 @@ namespace edge::graph {
             std::optional<Segment> seg;           // 현재 구간 (없음 = 아직 미관측)
             bool first_segment = true;            // 입장 구간(정착 없이 떠나도 A 후보)
             std::optional<Loc> origin;            // Transit 출발점 A
+            // A 가 된 구간의 마지막 반경 내 관측 시각 = 출발(Transit 시각의 기준). origin 과 함께 쓰고 함께 지운다. 0 = 모름
+            std::uint64_t origin_left_ns = 0;
             // 마지막 관측 (ExitedFrame 의 B; 3D 는 raw — 이동 중이라 평활 lag 회피)
             cv::Rect last_box{};
             std::uint64_t last_seen_ns = 0;
@@ -790,7 +809,10 @@ namespace edge::graph {
         std::uint64_t fall_transit_suppress_ns_;   // 0 = 끔
         // 이 트랙이 at_ns 에 "넘어진 직후"인가: 아직 일어서지 않았고(fired) Fall 판정 뒤 억제 시간 안.
         bool fallSuppressesTransit(const FallState& fs, std::uint64_t at_ns) const;
-        std::uint64_t lead_loiter_ns_, lead_fall_ns_, lead_transit_ns_;
+        std::uint64_t lead_loiter_ns_, lead_fall_ns_, lead_transit_depart_ns_, transit_back_max_ns_;
+        // Transit 발생 시각: 출발(left_ns) − lead_transit_depart, [판정 − transit_back_max, 판정] 으로 자른다.
+        // left_ns 가 0(모름)이거나 판정보다 늦으면 판정 − lead.
+        std::uint64_t transitTimeNs(std::uint64_t left_ns, std::uint64_t judged_ns) const;
         static std::uint64_t backFrom(std::uint64_t ts_ns, std::uint64_t back_ns) { return ts_ns > back_ns ? ts_ns - back_ns : 0; }
         float fall_descent_min_;
         float fall_z_consistency_;

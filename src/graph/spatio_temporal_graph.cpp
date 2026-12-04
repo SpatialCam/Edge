@@ -167,7 +167,8 @@ namespace edge::graph {
           fall_transit_suppress_ns_(toNs(std::max(0.0f, params.fall_transit_suppress_sec))),
           lead_loiter_ns_(toNs(params.lead_loiter_sec)),
           lead_fall_ns_(toNs(params.lead_fall_sec)),
-          lead_transit_ns_(toNs(params.lead_transit_sec)),
+          lead_transit_depart_ns_(toNs(std::max(0.0f, params.lead_transit_depart_sec))),
+          transit_back_max_ns_(toNs(std::max(0.0f, params.transit_back_max_sec))),
           fall_descent_min_(params.fall_descent_min),
           fall_z_consistency_(params.fall_z_consistency),
           // 음수 = 0(끔), hits 는 1 이상 (갓 생성 트랙 hits=1)
@@ -860,6 +861,12 @@ namespace edge::graph {
         return event_classes_.empty() || event_classes_.count(class_id) > 0;
     }
 
+    std::uint64_t SpatioTemporalGraph::transitTimeNs(std::uint64_t left_ns, std::uint64_t judged_ns) const {
+        const std::uint64_t base = (left_ns != 0 && left_ns <= judged_ns) ? left_ns : judged_ns;
+        const std::uint64_t floor_ns = backFrom(judged_ns, transit_back_max_ns_);   // 이보다 이르지 않게
+        return std::min(judged_ns, std::max(backFrom(base, lead_transit_depart_ns_), floor_ns));
+    }
+
     bool SpatioTemporalGraph::fallSuppressesTransit(const FallState& fs, std::uint64_t at_ns) const {
         return fall_transit_suppress_ns_ > 0 && fs.fired && elapsed(at_ns, fs.fired_ns) < fall_transit_suppress_ns_;
     }
@@ -1255,7 +1262,10 @@ namespace edge::graph {
             }
             // 정착했던 구간(또는 입장 구간)이면 Transit 출발점 A 로 보존.
             // 정착 없이 지나간 구간(이동 중 매 프레임 리셋)은 A 를 덮어쓰지 않는다.
-            if (seg.settled || ss.first_segment) ss.origin = seg.loc();
+            if (seg.settled || ss.first_segment) {
+                ss.origin = seg.loc();
+                ss.origin_left_ns = seg.last_inside_ns;   // 출발 = 이 구간의 마지막 반경 내 관측 (Transit 시각의 기준)
+            }
             ss.first_segment = false;
             seg = Segment::begin(c, ts_ns);
             seg.last_inside_box = trk.box;
@@ -1279,18 +1289,22 @@ namespace edge::graph {
             // F2: 보류 Ended 가 있으면 먼저 정리. 같은 자리 재정착이면 episode 를 잇고 Transit 도 없다
             // (같은 자리 = 2D 반경 ×2 안 < 2D Transit 거리라 F1 에서도 Transit 이 아니지만 명시적으로 막는다).
             const bool merged = resolvePending(ss, seg, r);
-            if (merged) ss.origin.reset();
+            if (merged) {
+                ss.origin.reset();
+                ss.origin_left_ns = 0;
+            }
             seg.transit_open = static_cast<bool>(ss.origin);
         }
         // Transit Settled 판정: 정착 프레임에, 주체 자격(min_seen_sec)이 없으면 같은 구간에서 자격이 생기는 프레임에.
         if (seg.transit_open && ss.origin && ss.qualified) {
-            // 시각 = 판정(도착 + settle) − lead_transit. 기본값이면 구간 시작 − 0.5 s 로, 같은 구간 STARTED
-            // (판정 − dwell − lead_loiter = 구간 시작 − 0.5 s)와 같은 시각(프레임 반올림 ±1)이 된다. box·keyframe 은 판정 프레임.
+            // 시각 = 출발(A 구간의 마지막 반경 내 관측) − lead_transit_depart, 판정 − transit_back_max 보다 이르지 않게.
+            // 같은 구간 STARTED(구간 시작 − 0.5 s)보다 앞선다(출발 ≤ 이 구간 시작). box·keyframe·장면은 판정 프레임.
             if (auto d = makeTransit(*ss.origin, seg.loc(), TransitEnd::Settled)) {
-                r.transit = Event::transit(trk.track_id, trk.class_id, trk.box, backFrom(ts_ns, lead_transit_ns_), *d);
+                r.transit = Event::transit(trk.track_id, trk.class_id, trk.box, transitTimeNs(ss.origin_left_ns, ts_ns), *d);
                 r.transit->judged_ns = ts_ns;
             }
             ss.origin.reset();
+            ss.origin_left_ns = 0;
             seg.transit_open = false;
         }
 
@@ -1413,16 +1427,22 @@ namespace edge::graph {
         // A: 마지막 구간이 정착 상태였거나 입장 구간이면 그 구간 자체,
         //    아니면(이동 중 이탈) 보존된 A.
         std::optional<Loc> a;
-        if (ss.seg->settled || ss.first_segment) a = ss.seg->loc();
-        else a = ss.origin;
+        std::uint64_t left_ns = 0;   // 출발 = A 구간의 마지막 반경 내 관측
+        if (ss.seg->settled || ss.first_segment) {
+            a = ss.seg->loc();
+            left_ns = ss.seg->last_inside_ns;
+        } else {
+            a = ss.origin;
+            left_ns = ss.origin_left_ns;
+        }
         if (!a) return std::nullopt;
 
         auto d = makeTransit(*a, ss.lastLoc(), TransitEnd::ExitedFrame);
         if (!d) return std::nullopt;
-        // 시각 = 마지막 관측 − lead_transit (나가는 움직임부터 보이게). judged_ns = 마지막 관측: 클립 끝 = 그 + POST, 지금(소멸 판정)
-        // 프레임은 주체가 없어 keyframe 을 싣지 않는다. 순서(감수, 12-03): 걸어 나가는 데 lead_transit 보다 짧게 걸리면 이 이벤트가
-        // 같은 트랙의 트랙 소멸 Loitering ENDED(마지막 반경 내 관측)보다 wall_time 상 앞선다.
-        Event e = Event::transit(track_id, ss.class_id, ss.last_box, backFrom(ss.last_seen_ns, lead_transit_ns_), *d);
+        // 시각 = 출발 − lead_transit_depart (나가는 움직임의 시작부터 보이게), 마지막 관측 − transit_back_max 보다 이르지 않게.
+        // judged_ns = 마지막 관측: 클립 끝 = 그 + POST, 지금(소멸 판정) 프레임은 주체가 없어 keyframe 을 싣지 않는다.
+        // 순서(감수): 같은 트랙의 트랙 소멸 Loitering ENDED(마지막 반경 내 관측 = 출발)보다 wall_time 상 lead 만큼 앞선다.
+        Event e = Event::transit(track_id, ss.class_id, ss.last_box, transitTimeNs(left_ns, ss.last_seen_ns), *d);
         e.judged_ns = ss.last_seen_ns;
         e.profile_id = ss.profile_id;
         e.profile_known = ss.profile_known;
