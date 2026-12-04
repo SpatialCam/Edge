@@ -1265,9 +1265,8 @@ namespace {
             const bool at = g.shouldSkip(3, t0 + Ms(1));
             bool more = true;
             for (int i = 0; i < 5; ++i) more = more && g.shouldSkip(10 + i, t0 + Ms(1000 * (i + 1)));
-            CHECK(below && unknown && at && more && g.active() && g.skipped() == 6,
-                  "skips at pending >= 3, not below, not when the count is unknown (skipped %llu)",
-                  (unsigned long long)g.skipped());
+            CHECK(below && unknown && at && more && g.active(),
+                  "skips at pending >= 3, not below, not when the count is unknown");
             CHECK(cap.count("warning scene: outbox backlog 3 >= 3") == 1 && cap.count("warning scene:") == 1,
                   "first skip warns once, quiet inside the summary interval");
             const bool later = g.shouldSkip(50, t0 + Ms(61001));
@@ -1279,14 +1278,32 @@ namespace {
                       cap.count("7 sent without it") == 1,
                   "below the threshold: cleared, info once");
             const bool again = g.shouldSkip(3, t0 + Ms(63000));
-            CHECK(again && cap.count("warning scene: outbox backlog 3 >= 3") == 2 && g.skipped() == 8,
-                  "a new backlog warns again (total skipped %llu)", (unsigned long long)g.skipped());
+            CHECK(again && cap.count("warning scene: outbox backlog 3 >= 3") == 2, "a new backlog warns again");
+        }
+        {   // hysteresis: 해제는 기준의 90% 아래. 기준 근처에서 오르내려도 로그가 번갈아 찍히지 않는다
+            LogCapture cap;
+            Guard::Params gp;
+            gp.skip_pending = 100;
+            gp.log_every = Ms(60000);
+            Guard g(gp);
+            const auto t0 = Guard::Clock::now();
+            const bool idle_band = !g.shouldSkip(95, t0) && !g.shouldSkip(99, t0);   // 꺼진 상태의 90–99: 싣는다
+            const bool on = g.shouldSkip(100, t0);
+            bool flap = true;
+            for (int i = 0; i < 20; ++i) flap = flap && g.shouldSkip(i % 2 ? 101 : 99, t0 + Ms(10 * (i + 1)));
+            const bool band = g.shouldSkip(90, t0 + Ms(300)) && g.active();          // 90 = 아직 유지
+            CHECK(idle_band && on && flap && band && cap.count("scene:") == 1,
+                  "pending moving around the threshold (99/101 x20, then 90): stays on, one warn, no info (%zu lines)",
+                  cap.count("scene:"));
+            const bool off = !g.shouldSkip(89, t0 + Ms(400)) && !g.active() && !g.shouldSkip(99, t0 + Ms(401));
+            CHECK(off && cap.count("info scene: outbox backlog is down to 89 (< 90% of 100)") == 1 && cap.count("scene:") == 2,
+                  "released below 90%% (89), info once, 99 after that carries the scene");
         }
         {
             Guard::Params gp;
             gp.skip_pending = 0;
             Guard off(gp);
-            CHECK(!off.shouldSkip(1000000) && off.skipped() == 0, "0 = off");
+            CHECK(!off.shouldSkip(1000000) && !off.active(), "0 = off");
         }
         {
             // EventForwarder + 가짜 저장소: main 의 인코더와 같은 모양(장면 있는 Unknown → 대기 수 확인 → 장면 유무).
@@ -1324,9 +1341,8 @@ namespace {
             runUntil(f, [&] { return f.stats().accepted == 6; }, std::chrono::milliseconds(3000));
             const std::vector<std::string> want{"rec1|scene", "rec2|scene", "rec3|scene", "rec4|no-scene", "rec5|plain",
                                                 "rec6|no-scene"};
-            CHECK(std::vector<std::string>(store.q.begin(), store.q.end()) == want && g.skipped() == 2,
-                  "forwarder: records accepted at pending >= 3 carry no scene, earlier ones and other types unchanged "
-                  "(skipped %llu)", (unsigned long long)g.skipped());
+            CHECK(std::vector<std::string>(store.q.begin(), store.q.end()) == want,
+                  "forwarder: records accepted at pending >= 3 carry no scene, earlier ones and other types unchanged");
             drain(f, q);
             spdlog::default_logger()->set_level(lvl);
         }

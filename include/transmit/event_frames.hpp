@@ -73,8 +73,10 @@ namespace edge::transmit {
      * 부르는 곳: 전송 워커 스레드의 인코더(장면이 있는 UnknownDetected 를 직렬화하기 직전). 대기 수는 저장소의
      * pendingCount()(같은 스레드) — 음수(저장소 사용 불가)면 판단을 미루고 싣는다: 그때 레코드는 메모리 보관(상한 256)으로
      * 간다. 상태 해제는 다음 UnknownDetected 가 올 때 본다(그 사이에는 판단할 일이 없다).
-     * 로그: 첫 건 warn 1회, 이어지면 log_every 마다 warn 요약(건수), 대기 수가 기준 아래로 내려오면 info 1회.
-     * skipped() 만 다른 스레드에서 읽어도 된다(atomic).
+     * 해제는 기준의 90% 아래로 내려와야 한다(hysteresis): 대기 수가 기준 근처에서 오르내릴 때(보내는 속도 ≈ 쌓이는
+     * 속도) 건마다 켜짐·꺼짐이 바뀌어 warn/info 가 번갈아 찍히는 것을 막는다. 90%–100% 사이에서는 직전 상태를 유지한다.
+     * 로그: 첫 건 warn 1회, 이어지면 log_every 마다 warn 요약(건수), 해제될 때 info 1회.
+     * 한 스레드(전송 워커)에서만 쓴다. 누적 건수는 부르는 쪽이 센다(SceneCounters::backlog_skipped).
      */
     class SceneBacklogGuard {
     public:
@@ -89,15 +91,13 @@ namespace edge::transmit {
         // 이번 UnknownDetected 의 장면을 빼야 하는가. pending = 지금 outbox 대기 수(음수 = 모름).
         bool shouldSkip(std::int64_t pending, Clock::time_point now = Clock::now()) {
             if (p_.skip_pending <= 0 || pending < 0) return false;
-            if (pending < p_.skip_pending) {
-                if (active_) {
-                    active_ = false;
-                    spdlog::info("scene: outbox backlog is down to {} (< {}) -> UnknownDetected carries scene_jpeg again "
-                                 "({} sent without it)", pending, p_.skip_pending, episode_);
-                }
+            if (!active_ && pending < p_.skip_pending) return false;
+            if (active_ && pending * 10 < p_.skip_pending * 9) {   // 기준의 90% 아래 = 해제
+                active_ = false;
+                spdlog::info("scene: outbox backlog is down to {} (< 90% of {}) -> UnknownDetected carries scene_jpeg "
+                             "again ({} sent without it)", pending, p_.skip_pending, episode_);
                 return false;
             }
-            ++skipped_;
             ++episode_;
             ++since_log_;
             if (!active_) {
@@ -116,14 +116,12 @@ namespace edge::transmit {
             return true;
         }
         bool active() const { return active_; }
-        std::uint64_t skipped() const { return skipped_.load(); }   // 이 프로세스 누적
 
     private:
         Params p_{};
         bool active_ = false;
         std::uint64_t episode_ = 0, since_log_ = 0;
         Clock::time_point last_log_{};
-        std::atomic<std::uint64_t> skipped_{0};
     };
 
     // UnknownDetected 장면(scene_jpeg) 계측 — 이 프로세스 누적. 장면 없이 나간 이유를 따로 센다.

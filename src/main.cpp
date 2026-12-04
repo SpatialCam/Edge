@@ -614,6 +614,7 @@ int main() {
     // 재연결하고, 그동안 forwarder 는 메모리로 보관하다가 복구되면 옮긴다(장애 격리).
     // 선언 위치(5.5 의 forwarder 보다 앞) = 소멸 순서: forwarder 가 먼저 끝난다.
     std::unique_ptr<transmit::IEventStore> event_store_owner;
+    std::int64_t store_max_pending = 0;   // 저장소의 대기 상한(0 = 저장소 없음) — 아래 장면 보호 기준과 견준다
 #ifdef USE_REDIS
     if (cfg.event_store_enabled) {
         transmit::RedisEventStore::Params rp;
@@ -622,6 +623,7 @@ int main() {
         if (xt.store_max_pending)      rp.max_pending = *xt.store_max_pending;
         if (xt.store_max_dead_letter)  rp.max_dead_letter = *xt.store_max_dead_letter;
         rp.key_prefix = "edge:" + camera_id;   // 카메라별 키 (같은 Redis 를 공유해도 안 섞임)
+        store_max_pending = rp.max_pending;
         event_store_owner = std::make_unique<transmit::RedisEventStore>(std::move(rp));
     } else {
         spdlog::info("event store: disabled (EVENT_STORE_ENABLED=0) -> memory only");
@@ -1127,6 +1129,11 @@ int main() {
     transmit::SceneBacklogGuard scene_guard(sgp);
     spdlog::info("transmit: UnknownDetected is stored without scene_jpeg while the outbox holds >= {} events (0 = off)",
                  sgp.skip_pending);
+    // 대기 수는 저장소 상한을 넘지 못한다 → 기준이 그보다 크면 보호가 한 번도 걸리지 않는다(설정 실수)
+    if (sgp.skip_pending > 0 && store_max_pending > 0 && sgp.skip_pending > store_max_pending)
+        spdlog::warn("transmit: EVENT_SCENE_SKIP_PENDING={} is above EVENT_STORE_MAX_PENDING={} -> the outbox never "
+                     "reaches it, so scene_jpeg is never left out (lower it to use the protection)",
+                     sgp.skip_pending, store_max_pending);
     transmit::EventForwarder transmit_worker(
         fp, event_queue, grpc_agent, event_store,
         [camera_id, event_store, &scene_memo, &scene_guard](const graph::Event& ev, const transmit::EventStamp& st) {
