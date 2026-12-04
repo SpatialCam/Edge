@@ -8,6 +8,7 @@
 //   g) since=0 응답을 reset 으로 표시, resync, 깨우기 콜백, 종료 시 진행 중 fetch 취소
 //   h) 다시 만들기 쌍(Remove + sub_embeddings 가 실린 Upsert)이 한 페이지로 와서 적용됨
 //   i) RESOURCE_EXHAUSTED: 일시 장애로 재시도하되 warn 을 남긴다(연속 실패의 첫 1회, OK 뒤 다시 1회)
+//   j) RESOURCE_EXHAUSTED 가 풀리지 않으면 warn 을 resource_warn_every 마다 다시 남긴다(매번은 아님)
 #include "transmit/profile_sync_agent.hpp"
 #include "identity/in_memory_profile_gallery.hpp"
 
@@ -332,6 +333,37 @@ int main() {
               stt.resource_exhausted, stt.transient);
         CHECK(first == 1 && count() == 2, "one warn per streak: 1 for the first three, 1 more after the OK (%d, %d)", first,
               count());
+    }
+    std::printf("[j] RESOURCE_EXHAUSTED that never clears -> the warn repeats every resource_warn_every\n");
+    {
+        std::ostringstream log;
+        auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(log);
+        auto prev = spdlog::default_logger();
+        auto lg = std::make_shared<spdlog::logger>("psc", sink);
+        lg->set_level(spdlog::level::warn);
+        lg->flush_on(spdlog::level::warn);
+        spdlog::set_default_logger(lg);
+        auto src = std::make_unique<FakeSource>();
+        for (int i = 0; i < 200; ++i) src->script.push_back(err(8));
+        auto pr = fast(1);
+        pr.backoff_min = pr.backoff_max = 30ms;       // 30 ms 마다 실패
+        pr.resource_warn_every = 300ms;               // warn 은 300 ms 에 한 번
+        transmit::ProfileSyncAgent a(pr, std::move(src));
+        const auto t0 = Clock::now();
+        a.start();
+        CHECK(waitUntil([&] { return a.stats().resource_exhausted >= 25; }, 5000ms), "25 failures in a row");
+        a.stop();
+        const double took = ms(t0, Clock::now());
+        spdlog::set_default_logger(prev);
+        const std::string s = log.str();
+        int warns = 0;
+        const char* key = "RESOURCE_EXHAUSTED";
+        for (std::size_t at = s.find(key); at != std::string::npos; at = s.find(key, at + 1)) ++warns;
+        // 첫 실패에 1회 + 300 ms 마다 1회: 걸린 시간으로 상·하한을 잡는다(부하로 느려져도 성립)
+        const int upper = 1 + static_cast<int>(took / 300.0);
+        CHECK(warns >= 2 && warns <= upper && warns < a.stats().resource_exhausted / 4,
+              "the warn repeats, but only every 300 ms: %d warn(s) for %lld failure(s) in %.0f ms (at most %d)", warns,
+              a.stats().resource_exhausted, took, upper);
     }
     std::printf("\nprofile_sync_check: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
