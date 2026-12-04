@@ -18,7 +18,7 @@ namespace edge::identity {
      *  - Upsert B, id 없음: 서버 벡터로 만든다 — sub_embeddings 중 쓸 수 있는 원소마다 하위 벡터 1개(앞에서 max_subs 개까지),
      *    하나도 없으면 embedding 1개(후퇴 — 옛 서버·크래시·축출·재설치). 그다음 merged_from 중 로컬에 있는 것을 흡수한다.
      *    서버 벡터가 하나도 없으면 로컬 첫 것을 그 id 로 채택(adopt, 관측 누적 유지)하고 나머지를 흡수한다.
-     *    서버 하위 벡터는 observations 1, last_matched 0 으로 시작한다(서버 값은 UnknownDetected 때의 벡터 1개 = 관측 1회 무게,
+     *    서버 하위 벡터는 단위 길이로 다시 맞춘 값, observations 1, last_matched 0 으로 시작한다(서버 값은 UnknownDetected 때의 벡터 1개 = 관측 1회 무게,
      *    매칭 기록 없음). 갤러리에는 받은 순서의 역순(오래된 후보가 앞)으로 넣는다: 상한을 넘겨 버릴 때 동률이면 앞에서부터
      *    버리므로(trimSubs) 서버 사본 중 가장 오래된 후보가 먼저 빠지고, 뒤에 붙는 로컬 관측은 남는다.
      *  - Upsert, 서버 벡터도 로컬 unknown 도 없음: 이름만 있고 매칭할 벡터가 없다 → 만들지 않음(unmatched). 다음 Upsert 가 채운다.

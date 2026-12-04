@@ -914,8 +914,16 @@ namespace {
                       top(v, vec(1)).score < 0.5f && top(v, vec(3)).score > 0.99f && top(v, vec(5)).score > 0.99f,
                   "only bad elements are dropped: 3 subs kept, 6 dropped (subs %zu, bad %d)", pv ? pv->subs.size() : 0,
                   r1.bad_vectors);
-            CHECK(pv && pv->subs.size() == 3 && std::abs(pv->subs[1].prototype[3] - 1.0f) < 1e-5f,
-                  "a kept vector with norm 0.95 is normalized again (%.6f)", pv ? pv->subs[1].prototype[3] : 0.0f);
+            CHECK(pv && pv->subs.size() == 3 && std::abs(pv->subs[1].prototype[3] - 1.0f) < 1e-5f &&
+                      std::abs(pv->subs[1].sum[3] - 1.0f) < 1e-5f && std::abs(pv->subs[0].sum[5] - 1.0f) < 1e-5f,
+                  "kept vectors with norm 0.95 / 1.05 are stored at unit length (sum %.6f, %.6f)",
+                  pv ? pv->subs[1].sum[3] : 0.0f, pv ? pv->subs[0].sum[5] : 0.0f);
+            // 크기가 남으면 첫 로컬 관측과의 가중이 0.95:1 이 된다 → 단위 길이면 정확히 1:1(두 방향의 한가운데)
+            v.observe("p-v", mix(3, 4), 5);
+            pv = prof(v, "p-v");
+            CHECK(pv && pv->subs[1].observations == 2 && std::abs(pv->subs[1].sum[3] - 1.70710678f) < 1e-5f,
+                  "the first local observation is weighted 1:1 with the server vector (sum[3] %.6f)",
+                  pv ? pv->subs[1].sum[3] : 0.0f);
             vb.version = 2;
             vb.changes = {ups("p-e", "e", {std::vector<float>(4, 0.5f), std::vector<float>(8, 0.0f)}, vec(6)),
                           ups("p-n", "n", {scaled(vec(7), 2.0f)}, std::vector<float>(8, 0.5f)), ups("p-z", "z", {})};
@@ -989,6 +997,56 @@ namespace {
                       top(c, vec(4)).score > 0.99f && top(c, vec(2)).score < 0.5f && top(c, vec(3)).score < 0.5f,
                   "over the cap: wire elements past max_subs are not taken, then the oldest server copy goes first and the "
                   "local sub stays (subs %zu)", pc ? pc->subs.size() : 0);
+        }
+        {   // 서버 사본 8개 + 로컬 2개 흡수(16 차원): trim 이 두 번 이어져도 오래된 서버 사본 둘만 빠지고 최근 6개·로컬 둘은 남는다
+            auto u16 = [](int i) {
+                std::vector<float> w(16, 0.0f);
+                w[static_cast<std::size_t>(i)] = 1.0f;
+                return w;
+            };
+            InMemoryProfileGallery t;
+            identity::SyncApplyState ts;
+            const auto l1 = t.addUnknown(u16(8), 0), l2 = t.addUnknown(u16(9), 0);   // 재시작 직후처럼 매칭 기록 0
+            SyncBatch tb;
+            tb.camera_id = "cam-1";
+            tb.version = 1;
+            std::vector<std::vector<float>> eight;
+            for (int i = 0; i < 8; ++i) eight.push_back(u16(i));   // 0 = 가장 최근 후보
+            tb.changes = {ups("p-t", "t", eight, {}, {l1, l2})};
+            const auto r1 = identity::applyProfileChanges(t, tb, ts, 16);
+            const auto* pt = prof(t, "p-t");
+            bool newest = true;
+            for (int i = 0; i < 6; ++i) newest = newest && top(t, u16(i)).score > 0.99f;
+            CHECK(pt && pt->subs.size() == 8 && pt->observations == 8 && r1.remaps.size() == 2 && newest &&
+                      top(t, u16(8)).score > 0.99f && top(t, u16(9)).score > 0.99f && top(t, u16(6)).score < 0.5f &&
+                      top(t, u16(7)).score < 0.5f,
+                  "8 server subs + 2 absorbed locals: the 2 oldest server copies go, the 6 newest and both locals stay "
+                  "(subs %zu)", pt ? pt->subs.size() : 0);
+            // 매칭 기록이 있는 로컬 sub(last_matched > 0)는 기록 없는 서버 사본·로컬보다 늦게 빠진다(위치·관측 수와 무관)
+            InMemoryProfileGallery::Params cp;
+            cp.max_subs = 3;
+            InMemoryProfileGallery m(cp);
+            identity::SyncApplyState ms;
+            const auto seen = m.addUnknown(u16(8), 100), cold = m.addUnknown(u16(9), 0);
+            tb.changes = {ups("p-m", "m", {u16(0), u16(1)}, {}, {seen, cold})};
+            identity::applyProfileChanges(m, tb, ms, 16);
+            CHECK(prof(m, "p-m") && prof(m, "p-m")->subs.size() == 3 && top(m, u16(0)).score > 0.99f &&
+                      top(m, u16(8)).score > 0.99f && top(m, u16(9)).score > 0.99f && top(m, u16(1)).score < 0.5f,
+                  "cap 3, 2 server subs + a matched and an unmatched local: the older server copy goes");
+            const auto later = m.addUnknown(u16(10), 200);
+            tb.version = 2;
+            tb.changes = {ups("p-m", "m", {}, {}, {later})};
+            identity::applyProfileChanges(m, tb, ms, 16);
+            CHECK(prof(m, "p-m")->subs.size() == 3 && top(m, u16(0)).score < 0.5f && top(m, u16(8)).score > 0.99f &&
+                      top(m, u16(9)).score > 0.99f && top(m, u16(10)).score > 0.99f,
+                  "next absorb: the last server copy (no match record, in front) goes before the locals");
+            const auto cold2 = m.addUnknown(u16(11), 0);
+            tb.version = 3;
+            tb.changes = {ups("p-m", "m", {}, {}, {cold2})};
+            identity::applyProfileChanges(m, tb, ms, 16);
+            CHECK(prof(m, "p-m")->subs.size() == 3 && top(m, u16(8)).score > 0.99f && top(m, u16(10)).score > 0.99f &&
+                      top(m, u16(11)).score > 0.99f && top(m, u16(9)).score < 0.5f,
+                  "next absorb: the local sub with last_matched 100 outlives an unmatched local that sits behind it");
         }
         {   // graph_ops 는 적용 순서 그대로: Upsert(p ← u) 뒤 Remove(p) = remap, forget / 쌍 Remove(p) 뒤 Upsert(p ← u) = forget, remap
             InMemoryProfileGallery o;

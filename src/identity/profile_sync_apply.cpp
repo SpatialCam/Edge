@@ -17,6 +17,16 @@ namespace edge::identity {
             return sq > 0.81 && sq < 1.21;   // L2 정규화(±10%) — 아니면 서버 값이 이상한 것
         }
 
+        // 단위 길이로 맞춘 사본(isUnit 을 통과한 벡터만 넘긴다 → 제곱합 > 0.81)
+        std::vector<float> unitCopy(const std::vector<float>& v) {
+            double sq = 0.0;
+            for (const float x : v) sq += static_cast<double>(x) * x;
+            const double inv = 1.0 / std::sqrt(sq);
+            std::vector<float> out(v.size());
+            for (std::size_t i = 0; i < v.size(); ++i) out[i] = static_cast<float>(v[i] * inv);
+            return out;
+        }
+
         const InMemoryProfileGallery::Profile* find(const InMemoryProfileGallery& g, const std::string& id) {
             for (const auto& p : g.profiles())
                 if (p.id == id) return &p;
@@ -91,7 +101,7 @@ namespace edge::identity {
                     // 역순으로 넣는다(오래된 후보가 앞): 동률 trim 은 앞에서부터 버린다 → 최근 후보와 뒤에 붙는 로컬 관측이 남는다
                     for (auto it = vecs.rbegin(); it != vecs.rend(); ++it) {
                         InMemoryProfileGallery::Sub sub;
-                        sub.sum = **it;
+                        sub.sum = unitCopy(**it);   // norm 0.9–1.1 로 온 값의 크기가 첫 누적의 가중에 남지 않게
                         sub.observations = 1;
                         p.subs.push_back(std::move(sub));
                     }
