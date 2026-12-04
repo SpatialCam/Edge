@@ -157,6 +157,17 @@ int main(int argc, char** argv) {
         check(rawLindex(raw, prefix + ":deadletter", -1) == "stripped" && rawLlen(raw, prefix + ":deadletter") == 2,
               "replacement: dead-letter holds the replacement bytes (cap still applies)");
         check(s.deadLetteredCount() == 4, "dead-lettered = 4");
+        // 실제 모양: 원본 110 KB·사본 20 KB, 둘 다 NUL 이 섞인 binary(합성 bytes). 사본이 한 바이트도 안 바뀌고 들어가야 한다
+        std::string big(110 * 1024, '\0'), small(20 * 1024, '\0');
+        for (std::size_t i = 0; i < big.size(); ++i) big[i] = static_cast<char>((i * 31 + 7) & 0xff);
+        for (std::size_t i = 0; i < small.size(); ++i) small[i] = static_cast<char>((i * 17 + 3) & 0xff);
+        s.append(big);
+        s.append(rec(7));
+        check(s.deadLetterOldest(big, small) == StoreStatus::Ok && s.peekOldest().record == rec(7) && s.pendingCount() == 1,
+              "replacement (binary 110 KB -> 20 KB): head removed, next record is the head");
+        check(rawLindex(raw, prefix + ":deadletter", -1) == small && rawLindex(raw, prefix + ":deadletter", 0) == "stripped" &&
+                  rawLlen(raw, prefix + ":deadletter") == 2,
+              "replacement (binary): dead-letter holds the 20 KB copy byte for byte, the original is not in Redis");
     }
     rawDel(raw, prefix);
 
