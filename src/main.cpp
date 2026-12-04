@@ -762,6 +762,7 @@ int main() {
     // scene_memo: 매퍼(encode)가 방금 만든 UnknownDetected 장면 JPEG — 같은 이벤트의 수용 훅이 대표 이미지로 다시 쓴다
     // (transmit::SceneJpegMemo: 인코더가 clear → store, 훅이 takeFor. 둘 다 전송 워커 스레드).
     transmit::SceneJpegMemo scene_memo;
+    bool clip_track_warned = false;
     auto on_event_accepted = [&](const graph::Event& ev, const transmit::EventStamp& st) {
         // 클립 대상이 아니어도 먼저 꺼내 비운다 — 이미지 bytes 를 이벤트 한 건보다 오래 들고 있지 않는다.
         std::string scene_jpeg = scene_memo.takeFor(ev.keyframe);
@@ -772,6 +773,13 @@ int main() {
         req.judged_ts_ns = ev.judgedNs();   // 클립 = [발생 − PRE, 판정 + POST]
         req.event_wall_ms = st.wall_time_unix_ms;
         req.track_id = ev.track_id;   // 병합: 다른 트랙끼리는 사진(keyframe)이 한쪽에만 있을 때만 합친다
+        // 그래프가 내는 클립 대상 이벤트는 항상 트래커 id(≥ 0)를 갖는다. 음수면 "다른 트랙은 따로" 규칙이 조용히
+        // 꺼진다(ClipRecorder 는 모르는 트랙을 같은 트랙처럼 다룬다) → 그런 이벤트 경로가 생기면 드러나게 1 회 알린다.
+        if (ev.track_id < 0 && !clip_track_warned) {   // 전송 워커 스레드에서만 읽고 쓴다
+            clip_track_warned = true;
+            spdlog::warn("clip: event {} (type {}) has no track id ({}) -> the different-track merge rule cannot apply "
+                         "to it (reported once)", st.event_id, static_cast<int>(ev.type), ev.track_id);
+        }
         // UnknownDetected: 대표 이미지와 장면이 같은 축소본이다 → 방금 매퍼가 만든 scene JPEG 을 다시 쓴다(인코딩 1회).
         // 같은 버퍼가 아니거나 장면 JPEG 이 없으면(장면 인코딩 실패·outbox 밀림으로 뺌·다른 종류 이벤트) 직접 인코딩한다.
         if (!scene_jpeg.empty())

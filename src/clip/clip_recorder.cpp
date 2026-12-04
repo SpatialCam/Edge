@@ -90,6 +90,11 @@ namespace edge::clip {
                     if (diff(s.judged_ns, judged) > p_.merge_tol_ns) return false;
                     // S3: 다른 트랙(둘 다 앎)이고 둘 다 keyframe 이 있으면 합치지 않는다 — 합치면 extra 가 되는 쪽의
                     // 사진(다른 사람)이 버려진다. 한쪽만 있으면 아래에서 있는 쪽이 대표가 된다.
+                    // track_id < 0(모름)이면 이 규칙을 건너뛴다(옛 규칙 = 합침). 실제 요청에는 생기지 않는다:
+                    // 클립 대상 이벤트(Fall·Loitering·Transit·UnknownDetected)는 모두 Event::fall/loitering/transit/
+                    // unknown 팩토리로 만들고, 넘기는 id 는 트래커 id(ObjectTracker::next_id_, 0 부터 증가)이거나 그 id 를
+                    // 키로 쓰는 state_/pending_unknown_ 의 키다(12-04 호출처 전수 확인). −1 은 ClipRequest 를 직접 만드는
+                    // 코드(자가 검증, 앞으로 생길 다른 호출처)를 위한 값이고, main 은 그런 요청이 오면 1 회 warn 한다.
                     if (req.track_id >= 0 && s.clip.req.track_id >= 0 && req.track_id != s.clip.req.track_id &&
                         !req.keyframe_jpeg.empty() && !s.clip.req.keyframe_jpeg.empty()) {
                         spdlog::debug("clip: {} (trk {}) not merged into {} (trk {}): different tracks, both have a keyframe",
