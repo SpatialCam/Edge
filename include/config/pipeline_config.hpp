@@ -51,7 +51,7 @@ struct PipelineConfig
         std::optional<float> post_sec;           //               이벤트 후
         std::optional<float> pre_loiter_sec;     // CLIP_PRE_LOITER_SEC: Loitering STARTED 클립만의 PRE (기본 3 s, main)
         std::optional<bool>  merge;              // CLIP_MERGE: 같은 창 클립 요청 병합 (기본 꺼짐 — 서버 연결 표 뒤에 켬)
-        std::optional<int>   merge_tol_ms;       // CLIP_MERGE_TOL_MS: 창 시작·끝 허용 차
+        std::optional<int>   merge_tol_ms;       // CLIP_MERGE_TOL_MS: 판정 시각 허용 차(= 병합 대기, 기본 2500)
         std::optional<float> spool_max_gb;       // ClipSpool: pending 합 상한
         std::optional<float> spool_min_free_gb;  //            파일시스템 여유 하한
         std::optional<int>   dead_max;           //            dead-letter 개수 상한

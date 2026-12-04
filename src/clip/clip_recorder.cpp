@@ -11,6 +11,8 @@ namespace edge::clip {
         : p_(p), sink_(std::move(sink)), ring_(p.ring) {}
 
     void ClipRecorder::complete(Session& s, bool truncated, std::vector<RawClip>& out) {
+        // 병합 대기(끝 + tol) 동안 받은 패킷은 끝 뒤로 잘라낸다 — 클립 = [시작, 끝]
+        while (s.clip.packets.size() > 1 && s.clip.packets.back()->pts_steady_ns > s.until_ns) s.clip.packets.pop_back();
         s.clip.truncated = s.clip.truncated || truncated;
         ++st_.completed;
         if (s.clip.truncated) ++st_.truncated;
@@ -30,8 +32,9 @@ namespace edge::clip {
         {
             std::lock_guard<std::mutex> lk(m_);
             ring_.push(sp);
+            const std::uint64_t hold = p_.merge ? p_.merge_tol_ns : 0;   // 병합 대기
             for (auto it = open_.begin(); it != open_.end();) {
-                if (sp->pts_steady_ns <= it->until_ns) {
+                if (sp->pts_steady_ns <= it->until_ns + hold) {
                     it->clip.packets.push_back(sp);
                     ++it;
                 } else {
@@ -52,21 +55,47 @@ namespace edge::clip {
             ++st_.requested;
             const std::uint64_t pre = req.pre_ns ? *req.pre_ns : p_.pre_ns;
             const std::uint64_t target = req.event_ts_ns > pre ? req.event_ts_ns - pre : 0;
-            const std::uint64_t until = std::max(req.event_ts_ns, req.judged_ts_ns) + p_.post_ns;
-            if (p_.merge && ring_.newest_ns() <= until) {
+            const std::uint64_t judged = std::max(req.event_ts_ns, req.judged_ts_ns);
+            const std::uint64_t until = judged + p_.post_ns;
+            const std::uint64_t hold = p_.merge ? p_.merge_tol_ns : 0;
+            if (p_.merge && ring_.newest_ns() <= until + hold) {
                 auto diff = [](std::uint64_t a, std::uint64_t b) { return a > b ? a - b : b - a; };
                 for (auto& s : open_) {
                     if (s.clip.extra_event_ids.size() >= p_.merge_max_extra) continue;
-                    if (diff(s.target_ns, target) > p_.merge_tol_ns || diff(s.base_until_ns, until) > p_.merge_tol_ns)
-                        continue;
-                    spdlog::debug("clip: {} merged into {} (start diff {:.2f}s, end diff {:.2f}s)", req.event_id,
-                                  s.clip.req.event_id, diff(s.target_ns, target) / 1e9,
-                                  diff(s.base_until_ns, until) / 1e9);
+                    if (diff(s.judged_ns, judged) > p_.merge_tol_ns) continue;
+                    if (req.event_id == s.clip.req.event_id ||
+                        std::find(s.clip.extra_event_ids.begin(), s.clip.extra_event_ids.end(), req.event_id) !=
+                            s.clip.extra_event_ids.end()) {
+                        ++st_.merged;   // 같은 id 재요청: 이미 이 클립에 있음
+                        return true;
+                    }
+                    // 합집합 시작: 더 이른 시작이면 링에서 세션 첫 패킷 앞까지 덧붙인다(키프레임부터 연속)
+                    if (target < s.target_ns && !s.clip.packets.empty()) {
+                        const std::uint64_t first = s.clip.packets.front()->pts_steady_ns;
+                        ClipRing::Slice sl = ring_.from(target);
+                        std::vector<PacketPtr> head;
+                        for (auto& pk : sl.packets) {
+                            if (pk->pts_steady_ns >= first) break;
+                            head.push_back(pk);
+                        }
+                        if (!head.empty()) s.clip.packets.insert(s.clip.packets.begin(), head.begin(), head.end());
+                        s.target_ns = target;
+                    }
+                    spdlog::debug("clip: {} merged into {} (judged diff {:.2f}s, start {:+.2f}s, end {:+.2f}s)",
+                                  req.event_id, s.clip.req.event_id, diff(s.judged_ns, judged) / 1e9,
+                                  (static_cast<double>(target) - static_cast<double>(s.target_ns)) / 1e9,
+                                  (static_cast<double>(until) - static_cast<double>(s.until_ns)) / 1e9);
                     s.until_ns = std::max(s.until_ns, until);
-                    if (req.event_id != s.clip.req.event_id &&
-                        std::find(s.clip.extra_event_ids.begin(), s.clip.extra_event_ids.end(), req.event_id) ==
-                            s.clip.extra_event_ids.end())
-                        s.clip.extra_event_ids.push_back(req.event_id);
+                    // 대표: keyframe 있는 쪽 > priority 큰 쪽 > 먼저 연 쪽
+                    const auto rank = [](const ClipRequest& r) {
+                        return std::make_pair(r.keyframe_jpeg.empty() ? 0 : 1, r.priority);
+                    };
+                    if (rank(req) > rank(s.clip.req)) {
+                        spdlog::debug("clip: {} becomes the primary of {}'s clip (keyframe/priority)", req.event_id,
+                                      s.clip.req.event_id);
+                        std::swap(s.clip.req, req);
+                    }
+                    s.clip.extra_event_ids.push_back(req.event_id);
                     ++st_.merged;
                     return true;
                 }
@@ -87,9 +116,11 @@ namespace edge::clip {
             s.until_ns = until;
             s.base_until_ns = until;
             s.target_ns = target;
+            s.judged_ns = judged;
             // 이벤트가 늦게 도착해(트랙 소멸 ENDED 는 max_missed_sec 만큼 늦음) 링이 이미 POST 를 넘었으면
             // until 이후 패킷을 잘라내고 즉시 마감 — 다음 패킷을 기다릴 필요가 없다.
-            const bool already_past = ring_.newest_ns() > s.until_ns;
+            // 병합을 켜면 끝 + tol 까지는 열어 둔다(늦게 온 다른 요청이 붙을 수 있게, 마감 때 끝 뒤를 잘라냄)
+            const bool already_past = ring_.newest_ns() > s.until_ns + hold;
             if (already_past) {
                 while (!sl.packets.empty() && sl.packets.back()->pts_steady_ns > s.until_ns)
                     sl.packets.pop_back();
@@ -122,7 +153,7 @@ namespace edge::clip {
         {
             std::lock_guard<std::mutex> lk(m_);
             for (auto it = open_.begin(); it != open_.end();) {
-                if (now_steady_ns > it->until_ns + p_.stall_timeout_ns) {
+                if (now_steady_ns > it->until_ns + (p_.merge ? p_.merge_tol_ns : 0) + p_.stall_timeout_ns) {
                     spdlog::warn("clip: {} stalled (no packets past event+POST) -> closing with {} packets",
                                  it->clip.req.event_id, it->clip.packets.size());
                     complete(*it, true, done);

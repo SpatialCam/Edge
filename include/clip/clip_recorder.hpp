@@ -24,6 +24,9 @@ namespace edge::clip {
         // (CLIP_PRE_LOITER_SEC, post-freeze V5: 8 s 면 클립 앞 약 8.5 s 가 오는 장면이라 체류 클립이 이동으로 보였다).
         // 링 window 는 호출자가 이 값까지 덮게 잡는다(main: max(PRE, 종류별 PRE)).
         std::optional<std::uint64_t> pre_ns;
+        // 병합(Params.merge) 때 대표 고르기: keyframe 이 있는 쪽 > priority 큰 쪽 > 먼저 연 쪽.
+        // main: Fall 3, Loitering STARTED 2, Transit 1, 그 밖 0 (post-freeze V5 D).
+        int priority = 0;
     };
 
     // 완성된 세션 — 아직 mux 전(패킷 목록). mux/저장은 받는 쪽(별도 워커)에서.
@@ -76,15 +79,21 @@ namespace edge::clip {
             // 이벤트 + POST 를 지나고도 이 시간 동안 패킷이 안 오면(입력 끊김/EOS) 있는 만큼 마감.
             std::uint64_t stall_timeout_ns = 3'000'000'000ULL;
             // 클립 병합(post-freeze D, 사용자 결정 12-03 — 기본 꺼짐: 서버가 ClipHeader.extra_event_ids 를 연결한 뒤 켠다).
-            // 새 요청의 창 [발생 − PRE, 판정 + POST] 이 열린 세션의 창과 시작·끝 모두 merge_tol_ns 안이면 새 세션을 열지
-            // 않고 그 세션에 이벤트만 더한다(같은 순간 이벤트의 중복 클립 제거). 끝은 늦은 쪽으로 늘린다 — 비교는
-            // 대표 요청의 원래 창 기준이라 몇 건이 합쳐져도 세션은 최대 tol 만큼만 길어진다(②-A 가 병합을 기각한 "언제
-            // 닫나" 문제를 tol 로 묶음). 합쳐진 이벤트는 자기 keyframe_jpeg 를 보내지 않는다(대표 것만). 클립의 운명
-            // (재시도·dead-letter·축출)은 대표 event_id 에 묶인다 — 대표 클립을 잃으면 합쳐진 이벤트도 함께 잃는다.
-            // 시작은 바꾸지 않는다(이미 링에서 가져감): 합쳐진 이벤트는 PRE 가 최대 tol 짧을 수 있다.
-            // 이미 마감된 클립·늦게 와서 바로 마감되는 요청(already_past)은 합치지 않는다.
+            // 판정 시각(max(발생, 판정))이 열린 세션의 첫 요청과 merge_tol_ns 안이면 새 세션을 열지 않고 그 세션에 이벤트를
+            // 더한다(post-freeze V5 D — 예전엔 창 시작·끝 둘 다 tol 안). 판정 시각으로 보는 이유: 종류별 PRE(C, STARTED 3 s)
+            // 때문에 같은 도착의 Transit SETTLED(PRE 8 s)와 STARTED 는 창 시작이 5 s 다르다 — 창으로 비교하면 정작 합칠 쌍을
+            // 놓친다. 판정 차: SETTLED+STARTED 2.0 s(settle 1 s vs dwell 3 s), 두 사람이 잇달아 나감 1.6–1.7 s(12/3 4번).
+            // 합친 창 = 합집합: 시작은 더 이른 쪽(링에서 앞부분을 덧붙임), 끝은 늦은 쪽. 비교 기준은 첫 요청의 판정이라
+            // 연쇄로 몇 건이 붙어도 끝은 첫 요청 끝 + tol 을 넘지 않는다.
+            // 세션은 끝 + tol 까지 열어 둔다(그 사이 들어온 패킷은 마감 때 끝 뒤로 잘라냄): 늦게 오는 요청(트랙 소멸로
+            // 닫히는 Transit EXITED_FRAME 은 마지막 관측 ≈ +2 s 뒤 요청 = 자기 끝 무렵)도 합칠 수 있게. 대가: 병합을 켜면
+            // 클립 마감(= 업로드 시작)이 tol 만큼 늦고, 연장되면 최대 2 × tol.
+            // 대표(ClipHeader.event_id·keyframe_jpeg)는 keyframe 있는 쪽 > priority > 먼저 연 쪽 — 나머지는 extra_event_ids.
+            // 합쳐진 이벤트는 자기 keyframe_jpeg 를 보내지 않는다(대표 것만). 클립의 운명(재시도·dead-letter·축출)은 대표
+            // event_id 에 묶인다 — 대표 클립을 잃으면 합쳐진 이벤트도 함께 잃는다. 이미 마감된 클립·끝 + tol 도 지나 바로
+            // 마감되는 요청(already_past)은 합치지 않는다.
             bool merge = false;
-            std::uint64_t merge_tol_ns = 1'000'000'000ULL;
+            std::uint64_t merge_tol_ns = 2'500'000'000ULL;
             std::size_t merge_max_extra = 7;   // 클립 하나에 더 붙는 이벤트 상한(헤더 크기·서버 연결 수 제한)
         };
         using Sink = std::function<void(RawClip&&)>;
@@ -118,8 +127,8 @@ namespace edge::clip {
             RawClip clip;
             std::uint64_t until_ns = 0;     // event + POST
             std::uint64_t target_ns = 0;    // 요청한 시작(발생 − PRE) — 병합 비교 기준(실제 시작은 그 전 키프레임)
-            std::uint64_t base_until_ns = 0;  // 대표 요청의 끝 — 병합 비교 기준(늘어난 until_ns 와 비교하지 않음
-                                              // → 연쇄 병합으로 tol 이상 늘어나지 않음)
+            std::uint64_t base_until_ns = 0;  // 첫 요청의 끝
+            std::uint64_t judged_ns = 0;      // 첫 요청의 판정 시각 — 병합 비교 기준(연쇄 병합으로 tol 이상 늘어나지 않음)
         };
         void complete(Session& s, bool truncated, std::vector<RawClip>& out);
         void emit(std::vector<RawClip>& out);

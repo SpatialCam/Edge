@@ -787,9 +787,12 @@ int main() {
         req.judged_ts_ns = ev.judgedNs();   // 클립 = [발생 − PRE, 판정 + POST]
         req.event_wall_ms = st.wall_time_unix_ms;
         req.keyframe_jpeg = toJpeg(ev.keyframe);
-        if (ev.type == graph::EventType::Loitering &&
-            std::get<graph::LoiteringData>(ev.payload).phase == graph::LoiterPhase::Started)
-            req.pre_ns = clip_pre_loiter_ns;
+        const bool loiter_started = ev.type == graph::EventType::Loitering &&
+                                    std::get<graph::LoiteringData>(ev.payload).phase == graph::LoiterPhase::Started;
+        if (loiter_started) req.pre_ns = clip_pre_loiter_ns;
+        // 병합 때 대표 고르기(keyframe 있는 쪽이 먼저): 넘어짐 > 체류 시작 > 이동 > 그 밖
+        req.priority = ev.type == graph::EventType::Fall ? 3 : loiter_started ? 2
+                     : ev.type == graph::EventType::Transit ? 1 : 0;
         clip_recorder->request(std::move(req));
     };
 
