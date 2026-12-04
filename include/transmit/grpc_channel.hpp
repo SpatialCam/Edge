@@ -22,10 +22,13 @@ namespace edge::transmit {
      * 운영은 서버 앞 nginx 가 TLS 를 종료한다. tls=false 는 로컬 목 서버/노트북 서버 전용 평문.
      * 기기 인증은 채널이 아니라 호출마다 metadata 로 붙인다(applyDeviceAuth) — 평문 개발 모드에서도
      * 같은 metadata 가 나가 서버 interceptor 를 시험할 수 있고, 비밀번호가 저장 레코드에 섞이지 않는다.
+     *
+     * max_receive_bytes: 응답 1건의 수신 상한. 0 = gRPC 기본(4 MiB) — 이벤트·클립은 응답이 Ack 뿐이라 그대로 둔다.
+     * 프로필 동기화만 올린다(응답에 임베딩이 실린다). 채널 args 가 달라지므로 그 채널은 하위 연결을 따로 쓴다.
      */
     std::shared_ptr<grpc::Channel> makeEdgeChannel(const std::string& server_address,
                                                    std::chrono::milliseconds reconnect_backoff_max,
-                                                   const ChannelSecurity& security);
+                                                   const ChannelSecurity& security, int max_receive_bytes = 0);
 
     /**
      * 기기 인증 metadata 를 호출에 붙인다 (x-camera-id, x-device-secret). credential 이 꺼져 있으면 아무것도 안 함.

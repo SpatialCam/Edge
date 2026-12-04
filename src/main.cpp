@@ -1374,9 +1374,10 @@ int main() {
         profile_sync->stop();
         apply_profile_sync();
         const auto ps = profile_sync->stats();
-        spdlog::info("profile sync summary: fetches={} ok={} transient={} unauth={} unimplemented={} errors={} pages={} "
-                     "version={}", ps.fetches, ps.ok, ps.transient, ps.unauth, ps.unimplemented, ps.errors,
-                     ps.pages_queued, profile_sync->sinceVersion());
+        spdlog::info("profile sync summary: fetches={} ok={} transient={} (resource_exhausted={}) unauth={} "
+                     "unimplemented={} errors={} pages={} version={}", ps.fetches, ps.ok, ps.transient,
+                     ps.resource_exhausted, ps.unauth, ps.unimplemented, ps.errors, ps.pages_queued,
+                     profile_sync->sinceVersion());
     }
     {
         // F1·F2 효과 (파편화 비교용). orchestrator 가 멈춘 뒤라 graph 를 만지는 스레드가 없다.

@@ -73,6 +73,8 @@ namespace edge::transmit {
         auto backoff = p_.backoff_min;
         bool warned_unimpl = false, warned_unauth = false;
         int warned_status = -1;
+        bool warned_resource = false;
+        std::chrono::steady_clock::time_point resource_warned_at{};
         bool in_reset_seq = false;
         while (true) {
             std::chrono::milliseconds next = p_.period;
@@ -103,6 +105,7 @@ namespace edge::transmit {
                         backoff = p_.backoff_min;
                         warned_unauth = false;
                         warned_status = -1;
+                        warned_resource = false;
                         if (warned_unimpl) {
                             spdlog::info("profile sync: server answers now");
                             warned_unimpl = false;
@@ -133,6 +136,17 @@ namespace edge::transmit {
                         ++st_.transient;
                         next = backoff;
                         backoff = std::min(p_.backoff_max, backoff * 2);
+                        if (pg.status == kResource) {
+                            ++st_.resource_exhausted;
+                            const auto now = std::chrono::steady_clock::now();
+                            if (!warned_resource || now - resource_warned_at >= p_.resource_warn_every) {
+                                spdlog::warn("profile sync: RESOURCE_EXHAUSTED ({}) at version {} (seen {} time(s)) -> retrying; "
+                                             "if it never clears, the response is over the receive limit and profile "
+                                             "changes are not applied", pg.message, asked, st_.resource_exhausted);
+                                warned_resource = true;
+                                resource_warned_at = now;
+                            }
+                        }
                         spdlog::debug("profile sync: transient {} ({}) -> retry in {} ms", pg.status, pg.message,
                                       next.count());
                     } else if (pg.status == kUnauth) {

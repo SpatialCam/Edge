@@ -19,7 +19,8 @@ namespace edge::transmit {
         grpc::ClientContext* active = nullptr;   // m 아래
         bool cancelled = false;
         explicit Impl(Params p) : params(std::move(p)) {
-            channel = makeEdgeChannel(params.server_address, params.reconnect_backoff_max, params.security);
+            channel = makeEdgeChannel(params.server_address, params.reconnect_backoff_max, params.security,
+                                      params.max_receive_bytes);
             stub = pb::ProfileSyncService::NewStub(channel);
         }
     };

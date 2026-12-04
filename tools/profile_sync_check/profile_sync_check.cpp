@@ -5,11 +5,13 @@
 //   d) UNIMPLEMENTED → 느린 주기, UNAUTHENTICATED → 자격 증명 주기
 //   e) stop 이 대기 중에도 곧바로 끝남
 //   f) drain → applyProfileChanges 로 갤러리에 반영(통합)
+//   h) RESOURCE_EXHAUSTED: 일시 장애로 재시도하되 warn 을 남긴다(연속 실패의 첫 1회, OK 뒤 다시 1회)
 //   g) 다시 만들기 쌍(Remove + sub_embeddings 가 실린 Upsert)이 한 페이지로 와서 적용됨
 #include "transmit/profile_sync_agent.hpp"
 #include "identity/in_memory_profile_gallery.hpp"
 
 #include <spdlog/spdlog.h>
+#include <spdlog/sinks/ostream_sink.h>
 
 #include <atomic>
 #include <chrono>
@@ -17,6 +19,7 @@
 #include <cstdio>
 #include <deque>
 #include <mutex>
+#include <sstream>
 #include <thread>
 
 using namespace edge;
@@ -291,6 +294,43 @@ int main() {
                   r.bad_vectors == 1 && g.syncVersion() == 6 && !gone.empty() && gone[0].score < 0.5f,
               "rebuild applied: p-dad has 2 subs, the removed candidate no longer matches, version 6 (subs %zu, bad %d)",
               subs(g, "p-dad"), r.bad_vectors);
+    }
+    std::printf("[h] RESOURCE_EXHAUSTED -> transient retry + rate-limited warn\n");
+    {
+        std::ostringstream log;
+        auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(log);
+        auto prev = spdlog::default_logger();
+        auto lg = std::make_shared<spdlog::logger>("psc", sink);
+        lg->set_level(spdlog::level::warn);
+        lg->flush_on(spdlog::level::warn);
+        spdlog::set_default_logger(lg);
+        auto count = [&log] {
+            const std::string s = log.str();
+            int n = 0;
+            const char* key = "RESOURCE_EXHAUSTED";
+            for (std::size_t at = s.find(key); at != std::string::npos; at = s.find(key, at + 1)) ++n;
+            return n;
+        };
+        auto src = std::make_unique<FakeSource>();
+        auto* s = src.get();
+        s->script = {err(8), err(8), err(8), ok(2, 1, false), err(8), err(14)};
+        transmit::ProfileSyncAgent a(fast(1), std::move(src));
+        a.start();
+        CHECK(waitUntil([&] { return a.sinceVersion() == 2; }, 3000ms), "the fetch succeeds after 3 RESOURCE_EXHAUSTED");
+        const int first = count();
+        {
+            std::lock_guard<std::mutex> lk(s->m);
+            CHECK(s->at.size() >= 4 && ms(s->at[0], s->at[1]) >= 35 && ms(s->at[1], s->at[2]) >= 75,
+                  "RESOURCE_EXHAUSTED backs off like other transient failures");
+        }
+        CHECK(waitUntil([&] { return a.stats().transient >= 5; }, 3000ms), "2 more failures after the OK");
+        a.stop();
+        const auto stt = a.stats();
+        spdlog::set_default_logger(prev);
+        CHECK(stt.resource_exhausted == 4 && stt.transient >= 5, "stats resource_exhausted %lld (transient %lld)",
+              stt.resource_exhausted, stt.transient);
+        CHECK(first == 1 && count() == 2, "one warn per streak: 1 for the first three, 1 more after the OK (%d, %d)", first,
+              count());
     }
     std::printf("\nprofile_sync_check: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -41,6 +41,8 @@ namespace edge::transmit {
      *   (갤러리 thread-safe 아님). since 는 페이지를 넣는 즉시 다음 값으로 — 적용·저장 전에 죽으면 파일의 옛 version 으로
      *   다시 받는다(적용은 멱등, proto 계약).
      * - 실패 분류: UNAVAILABLE·DEADLINE_EXCEEDED·RESOURCE_EXHAUSTED = 일시(backoff 1 s → 최대 60 s),
+     *   RESOURCE_EXHAUSTED 는 warn 도 남긴다(연속 실패의 첫 1회 + resource_warn_every 마다): 서버 과부하일 수도 있지만
+     *   응답이 수신 상한(8 MiB)을 넘은 것이면 같은 요청이 계속 실패해 동기화가 멈춘다 — 조용히 넘기지 않는다.
      *   UNAUTHENTICATED = 자격 증명(60 s), UNIMPLEMENTED = 서버 미구현(300 s, 첫 1회만 warn — 보관 중 프로필로 계속 동작),
      *   그 외 = 60 s warn.
      * - 시작 since = 갤러리에 저장된 version. 저장된 camera 가 지금 camera 와 다르면 0(다른 카메라의 갤러리 파일).
@@ -58,9 +60,11 @@ namespace edge::transmit {
             std::chrono::milliseconds unauth_retry{60000}, unimplemented_retry{300000}, error_retry{60000};
             int max_changes = 0;      // 0 = 서버 기본
             int max_pages = 20;       // 한 사이클 페이지 상한(무한 루프 방지)
+            std::chrono::milliseconds resource_warn_every{300000};   // RESOURCE_EXHAUSTED 가 이어질 때 warn 간격
         };
         struct Stats {
             long long fetches = 0, ok = 0, transient = 0, unauth = 0, unimplemented = 0, errors = 0, pages_queued = 0;
+            long long resource_exhausted = 0;   // transient 중 RESOURCE_EXHAUSTED (응답이 수신 상한을 넘었을 수 있다)
         };
 
         ProfileSyncAgent(Params p, std::unique_ptr<IProfileChangesSource> source);
