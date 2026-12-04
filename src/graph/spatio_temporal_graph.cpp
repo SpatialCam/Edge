@@ -267,11 +267,23 @@ namespace edge::graph {
         else
             spdlog::info("graph: scene present ON (max={}, min_hits={})",
                          scene_max_objects_, scene_min_hits_);
-        if (occlusion_cover_min_ > 0.0f)
+        if (occlusion_cover_min_ > 0.0f) {
             spdlog::info("graph: occlusion carry-over ON — a person track lost with an open Loitering episode while "
                          ">= {:.2f} of its last box was covered by another person holds the ENDED for the merge window "
-                         "({:.1f}s); a new person track settling at the episode's place continues it",
+                         "({:.1f}s); a new person track settling at the episode's place continues it if the occluder is "
+                         "accounted for (seen after the new track appeared, or left by the left/right edge) or the new "
+                         "track is re-identified as the episode's profile",
                          occlusion_cover_min_, loiter_merge_ns_ / 1e9);
+            // 설정 sanity — 동작은 시키되 드러낸다 (Params::occlusion_cover_min 의 알려진 한계)
+            if (params.tracker.max_missed_sec >= params.loiter_merge_sec)
+                spdlog::warn("graph: TRACKER_MAX_MISSED_SEC({}) >= GRAPH_LOITER_MERGE_SEC({}) -> occlusion carry-over never "
+                             "holds: the merge window is over when the lost track is removed",
+                             params.tracker.max_missed_sec, params.loiter_merge_sec);
+            else if (params.tracker.max_missed_sec >= params.loiter_dwell_sec)
+                spdlog::warn("graph: TRACKER_MAX_MISSED_SEC({}) >= GRAPH_LOITER_DWELL_SEC({}) -> occlusion carry-over can "
+                             "miss: the new track may send its own STARTED before the lost track is removed",
+                             params.tracker.max_missed_sec, params.loiter_dwell_sec);
+        }
         else
             spdlog::info("graph: occlusion carry-over OFF ({}) — a lost track's Loitering episode ends at the loss",
                          params.occlusion_cover_min > 0.0f ? "loiter_merge_sec=0" : "occlusion_cover_min=0");
@@ -375,16 +387,17 @@ namespace edge::graph {
         pending_unknown_.clear();
         // A 보류 Ended: 트랙은 관측 단절 전에 이미 소멸했다 → observation_cut 아님(F2 보류와 같음). 더 기다릴 수 없어 지금 낸다.
         for (auto& h : occluded_) {
-            refreshCompanionIdentity(h.pend.ended.present);
+            refreshCompanionIdentity(h.pend.ended);
             out.push_back(std::move(h.pend.ended));
-            ++settle_stats_.ended_lost;
+            ++settle_stats_.occlusion_cut;
         }
         occluded_.clear();
+        fresh_unknown_.clear();
         for (auto& kv : state_) {
             SettleState& ss = kv.second.settle;
             // F2 보류 Ended: 떠남은 실제로 확정됐던 것 → observation_cut 아님. 재정착을 더 기다릴 수 없어 지금 낸다.
             if (ss.pending) {
-                refreshCompanionIdentity(ss.pending->ended.present);
+                refreshCompanionIdentity(ss.pending->ended);
                 out.push_back(std::move(ss.pending->ended));
                 ss.pending.reset();
                 ++settle_stats_.ended_lost;
@@ -395,7 +408,6 @@ namespace edge::graph {
                 std::get<LoiteringData>(e->payload).observation_cut = true;
                 e->profile_id = ss.profile_id;
                 e->profile_known = ss.profile_known;
-                applyCarriedIdentity(*e, ss);
                 e->present = companions(ss.last_scene, kv.first);  // 마지막 관측 시점 (프레임 없음)
                 out.push_back(std::move(*e));
             }
@@ -631,6 +643,7 @@ namespace edge::graph {
         }
         tracker_.markResolved(track_id, TrackState::ResolvedUnknown, pid);
         ++reid_stats_.new_unknown;
+        fresh_unknown_[track_id] = pid;   // 이 트랙을 위해 만든 프로필 — 가림 이어받기의 Re-ID 증거가 아니다
 
         UnknownData d;
         d.profile_id = pid;
@@ -714,13 +727,14 @@ namespace edge::graph {
                 for (auto& o : ss.pending->ended.present)
                     rewriteId(o.profile_id, o.profile_known, old_id, new_id, known);
             }
-            if (ss.carried) rewriteId(ss.carried->profile_id, ss.carried->profile_known, old_id, new_id, known);
             rewriteScene(ss.last_scene, old_id, new_id, known);
             rewriteScene(ss.inside_scene, old_id, new_id, known);
         }
-        for (auto& h : occluded_) {   // A 보류 Ended 도 F2 보류와 같게
+        for (auto& h : occluded_) {   // A 보류 Ended 도 F2 보류와 같게. 가린 트랙의 정체성(Re-ID 증거 비교용)도 따라간다
             rewriteId(h.pend.ended.profile_id, h.pend.ended.profile_known, old_id, new_id, known);
             for (auto& o : h.pend.ended.present) rewriteId(o.profile_id, o.profile_known, old_id, new_id, known);
+            for (auto& o : h.occluders)
+                if (o.profile_id == old_id) o.profile_id = new_id;
         }
         for (auto& kv : pending_unknown_)
             if (kv.second.current_id == old_id) kv.second.current_id = new_id;   // 이벤트의 로컬 id 는 그대로
@@ -743,13 +757,14 @@ namespace edge::graph {
                 rewriteId(ss.pending->ended.profile_id, ss.pending->ended.profile_known, id, std::string(), false);
                 for (auto& o : ss.pending->ended.present) rewriteId(o.profile_id, o.profile_known, id, std::string(), false);
             }
-            if (ss.carried) rewriteId(ss.carried->profile_id, ss.carried->profile_known, id, std::string(), false);
             rewriteScene(ss.last_scene, id, std::string(), false);
             rewriteScene(ss.inside_scene, id, std::string(), false);
         }
         for (auto& h : occluded_) {
             rewriteId(h.pend.ended.profile_id, h.pend.ended.profile_known, id, std::string(), false);
             for (auto& o : h.pend.ended.present) rewriteId(o.profile_id, o.profile_known, id, std::string(), false);
+            for (auto& o : h.occluders)
+                if (o.profile_id == id) o.profile_id.clear();
         }
         std::size_t dropped = 0;
         for (auto it = pending_unknown_.begin(); it != pending_unknown_.end();) {
@@ -950,15 +965,17 @@ namespace edge::graph {
         return out;
     }
 
-    void SpatioTemporalGraph::refreshCompanionIdentity(std::vector<SceneObject>& present) const {
+    void SpatioTemporalGraph::refreshCompanionIdentity(Event& ended) const {
         const auto& tracks = tracker_.tracks();
-        for (auto& o : present) {
+        for (auto& o : ended.present) {
             // 스냅샷의 클래스가 Re-ID 비대상이면 그대로 (사람 프로필을 개 박스에 붙이지 않는다 — exportedIdentity 와 같은 규칙)
             if (reid_policy_.classes.count(o.class_id) == 0) continue;
             const auto it = tracks.find(o.track_id);
             if (it == tracks.end()) continue;                     // 트랙 소멸 → 스냅샷 값 유지
             ExportedIdentity now = exportedIdentity(it->second);
             if (now.profile_id.empty()) continue;                 // 아직 미해석(또는 지금 비대상 클래스) → 스냅샷 값 유지
+            // 주체와 같은 프로필: 주체 트랙이 사라진 뒤 그 이름으로 해석된 것 — 스냅샷에서 함께 보였으니 같은 사람이 아니다
+            if (now.profile_id == ended.profile_id) continue;
             o.profile_id = std::move(now.profile_id);
             o.profile_known = now.known;
         }
@@ -977,7 +994,7 @@ namespace edge::graph {
             for (auto& kv : state_) {
                 auto& pend = kv.second.settle.pending;
                 if (pend && elapsed(ts_ns, pend->opened_ns) >= loiter_merge_ns_) {
-                    refreshCompanionIdentity(pend->ended.present);
+                    refreshCompanionIdentity(pend->ended);
                     expired.push_back(std::move(pend->ended));
                     pend.reset();
                     ++settle_stats_.ended_expired;
@@ -990,10 +1007,10 @@ namespace edge::graph {
                     continue;
                 }
                 spdlog::info("graph: occlusion hold of Loitering episode {} expired (trk {} lost {:.1f}s ago, cover "
-                             "{:.2f} by trk {}): no new person track settled at its place -> ENDED",
+                             "{:.2f} by trk {}): no new person track took it over at its place -> ENDED",
                              it->pend.episode_seq, it->track_id, elapsed(ts_ns, it->last_seen_ns) / 1e9, it->cover,
                              it->cover_by);
-                refreshCompanionIdentity(it->pend.ended.present);
+                refreshCompanionIdentity(it->pend.ended);
                 expired.push_back(std::move(it->pend.ended));
                 ++settle_stats_.occlusion_expired;
                 it = occluded_.erase(it);
@@ -1009,6 +1026,9 @@ namespace edge::graph {
 
         // ---- 0.5) A: 가려진 채 소멸한 트랙의 ENDED 를 보류로 (아래 2) 의 소멸 처리보다 먼저 정한다) ----
         holdOccludedLosses(ts_ns);
+        trackOccluders(ts_ns);
+        for (auto it = fresh_unknown_.begin(); it != fresh_unknown_.end();)
+            it = tracks.find(it->first) == tracks.end() ? fresh_unknown_.erase(it) : std::next(it);
 
         // ---- 1) 트랙별 판정 + arbitration ----
         for (const auto& kv : tracks) {
@@ -1066,15 +1086,20 @@ namespace edge::graph {
                     ss.pending->ended.profile_known = ss.inside_profile_known;
                     // 클래스도 같은 시점 값 (떠나는 동안 YOLO 가 cat↔dog 로 흔들려도 체류 중 클래스로)
                     if (ss.inside_class_id >= 0) ss.pending->ended.class_id = ss.inside_class_id;
-                    applyCarriedIdentity(ss.pending->ended, ss);   // A: 이어받은 episode 인데 미해석이면 episode 의 값
                     ss.pending->ended.present = companions(ss.inside_scene, id);
                 }
             }
             // 내보내는 정체성: 동반(SceneObject)과 같은 규칙 — 이번 프레임 클래스가 Re-ID 대상일 때만
             const ExportedIdentity ident = exportedIdentity(trk);
+            // A: 이 트랙이 이어받지 않기로 정해진 보류의 ENDED — 더 이른 일이라 이 트랙의 이벤트(자기 STARTED)보다 먼저.
+            for (auto& e : occlusion_closed_) {
+                refreshCompanionIdentity(e);
+                out.push_back(std::move(e));
+            }
+            occlusion_closed_.clear();
             // Ended 를 먼저: 같은 프레임 이벤트가 있으면 "체류 종료 → 다음 일" 순서가 시간과 맞다.
             if (flushed_end) {
-                refreshCompanionIdentity(flushed_end->present);
+                refreshCompanionIdentity(*flushed_end);
                 out.push_back(std::move(*flushed_end));
             }
             if (loiter_end) {
@@ -1129,14 +1154,14 @@ namespace edge::graph {
                 SettleState& ss = it->second.settle;
                 // F2 보류 Ended 먼저 (더 이른 일). 트랙이 사라져 같은 트랙 재정착은 더 없다.
                 if (ss.pending) {
-                    refreshCompanionIdentity(ss.pending->ended.present);
+                    refreshCompanionIdentity(ss.pending->ended);
                     out.push_back(std::move(ss.pending->ended));
                     ss.pending.reset();
                     ++settle_stats_.ended_lost;
                 }
                 if (auto e = makeLossEnded(it->first, ss)) {
                     // 동반의 정체성만 지금 값으로 (박스·클래스·목록은 스냅샷 그대로). 주체는 그 시점 값 유지.
-                    refreshCompanionIdentity(e->present);
+                    refreshCompanionIdentity(*e);
                     out.push_back(std::move(*e));
                 }
                 if (auto e = checkExit(it->first, it->second.settle)) {
@@ -1361,8 +1386,11 @@ namespace edge::graph {
         // 시점), 아직 자기 episode 가 없고(자기 F2 보류도 없음), 주체 자격(min_seen_sec)이 있음 → 자격이 늦게 생기거나 옛
         // 트랙이 늦게 지워져도 같은 구간에서 조건이 맞는 프레임에 이어받는다. Transit · Started 판정보다 먼저:
         // 이어받으면 이 정착은 "같은 자리에 계속 있음"이라 Transit 이 없고(F2 와 같음) 새 Started 도 없다.
+        // 판정은 늦어도 이 트랙의 STARTED 가 판정될 프레임(dwell)에 끝난다 — 그 프레임까지 근거가 없으면 이어받지 않고 보류를
+        // 닫는다(가린 사람의 행방 · Re-ID 증거: Params::occlusion_cover_min 주석). STARTED 의 시각·프레임은 달라지지 않는다.
         if (!occluded_.empty() && !seg.loiter_fired && !ss.pending && ss.qualified &&
-            (seg.settled || dwell_ns >= loiter_dwell_ns_) && adoptOccluded(trk, ss, seg, ts_ns)) {
+            (seg.settled || dwell_ns >= loiter_dwell_ns_) &&
+            adoptOccluded(trk, seg, ts_ns, dwell_ns >= loiter_dwell_ns_)) {
             ss.origin.reset();
             ss.origin_left_ns = 0;
             seg.transit_open = false;
@@ -1508,11 +1536,11 @@ namespace edge::graph {
         }
     }
 
-    std::pair<float, int> SpatioTemporalGraph::lastCover(const SettleState& ss) const {
-        float best = 0.0f;
-        int by = -1;
+    std::vector<SpatioTemporalGraph::SettleState::Cover> SpatioTemporalGraph::lastCovers(const SettleState& ss) const {
+        std::vector<SettleState::Cover> out;
         const auto& tracks = tracker_.tracks();
         for (const auto& c : ss.last_cover) {
+            if (c.fraction < occlusion_cover_min_) continue;
             // 자격: 그 프레임에 있었거나, 지금(소멸 판정 = 마지막 관측 + max_missed) 있다. 막 생긴 트랙이 가렸어도 그 뒤 계속
             // 보였으면 실제 사람이다. 그 사이 자격 없이 사라진 트랙(깜빡이는 오검출)은 세지 않는다.
             bool ok = c.qualified;
@@ -1525,12 +1553,20 @@ namespace edge::graph {
                     ok = st != state_.end() && st->second.settle.qualified;
                 }
             }
-            if (ok && (c.fraction > best || (c.fraction == best && by >= 0 && c.by < by))) {
-                best = c.fraction;
-                by = c.by;
-            }
+            if (ok) out.push_back(c);
         }
-        return {best, by};
+        std::sort(out.begin(), out.end(), [](const SettleState::Cover& a, const SettleState::Cover& b) {
+            return a.fraction != b.fraction ? a.fraction > b.fraction : a.by < b.by;
+        });
+        return out;
+    }
+
+    bool SpatioTemporalGraph::lossExitsFrame(int track_id, const EventState& st) const {
+        const SettleStats keep = settle_stats_;   // checkExit(makeTransit)가 세는 계측은 실제 소멸 처리(2)에서만 남긴다
+        const bool exits = checkExit(track_id, st.settle).has_value() &&
+                           !fallSuppressesTransit(st.fall, st.settle.last_seen_ns);
+        settle_stats_ = keep;
+        return exits;
     }
 
     std::optional<Event> SpatioTemporalGraph::makeLossEnded(int track_id, const SettleState& ss) const {
@@ -1545,18 +1581,8 @@ namespace edge::graph {
         e->profile_id = have_inside ? ss.inside_profile_id : ss.profile_id;
         e->profile_known = have_inside ? ss.inside_profile_known : ss.profile_known;
         if (have_inside && ss.inside_class_id >= 0) e->class_id = ss.inside_class_id;
-        applyCarriedIdentity(*e, ss);   // A: 이어받은 episode 인데 미해석이면 episode 의 값
         e->present = companions(have_inside ? ss.inside_scene : ss.last_scene, track_id);
         return e;
-    }
-
-    void SpatioTemporalGraph::applyCarriedIdentity(Event& e, const SettleState& ss) const {
-        if (!ss.carried || !e.profile_id.empty() || ss.carried->profile_id.empty()) return;
-        const auto* d = std::get_if<LoiteringData>(&e.payload);
-        if (!d || d->episode_seq != ss.carried->episode_seq) return;   // 이 트랙이 나중에 연 다른 episode 는 해당 없음
-        if (reid_policy_.classes.count(e.class_id) == 0) return;       // 비대상 클래스로 찍힌 이벤트에는 붙이지 않는다
-        e.profile_id = ss.carried->profile_id;
-        e.profile_known = ss.carried->profile_known;
     }
 
     void SpatioTemporalGraph::holdOccludedLosses(std::uint64_t ts_ns) {
@@ -1575,13 +1601,15 @@ namespace edge::graph {
             const int ep_class = open ? (ss.inside_scene && ss.inside_class_id >= 0 ? ss.inside_class_id : ss.class_id)
                                       : ss.pending->ended.class_id;
             if (ep_class != kPersonClass) continue;
-            const auto [cover, by] = lastCover(ss);
-            if (by < 0 || cover < occlusion_cover_min_) continue;
+            const auto covers = lastCovers(ss);   // 자격 있음 + 덮임 ≥ occlusion_cover_min, 덮임 큰 순
+            if (covers.empty()) continue;
+            const float cover = covers.front().fraction;
+            const int by = covers.front().by;
             // 보류 시간의 기준: 열린 구간 = 마지막 관측, F2 보류 = 그 보류가 열린 때(떠남 확정) → 늦는 상한이 F2 와 같다.
             const std::uint64_t opened_ns = open ? ss.last_seen_ns : ss.pending->opened_ns;
             if (elapsed(ts_ns, opened_ns) >= loiter_merge_ns_) continue;   // 기다릴 시간이 남지 않음
             // 좌·우 변으로 나가며 사라졌다(아래 2) 가 ExitedFrame 을 낸다) → 떠난 증거가 있으니 보류하지 않는다.
-            if (checkExit(id, ss) && !fallSuppressesTransit(st.fall, ss.last_seen_ns)) continue;
+            if (lossExitsFrame(id, st)) continue;
 
             OccludedHold h;
             if (open) {
@@ -1599,6 +1627,13 @@ namespace edge::graph {
             h.last_seen_ns = ss.last_seen_ns;
             h.cover = cover;
             h.cover_by = by;
+            // 가린 트랙들: 가려진 트랙의 마지막 관측 프레임에 보였다. 그 뒤의 행방은 trackOccluders 가 채운다(이 프레임 포함).
+            for (const auto& c : covers) {
+                OccludedHold::Occluder o;
+                o.track_id = c.by;
+                o.last_seen_ns = ss.last_seen_ns;
+                h.occluders.push_back(std::move(o));
+            }
             spdlog::debug("graph: Loitering episode {} held: trk {} lost with {:.2f} of its last box covered by trk {} "
                           "({}; ENDED waits up to {:.1f}s more for a new person track at its place)",
                           h.pend.episode_seq, id, cover, by, open ? "segment open" : "leave pending",
@@ -1608,43 +1643,122 @@ namespace edge::graph {
         }
     }
 
-    bool SpatioTemporalGraph::adoptOccluded(const Track& trk, SettleState& ss, Segment& seg, std::uint64_t ts_ns) {
+    void SpatioTemporalGraph::trackOccluders(std::uint64_t ts_ns) {
+        const auto& tracks = tracker_.tracks();
+        for (auto& h : occluded_) {
+            for (auto& o : h.occluders) {
+                if (o.gone) continue;
+                // 마지막 관측: 지난 프레임까지는 트랙 상태의 값(보류가 생기기 전 — 가려진 트랙의 마지막 관측과 소멸 판정 사이 — 의
+                // 관측도 여기 들어 있다), 이번 프레임은 트랙별 판정(1) 전이라 tracker 에서 본다. 미관측(얼린 박스)은 본 것이 아니다.
+                const auto st = state_.find(o.track_id);
+                if (st != state_.end()) o.last_seen_ns = std::max(o.last_seen_ns, st->second.settle.last_seen_ns);
+                const auto it = tracks.find(o.track_id);
+                if (it != tracks.end()) {
+                    if (it->second.missed_frames == 0) o.last_seen_ns = ts_ns;
+                    o.profile_id = it->second.profile_id;
+                    continue;
+                }
+                // 이번 프레임에 소멸(상태는 2) 에서 지워지기 전) → 여기서 굳힌다: 좌·우 변으로 나갔는가, 제자리에서 사라졌는가
+                o.gone = true;
+                if (st == state_.end()) continue;   // 방어: 상태 없음 = 나갔다고 볼 근거 없음
+                o.exited = lossExitsFrame(o.track_id, st->second);
+            }
+        }
+    }
+
+    SpatioTemporalGraph::OcclusionVerdict SpatioTemporalGraph::occlusionVerdict(const OccludedHold& h, const Track& trk,
+                                                                                const char*& why) const {
+        // ---- (a′) Re-ID 증거: episode 의 프로필이면 이어받고, 다른 기존 프로필이면 막는다. 새로 만든 unknown 은 증거 아님 ----
+        const std::string& episode_id = h.pend.ended.profile_id;
+        const std::string& id = trk.profile_id;
+        if (!id.empty()) {
+            if (id == episode_id) {
+                why = "re-identified as the episode's profile";
+                return OcclusionVerdict::Carry;
+            }
+            const auto fresh = fresh_unknown_.find(trk.track_id);
+            if (fresh == fresh_unknown_.end() || fresh->second != id) {   // 기존 프로필로 해석됨
+                for (const auto& o : h.occluders)
+                    if (o.profile_id == id) {
+                        why = "re-identified as the occluder's profile";
+                        return OcclusionVerdict::Refuse;
+                    }
+                if (!episode_id.empty()) {
+                    why = "re-identified as another existing profile";
+                    return OcclusionVerdict::Refuse;
+                }
+            }
+        }
+        // ---- (c) 소거: 가린 트랙이 모두 설명되는가 (새 트랙이 생긴 뒤에도 관측됨, 또는 좌·우 변으로 나감) ----
+        bool vanished = false, unknown = false;
+        for (const auto& o : h.occluders) {
+            if (o.exited || o.last_seen_ns >= trk.first_seen_ns) continue;
+            (o.gone ? vanished : unknown) = true;   // 제자리에서 사라짐 / 아직 미관측인 채 살아 있음(행방 미정)
+        }
+        if (!vanished && !unknown) {
+            why = "occluder accounted for";
+            return OcclusionVerdict::Carry;
+        }
+        why = vanished ? "the occluder vanished in place and the new track is not re-identified as the episode's profile"
+                       : "the occluder has not been seen since the new track appeared";
+        return OcclusionVerdict::Wait;
+    }
+
+    bool SpatioTemporalGraph::adoptOccluded(const Track& trk, Segment& seg, std::uint64_t ts_ns, bool final) {
         if (trk.class_id != kPersonClass) return false;
-        std::size_t pick = occluded_.size();
-        float pick_d = 0.0f, pick_limit = 0.0f;
-        for (std::size_t i = 0; i < occluded_.size(); ++i) {
-            const OccludedHold& h = occluded_[i];
+        // 후보 = 이 트랙이 "새 트랙"이고 이 구간이 그 자리인 보류. 가까운 자리부터, 같으면 오래된 episode 부터 본다
+        // (보류 목록의 순서가 결과를 정하지 않게).
+        struct Candidate {
+            float d, limit;
+            std::uint64_t episode_seq;
+        };
+        std::vector<Candidate> cands;
+        for (const OccludedHold& h : occluded_) {
             // 새 트랙만: 옛 트랙의 마지막 관측 뒤에 생김. 가린 트랙과 그때 화면에 있던 트랙은 여기서 빠진다
-            // (가린 트랙은 그 프레임에 관측됐으므로 항상 더 일찍 생겼다 — id 비교는 같은 뜻의 방어).
-            if (trk.first_seen_ns <= h.last_seen_ns || trk.track_id == h.cover_by || trk.track_id == h.track_id) continue;
+            // (가린 트랙은 그 프레임에 관측됐으므로 항상 더 일찍 생겼다).
+            if (trk.first_seen_ns <= h.last_seen_ns || trk.track_id == h.track_id) continue;
             // 같은 자리 = F2 와 같은 식: episode 의 최초 자리에서 2D 반경 ×2 안 (②: 끔·f1_only 면 2 × 고정 반경)
             const float d = dist2(seg.anchor, h.pend.anchor);
             const float limit = 2.0f * sharedRadiusPx(std::max(seg.hRef(), h.pend.h_ref));
-            if (d > limit) continue;
-            if (pick == occluded_.size() || d < pick_d ||
-                (d == pick_d && h.pend.episode_seq < occluded_[pick].pend.episode_seq)) {
-                pick = i;
-                pick_d = d;
-                pick_limit = limit;
-            }
+            if (d <= limit) cands.push_back(Candidate{d, limit, h.pend.episode_seq});
         }
-        if (pick == occluded_.size()) return false;
-        const OccludedHold& h = occluded_[pick];
-        continueEpisode(seg, h.pend);
-        // 이어받은 뒤의 정체성: 이 트랙이 해석돼 있으면 그 값이 나가고(기존 규칙), 미해석이면 episode 가 들고 있던 값.
-        ss.carried.reset();
-        if (!h.pend.ended.profile_id.empty())
-            ss.carried = SettleState::CarriedIdentity{h.pend.episode_seq, h.pend.ended.profile_id,
-                                                      h.pend.ended.profile_known};
-        spdlog::info("graph: Loitering episode {} carried over: trk {} -> trk {} (cover {:.2f} by trk {}, gap {:.2f}s "
-                     "since its last observation, new track born +{:.2f}s, settled {:.1f}px from the episode anchor, "
-                     "limit {:.1f}px)",
-                     h.pend.episode_seq, h.track_id, trk.track_id, h.cover, h.cover_by,
-                     elapsed(ts_ns, h.last_seen_ns) / 1e9, elapsed(trk.first_seen_ns, h.last_seen_ns) / 1e9, pick_d,
-                     pick_limit);
-        occluded_.erase(occluded_.begin() + static_cast<std::ptrdiff_t>(pick));
-        ++settle_stats_.occlusion_carried;
-        return true;
+        std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) {
+            return a.d != b.d ? a.d < b.d : a.episode_seq < b.episode_seq;
+        });
+        for (const Candidate& c : cands) {
+            const auto it = std::find_if(occluded_.begin(), occluded_.end(), [&c](const OccludedHold& h) {
+                return h.pend.episode_seq == c.episode_seq;
+            });
+            if (it == occluded_.end()) continue;
+            const char* why = "";
+            const OcclusionVerdict v = occlusionVerdict(*it, trk, why);
+            // 가장 가까운 자리가 아직 정해지지 않았다 → 기다린다(먼 쪽을 먼저 가져가지 않는다). 마지막 프레임이면 아래에서 닫는다.
+            if (v == OcclusionVerdict::Wait && !final) return false;
+            if (v == OcclusionVerdict::Carry) {
+                continueEpisode(seg, it->pend);
+                // 이어받은 뒤의 정체성은 이 트랙 자신의 값이다(미해석이면 빈 값 — episode 의 이름을 붙이지 않는다).
+                spdlog::info("graph: Loitering episode {} carried over: trk {} -> trk {} (cover {:.2f} by trk {}, gap {:.2f}s "
+                             "since its last observation, new track born +{:.2f}s, settled {:.1f}px from the episode "
+                             "anchor, limit {:.1f}px; {})",
+                             it->pend.episode_seq, it->track_id, trk.track_id, it->cover, it->cover_by,
+                             elapsed(ts_ns, it->last_seen_ns) / 1e9, elapsed(trk.first_seen_ns, it->last_seen_ns) / 1e9,
+                             c.d, c.limit, why);
+                occluded_.erase(it);
+                ++settle_stats_.occlusion_carried;
+                return true;
+            }
+            // 이어받지 않는다: 보류를 닫고 ENDED 를 원래 시각(마지막 반경 내 관측)으로 낸다. 이 트랙은 자기 STARTED 를 낸다.
+            spdlog::info("graph: Loitering episode {} not carried over: trk {} -> trk {} refused (cover {:.2f} by trk {}, "
+                         "gap {:.2f}s since its last observation, new track born +{:.2f}s, settled {:.1f}px from the "
+                         "episode anchor; {}) -> ENDED",
+                         it->pend.episode_seq, it->track_id, trk.track_id, it->cover, it->cover_by,
+                         elapsed(ts_ns, it->last_seen_ns) / 1e9, elapsed(trk.first_seen_ns, it->last_seen_ns) / 1e9, c.d,
+                         why);
+            occlusion_closed_.push_back(std::move(it->pend.ended));
+            occluded_.erase(it);
+            ++settle_stats_.occlusion_refused;
+        }
+        return false;
     }
 
     std::optional<Event> SpatioTemporalGraph::checkExit(int track_id,

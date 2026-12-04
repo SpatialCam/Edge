@@ -1539,15 +1539,6 @@ int main() {
                      profile_sync->sinceVersion());
     }
     {
-        // F1·F2 효과 (파편화 비교용). orchestrator 가 멈춘 뒤라 graph 를 만지는 스레드가 없다.
-        const auto& ss = stgraph.settleStats();
-        spdlog::info("graph settle summary: episodes merged={} ended(elsewhere={} expired={} lost={}) "
-                     "z-only moves ignored={} far 2D moves={} far 2D leaves={} (single far frames ignored={}) "
-                     "transits rejected by 2D={} suppressed after a Fall={} "
-                     "occlusion holds={} (carried over={} expired={})",
-                     ss.merged, ss.ended_elsewhere, ss.ended_expired, ss.ended_lost, ss.z_only_moves,
-                     ss.far_2d_moves, ss.far_2d_leaves, ss.far_2d_single, ss.transit_2d_rejected,
-                     ss.transit_after_fall, ss.occlusion_held, ss.occlusion_carried, ss.occlusion_expired);
         const auto& ps = stgraph.placeStats();
         spdlog::info("graph place summary: judged={} pairs={} (on={} in_front={} behind={} screen={}) "
                      "judge time mean={:.1f}us max={:.1f}us",
@@ -1581,6 +1572,19 @@ int main() {
         for (auto& ev : ended) {
             attachFrames(ev, cv::Mat(), 0, clip_recorder && clip_live.load(), cfg);
             event_queue.push(std::move(ev));
+        }
+        {
+            // F1·F2·A 효과 (파편화 비교용). endObservation 뒤에 낸다: 종료 때 닫힌 보류(lost, occlusion cut)까지 세어야
+            // occlusion holds = carried over + expired + refused + cut 이 맞는다.
+            const auto& ss = stgraph.settleStats();
+            spdlog::info("graph settle summary: episodes merged={} ended(elsewhere={} expired={} lost={}) "
+                         "z-only moves ignored={} far 2D moves={} far 2D leaves={} (single far frames ignored={}) "
+                         "transits rejected by 2D={} suppressed after a Fall={} "
+                         "occlusion holds={} (carried over={} expired={} refused={} cut={})",
+                         ss.merged, ss.ended_elsewhere, ss.ended_expired, ss.ended_lost, ss.z_only_moves,
+                         ss.far_2d_moves, ss.far_2d_leaves, ss.far_2d_single, ss.transit_2d_rejected,
+                         ss.transit_after_fall, ss.occlusion_held, ss.occlusion_carried, ss.occlusion_expired,
+                         ss.occlusion_refused, ss.occlusion_cut);
         }
         if (face_scorer) {
             const auto& fs = stgraph.faceStats();

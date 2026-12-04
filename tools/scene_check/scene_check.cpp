@@ -113,6 +113,7 @@
 #include "edge_event.pb.h"
 #endif
 
+#include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -122,6 +123,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -145,6 +147,26 @@ namespace {
             std::printf("\n");                                                  \
         }                                                                       \
     } while (0)
+
+    // spdlog 출력을 문자열로 잡는다 (시작할 때의 설정 경고 확인용)
+    struct LogCapture {
+        std::ostringstream os;
+        std::shared_ptr<spdlog::logger> prev;
+        LogCapture() {
+            prev = spdlog::default_logger();
+            auto lg = std::make_shared<spdlog::logger>("capture", std::make_shared<spdlog::sinks::ostream_sink_mt>(os));
+            lg->set_level(spdlog::level::warn);
+            lg->set_pattern("%l %v");
+            spdlog::set_default_logger(lg);
+        }
+        ~LogCapture() { spdlog::set_default_logger(prev); }
+        std::size_t count(const std::string& needle) const {
+            const std::string t = os.str();
+            std::size_t n = 0;
+            for (auto p = t.find(needle); p != std::string::npos; p = t.find(needle, p + 1)) ++n;
+            return n;
+        }
+    };
 
     constexpr int kW = 1280, kH = 720;
     constexpr std::uint64_t kStep = 100'000'000ULL;   // 10 fps
@@ -4514,29 +4536,96 @@ namespace {
             CHECK(en->profile_id.empty(), "%s: the subject keeps its last in-radius identity (empty), got '%s'", hc.name,
                   en->profile_id.c_str());
         }
+        // 32d: 지금 값이 주체와 같은 프로필인 동반은 채우지 않는다. A = profile-dad(프레임 0 에 해석). B 는 A 가 사라진 뒤에야
+        //      해석되는데(추출기가 B 의 박스에는 L 뒤부터 답한다) 임베딩이 같아 비어 있는 profile-dad 로 붙는다(A 의 트랙은
+        //      미관측이라 상호 배제에 걸리지 않는다). A 의 ENDED 에 "profile-dad 가 profile-dad 와 함께" 가 실리면 안 된다.
+        {
+            struct SameFace : graph::IReIdExtractor {
+                bool late_on = false;
+                std::optional<inference::ReIdEmbedding> extract(const cv::Mat&, const cv::Rect& box) override {
+                    if (box.x >= 500 && !late_on) return std::nullopt;
+                    inference::ReIdEmbedding e;
+                    e.values.assign(16, 0.0f);
+                    e.values[1] = 1.0f;
+                    e.raw_norm = 1.0f;
+                    return e;
+                }
+            };
+            auto p = baseParams();
+            p.loiter_dwell_sec = 0.5f;
+            SameFace ex;
+            FakeGallery gal;
+            gal.by_bucket[1] = graph::ProfileMatch{"profile-dad", 0.99f, true};
+            graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
+            std::vector<Event> all;
+            const int L = 9;
+            int a = -1, b = -1;
+            for (int i = 0; i < 16; ++i) {
+                ex.late_on = i > L;
+                std::vector<inference::Detection> d;
+                if (i <= L) d.push_back(det(100, 100, 100, 250));     // A
+                d.push_back(detB(i));                                  // B
+                for (auto& e : g.update(d, (i + 1) * kStep, frame)) all.push_back(std::move(e));
+                if (i <= L) a = d[0].track_id;
+                b = d[i <= L ? 1 : 0].track_id;
+            }
+            const Event* en = findLoiter(all, a, graph::LoiterPhase::Ended);
+            CHECK(g.reidStats().matched_known == 2 && g.reidStats().new_unknown == 0,
+                  "32d: B resolved to A's profile after A was lost (matched known %lld want 2, new unknown %lld want 0)",
+                  g.reidStats().matched_known, g.reidStats().new_unknown);
+            checkBAt(en, b, L, "32d Ended");
+            CHECK(en && en->profile_id == "profile-dad" && en->present.size() == 1 && en->present[0].profile_id.empty() &&
+                      !en->present[0].profile_known,
+                  "32d: a companion now resolved to the subject's own profile keeps the snapshot identity (subject '%s', "
+                  "companion '%s' want empty)", en ? en->profile_id.c_str() : "-",
+                  en && !en->present.empty() ? en->present[0].profile_id.c_str() : "-");
+        }
     }
 
     // ================= 33: 가림으로 끊긴 체류 이어받기 (GRAPH_OCCLUSION_COVER_MIN) =================
     // 기본 Params(settle 1.0, dwell 3.0, min_seen 1.5, max_missed 2.0, merge 10, 2R = 128 px), 10 fps.
     //  A  : (600,300,100,250) 프레임 0..49 → STARTED 프레임 30. 프레임 50 부터 미검출 → 트랙 소멸 프레임 70.
     //  B  : (x,150,200,500) 프레임 33 부터 40 px/프레임 오른쪽으로, 프레임 49 에 x = b_x49 (660 → A 박스의 0.4 를 덮음,
-    //       680 → 0.2). b_stops 면 그 자리에 멈춰 끝까지, 아니면 프레임 59 까지 지나간다. 프레임 49 에 관측 1.6 s(자격 있음).
-    //  A' : (new_x,300,100,250) 프레임 new_from..new_until — A 트랙과 IoU < 0.3 이거나 A 소멸 뒤라 새 트랙이 된다.
+    //       680 → 0.2). 프레임 49 에 관측 1.6 s(자격 있음). b_until 까지 지나간다: 60(기본) = 마지막 박스가 오른쪽 변에
+    //       닿음 → 소멸(프레임 81)이 EXITED_FRAME = "나갔다". 59 = 변에 닿기 전에 사라짐 = 제자리 소멸.
+    //       b_stops 면 프레임 49 의 자리에 멈춰 끝까지. b_miss_from..b_miss_until 은 미검출(트랙이 끊겨 새 id 로 돌아온다).
+    //  A' : (new_x, 425 − new_h/2, 100, new_h) 프레임 new_from..new_until — A 트랙과 IoU < 0.3 이거나 A 소멸 뒤라 새 트랙이
+    //       된다. new_walk > 0 이면 왼쪽에서 20 px/프레임으로 걸어 들어와 프레임 new_from + new_walk 에 new_x 에 멈춘다.
+    //  Re-ID(reid): 박스 높이가 정체성 — 250 = profile-dad(A), 500 = profile-son(B), 252 = profile-mom, 그 밖(251) =
+    //       갤러리에 없음 → 새 unknown. 기본 정책이라 해석은 트랙 생성 약 2.5 s 뒤(관측 1.5 s + 표본 3장).
+    struct HeightExtractor : graph::IReIdExtractor {
+        bool on = true;
+        std::optional<inference::ReIdEmbedding> extract(const cv::Mat&, const cv::Rect& box) override {
+            if (!on) return std::nullopt;
+            inference::ReIdEmbedding e;
+            e.values.assign(16, 0.0f);
+            e.values[static_cast<std::size_t>(box.height % 16)] = 1.0f;
+            e.raw_norm = 1.0f;
+            return e;
+        }
+    };
     struct OcclCfg {
         int b_x49 = 660;
         bool b_stops = false;
-        int new_from = -1, new_until = 100000, new_x = 600;
+        int b_until = 60;
+        int b_miss_from = -1, b_miss_until = -1;
+        int new_from = -1, new_until = 100000, new_x = 600, new_h = 250, new_walk = 0;
         bool a_drifts = false;        // 프레임 46..49 에 50 px/프레임 옮겨 가 떠남이 확정된 뒤(F2 보류) 사라진다
+        bool a_walks_out = false;     // 프레임 46..60 에 B 와 나란히 40 px/프레임 걸어 오른쪽 변으로 나간다(B 에 덮인 채)
+        bool a2 = false;              // 둘째로 앉은 사람 (760,300,100,250) 프레임 0..49 — 프레임 49 에 B 에 다 덮인다
         float cover_min = 0.3f;
         int frames = 200;
         bool reid = false;
         int reid_until = 100000;      // 이 프레임까지만 임베딩을 낸다
         int remap_at = -1;            // 이 프레임 뒤에 remapProfile(profile-dad -> profile-papa)
+        int forget_at = -1;           // 이 프레임 뒤에 forgetProfile(profile-dad)
         int end_obs_at = -1;          // 이 프레임 뒤에 endObservation() 하고 끝
+        std::function<void(int, std::vector<inference::Detection>&)> extra;   // 그 밖의 검출
     };
     struct OcclRun {
         std::vector<std::pair<int, Event>> ev;
         graph::SpatioTemporalGraph::SettleStats st;
+        int carried_at = -1;          // 처음 이어받은 프레임 (이벤트가 없어 계측으로 본다)
         int count(graph::LoiterPhase ph) const {
             int n = 0;
             for (const auto& [i, e] : ev)
@@ -4550,36 +4639,72 @@ namespace {
                     std::get<graph::LoiteringData>(x.second.payload).phase == ph && k-- == 0) return &x;
             return nullptr;
         }
+        // episode seq 의 ENDED
+        const std::pair<int, Event>* ended(std::uint64_t seq) const {
+            for (const auto& x : ev)
+                if (x.second.type == EventType::Loitering) {
+                    const auto& d = std::get<graph::LoiteringData>(x.second.payload);
+                    if (d.phase == graph::LoiterPhase::Ended && d.episode_seq == seq) return &x;
+                }
+            return nullptr;
+        }
+        // 판정 박스의 x 가 box_x 인 STARTED (앉은 사람을 자리로 구분)
+        const std::pair<int, Event>* startedAt(int box_x) const {
+            for (const auto& x : ev)
+                if (x.second.type == EventType::Loitering && x.second.box.x == box_x &&
+                    std::get<graph::LoiteringData>(x.second.payload).phase == graph::LoiterPhase::Started) return &x;
+            return nullptr;
+        }
         int transits(int track_id) const {
             int n = 0;
             for (const auto& [i, e] : ev) n += e.type == EventType::Transit && e.track_id == track_id;
             return n;
         }
+        // 이벤트가 나간 순서(ev 안의 위치). 없으면 -1
+        int pos(const std::pair<int, Event>* x) const { return x ? static_cast<int>(x - ev.data()) : -1; }
     };
     OcclRun runOccl(const OcclCfg& c) {
         graph::SpatioTemporalGraph::Params p{};
         p.occlusion_cover_min = c.cover_min;
-        GatedExtractor ex;
+        HeightExtractor ex;
         FakeGallery gal;
-        gal.by_bucket[6] = graph::ProfileMatch{"profile-dad", 0.99f, true};   // x 600..699
-        gal.by_bucket[7] = graph::ProfileMatch{"profile-son", 0.99f, true};   // x 700..799
+        gal.by_bucket[250 % 16] = graph::ProfileMatch{"profile-dad", 0.99f, true};
+        gal.by_bucket[500 % 16] = graph::ProfileMatch{"profile-son", 0.99f, true};
+        gal.by_bucket[252 % 16] = graph::ProfileMatch{"profile-mom", 0.99f, true};
         graph::SpatioTemporalGraph g(kW, kH, p, c.reid ? &ex : nullptr, c.reid ? &gal : nullptr);
         const cv::Mat frame(kH, kW, CV_8UC3, cv::Scalar(0, 0, 0));
         OcclRun r;
         for (int i = 0; i < c.frames; ++i) {
             ex.on = i <= c.reid_until;
             std::vector<inference::Detection> d;
-            if (i <= 49) d.push_back(det(600 + (c.a_drifts && i >= 46 ? 50 * (i - 45) : 0), 300, 100, 250));
-            if (i >= 33 && (c.b_stops || i <= 59)) d.push_back(det(c.b_x49 - 40 * (49 - std::min(i, c.b_stops ? 49 : i)), 150, 200, 500));
-            if (c.new_from >= 0 && i >= c.new_from && i <= c.new_until) d.push_back(det(c.new_x, 300, 100, 250));
+            if (i <= (c.a_walks_out ? 60 : 49)) {
+                int ax = 600;
+                if (c.a_drifts && i >= 46) ax += 50 * (i - 45);
+                if (c.a_walks_out && i >= 46) ax += 40 * (i - 45);
+                d.push_back(det(ax, 300, 100, 250));
+            }
+            if (c.a2 && i <= 49) d.push_back(det(760, 300, 100, 250));
+            if (i >= 33 && (c.b_stops || i <= c.b_until) && !(i >= c.b_miss_from && i <= c.b_miss_until))
+                d.push_back(det(c.b_x49 - 40 * (49 - std::min(i, c.b_stops ? 49 : i)), 150, 200, 500));
+            if (c.new_from >= 0 && i >= c.new_from && i <= c.new_until)
+                d.push_back(det(c.new_x - 20 * std::max(0, c.new_from + c.new_walk - i), 425 - c.new_h / 2, 100, c.new_h));
+            if (c.extra) c.extra(i, d);
             for (auto& e : g.update(d, (i + 1) * kStep, c.reid ? frame : cv::Mat())) r.ev.emplace_back(i, std::move(e));
+            if (r.carried_at < 0 && g.settleStats().occlusion_carried > 0) r.carried_at = i;
             if (i == c.remap_at) g.remapProfile("profile-dad", "profile-papa", true);
+            if (i == c.forget_at) g.forgetProfile("profile-dad");
             if (i == c.end_obs_at) {
                 for (auto& e : g.endObservation()) r.ev.emplace_back(i, std::move(e));
                 break;
             }
         }
+        if (c.end_obs_at < 0) g.endObservation();   // 열린 것을 닫아 계측을 맞춘다(이벤트는 보지 않는다)
         r.st = g.settleStats();
+        CHECK(r.st.occlusion_held ==
+                  r.st.occlusion_carried + r.st.occlusion_expired + r.st.occlusion_refused + r.st.occlusion_cut,
+              "33: every hold ends one way — held %lld = carried %lld + expired %lld + refused %lld + cut %lld",
+              r.st.occlusion_held, r.st.occlusion_carried, r.st.occlusion_expired, r.st.occlusion_refused,
+              r.st.occlusion_cut);
         return r;
     }
 
@@ -4596,9 +4721,41 @@ namespace {
             return x ? std::get<graph::LoiteringData>(x->second.payload).episode_start_ns : 0ULL;
         };
         const auto tsFrame = [](const std::pair<int, Event>* x) { return x ? frameIndex(x->second.timestamp_ns) : -1; };
+        const auto pid = [](const std::pair<int, Event>* x) { return x ? x->second.profile_id.c_str() : "-"; };
+        // 한 episode 로 이어졌는가: STARTED 1, ENDED 1, 같은 seq, ENDED 는 다른(새) 트랙
+        const auto oneEpisode = [&](const OcclRun& r) {
+            const auto* st = r.nth(Ph::Started, 0);
+            const auto* en = r.nth(Ph::Ended, 0);
+            return r.count(Ph::Started) == 1 && r.count(Ph::Ended) == 1 && st && en && seq(en) == seq(st) &&
+                   en->second.track_id != st->second.track_id && r.st.occlusion_carried == 1;
+        };
+        // 이어받지 않음: A 의 ENDED 가 원래 시각(프레임 49)으로 [lo, hi] 프레임에 나가고, 새 트랙은 at 프레임에 자기 STARTED 를
+        // 평소 시각(판정 − 3.5 s)으로 낸다. ENDED 가 STARTED 보다 먼저 나간다.
+        const auto refused = [&](const OcclRun& r, const char* name, int lo, int hi, int at) {
+            const auto* st = r.nth(Ph::Started, 0);
+            const auto* st2 = r.nth(Ph::Started, 1);
+            const auto* en = st ? r.ended(seq(st)) : nullptr;
+            CHECK(r.count(Ph::Started) == 2 && st && st2 && en && en->second.track_id == st->second.track_id &&
+                      tsFrame(en) == 49 && en->first >= lo && en->first <= hi && std::fabs(dwell(en) - 4.9f) < 0.05f,
+                  "%s: not carried over — A's ENDED at its original time (frame %d want 49, dwell %.2f want 4.9), "
+                  "emitted at %d (want %d..%d), STARTED %d (want 2)", name, tsFrame(en), dwell(en), en ? en->first : -1,
+                  lo, hi, r.count(Ph::Started));
+            CHECK(st2 && en && st2->first == at && seq(st2) != seq(en) && st2->second.track_id != en->second.track_id &&
+                      st2->second.timestamp_ns == (at + 1) * kStep - 3'500'000'000ULL &&
+                      st2->second.judgedNs() == (at + 1) * kStep && r.pos(en) < r.pos(st2),
+                  "%s: the new track sends its own STARTED as usual (emitted %d want %d, time %lld ms want %lld, after "
+                  "the ENDED)", name, st2 ? st2->first : -1, at,
+                  st2 ? static_cast<long long>(st2->second.timestamp_ns / 1'000'000ULL) : -1LL,
+                  static_cast<long long>(((at + 1) * kStep - 3'500'000'000ULL) / 1'000'000ULL));
+            CHECK(r.st.occlusion_held == 1 && r.st.occlusion_carried == 0 && r.st.occlusion_refused == 1 &&
+                      r.st.occlusion_expired == 0,
+                  "%s: stats held %lld carried %lld refused %lld expired %lld (want 1/0/1/0)", name, r.st.occlusion_held,
+                  r.st.occlusion_carried, r.st.occlusion_refused, r.st.occlusion_expired);
+        };
         CHECK(graph::SpatioTemporalGraph::Params{}.occlusion_cover_min == 0.3f, "33i: default occlusion_cover_min = 0.3");
 
-        {   // a) 소멸(프레임 70) 뒤 프레임 75 에 새 트랙 → 정착 85, 자격(관측 1.5 s) 90 → 이어받음. 프레임 130 까지 머묾.
+        {   // a) B 는 오른쪽 변으로 나감(프레임 60, 소멸 81). A 소멸(프레임 70) 뒤 프레임 75 에 새 트랙 → 정착 85, 자격(관측
+            //    1.5 s) 90 → 이어받음(가린 사람이 나갔으니 그 자리의 새 트랙은 가려졌던 사람). 프레임 130 까지 머묾.
             OcclCfg c;
             c.new_from = 75;
             c.new_until = 130;
@@ -4616,17 +4773,41 @@ namespace {
             CHECK(en && tsFrame(en) == 130 && en->first >= 150 && en->first <= 152 && std::fabs(dwell(en) - 13.0f) < 0.05f,
                   "33a: ENDED stamped at the new track's last in-radius frame (%d want 130), emitted at %d, dwell %.2f "
                   "(want 13.0 — the whole stay)", tsFrame(en), en ? en->first : -1, dwell(en));
-            CHECK(en && r.transits(en->second.track_id) == 0, "33a: no Transit for the carried-over settle (%d)",
-                  en ? r.transits(en->second.track_id) : -1);
-            CHECK(r.st.occlusion_held == 1 && r.st.occlusion_carried == 1 && r.st.occlusion_expired == 0,
-                  "33a: stats held %lld carried %lld expired %lld (want 1/1/0)", r.st.occlusion_held,
-                  r.st.occlusion_carried, r.st.occlusion_expired);
+            CHECK(r.st.occlusion_held == 1 && r.st.occlusion_carried == 1 && r.st.occlusion_expired == 0 &&
+                      r.st.occlusion_refused == 0 && r.st.occlusion_cut == 0 && r.carried_at == 90,
+                  "33a: stats held %lld carried %lld expired %lld refused %lld cut %lld (want 1/1/0/0/0), carried over "
+                  "at frame %d (want 90: settled and qualified)", r.st.occlusion_held, r.st.occlusion_carried,
+                  r.st.occlusion_expired, r.st.occlusion_refused, r.st.occlusion_cut, r.carried_at);
         }
-        {   // b) 소급: 새 트랙이 프레임 52(옛 트랙이 아직 살아 있음, IoU 0.11)에 생겨 62 정착, 67 자격 → 옛 트랙 소멸(70)에 이어받음
+        {   // a2) 이어받은 정착에는 Transit 이 없다. 제자리에 생긴 새 트랙은 입장 구간이라 원래 Transit 이 없으므로(a 로는
+            //     확인되지 않는다), 왼쪽(x 80)에서 걸어 들어와 프레임 101 에 그 자리에 멈추는 새 트랙으로 본다:
+            //     끔이면 정착(프레임 109)에 Transit Settled 가 나가고, 켬이면 이어받아 나가지 않는다.
+            OcclCfg c;
+            c.new_from = 75;
+            c.new_walk = 26;
+            c.new_until = 160;
+            const OcclRun r = runOccl(c);
+            const auto* en = r.nth(Ph::Ended, 0);
+            CHECK(oneEpisode(r) && tsFrame(en) == 160 && r.transits(en->second.track_id) == 0,
+                  "33a2: a new track that walked in and settled there continues the episode without a Transit (STARTED "
+                  "%d ENDED %d, ENDED frame %d want 160, transits %d want 0)", r.count(Ph::Started), r.count(Ph::Ended),
+                  tsFrame(en), en ? r.transits(en->second.track_id) : -1);
+            OcclCfg off = c;
+            off.cover_min = 0.0f;
+            const OcclRun r0 = runOccl(off);
+            const auto* st2 = r0.nth(Ph::Started, 1);
+            CHECK(r0.count(Ph::Started) == 2 && st2 && r0.transits(st2->second.track_id) == 1,
+                  "33a2 control: off -> the same new track has its Transit Settled (%d want 1) and its own STARTED (%d "
+                  "want 2)", st2 ? r0.transits(st2->second.track_id) : -1, r0.count(Ph::Started));
+        }
+        {   // b) 소급: 새 트랙이 프레임 52(옛 트랙이 아직 살아 있음, IoU 0.11)에 생겨 62 정착, 67 자격 → 옛 트랙 소멸(70)에
+            //    이어받음. B 는 새 트랙이 생긴 뒤에도 보였다(프레임 59 까지 — 보류가 생기기 전의 관측) → 새 트랙은 B 가 아니다.
+            //    B 의 소멸(프레임 80)을 기다리지 않고 보류가 생긴 프레임에 이어받는다.
             OcclCfg c;
             c.new_from = 52;
             c.new_x = 680;
             c.new_until = 130;
+            c.b_until = 59;   // 변으로 나가지 않아도 된다: 새 트랙과 함께 보인 것으로 설명된다
             const OcclRun r = runOccl(c);
             const auto* st = r.nth(Ph::Started, 0);
             const auto* en = r.nth(Ph::Ended, 0);
@@ -4635,8 +4816,10 @@ namespace {
                       std::fabs(dwell(en) - 13.0f) < 0.05f,
                   "33b: a new track already settled when the old one is removed continues the episode (STARTED %d, "
                   "ENDED %d, ENDED frame %d, dwell %.2f)", r.count(Ph::Started), r.count(Ph::Ended), tsFrame(en), dwell(en));
-            CHECK(r.st.occlusion_held == 1 && r.st.occlusion_carried == 1, "33b: stats held %lld carried %lld (want 1/1)",
-                  r.st.occlusion_held, r.st.occlusion_carried);
+            CHECK(r.st.occlusion_held == 1 && r.st.occlusion_carried == 1 && r.carried_at == 70,
+                  "33b: stats held %lld carried %lld (want 1/1), carried over at frame %d (want 70: the occluder was "
+                  "seen after the new track appeared, before the hold existed)", r.st.occlusion_held,
+                  r.st.occlusion_carried, r.carried_at);
         }
         {   // c) 대조군: 덮임 0.2 (< 0.3) → 소멸 프레임(70)에 ENDED(시각 = 프레임 49), 새 트랙은 자기 STARTED(프레임 105)
             OcclCfg c;
@@ -4692,8 +4875,9 @@ namespace {
                       tsFrame(en) == 49,
                   "33f: a new track settling 160 px away does not continue (STARTED %d want 2, ENDED emitted %d want "
                   "149, stamped %d want 49)", r.count(Ph::Started), en ? en->first : -1, tsFrame(en));
-            CHECK(r.st.occlusion_carried == 0 && r.st.occlusion_expired == 1, "33f: stats carried %lld expired %lld",
-                  r.st.occlusion_carried, r.st.occlusion_expired);
+            CHECK(r.st.occlusion_carried == 0 && r.st.occlusion_expired == 1 && r.st.occlusion_refused == 0,
+                  "33f: stats carried %lld expired %lld refused %lld (a track elsewhere does not close the hold)",
+                  r.st.occlusion_carried, r.st.occlusion_expired, r.st.occlusion_refused);
         }
         {   // g) 떠남 보류(F2) 중 소멸: A 가 프레임 46..49 에 옮겨 가(마지막 반경 내 = 46, 떠남 확정 49) 가려진 채 사라짐
             OcclCfg c;
@@ -4740,7 +4924,8 @@ namespace {
                   "33i: off -> ENDED at the loss and a second episode (STARTED %d ENDED %d, first ENDED emitted %d)",
                   r.count(Ph::Started), r.count(Ph::Ended), en ? en->first : -1);
         }
-        {   // j) 정체성. A = profile-dad(x 600). 새 트랙이 미해석(Re-ID 가 프레임 49 뒤 꺼짐) → ENDED 는 episode 의 값.
+        {   // j) 이어받은 뒤의 정체성 = 새 트랙 자신의 값. A = profile-dad.
+            //    새 트랙이 끝까지 미해석(Re-ID 가 프레임 49 뒤 꺼짐) → ENDED 의 정체성은 비어 있다(A 의 이름을 붙이지 않는다).
             OcclCfg c;
             c.reid = true;
             c.reid_until = 49;
@@ -4749,32 +4934,73 @@ namespace {
             const OcclRun r = runOccl(c);
             const auto* st = r.nth(Ph::Started, 0);
             const auto* en = r.nth(Ph::Ended, 0);
-            CHECK(st && st->second.profile_id == "profile-dad", "33j: STARTED carries A's identity ('%s')",
-                  st ? st->second.profile_id.c_str() : "-");
-            CHECK(r.count(Ph::Ended) == 1 && en && en->second.track_id != st->second.track_id &&
-                      en->second.profile_id == "profile-dad" && en->second.profile_known,
-                  "33j: unresolved new track -> the ENDED keeps the episode's identity ('%s' known=%d)",
-                  en ? en->second.profile_id.c_str() : "-", en ? static_cast<int>(en->second.profile_known) : -1);
-            // 새 트랙이 다른 프로필(x 700 → profile-son, 자리에서 100 px)로 해석됨 → 새 트랙의 값
-            OcclCfg c2;
-            c2.reid = true;
-            c2.new_from = 75;
-            c2.new_x = 700;
-            c2.new_until = 130;
+            CHECK(st && st->second.profile_id == "profile-dad", "33j: STARTED carries A's identity ('%s')", pid(st));
+            CHECK(oneEpisode(r) && en->second.profile_id.empty() && !en->second.profile_known,
+                  "33j: carried over by a track that stays unresolved -> the ENDED has no identity ('%s' known=%d, "
+                  "STARTED %d ENDED %d)", pid(en), en ? static_cast<int>(en->second.profile_known) : -1,
+                  r.count(Ph::Started), r.count(Ph::Ended));
+            // 이어받은(프레임 90) 뒤 A 의 프로필로 해석됨(프레임 100 근처) → 그 이름
+            OcclCfg c1 = c;
+            c1.reid_until = 100000;
+            const OcclRun r1 = runOccl(c1);
+            const auto* en1 = r1.nth(Ph::Ended, 0);
+            CHECK(oneEpisode(r1) && en1->second.profile_id == "profile-dad" && en1->second.profile_known,
+                  "33j: the carrying track resolved to A's profile -> the ENDED keeps it ('%s')", pid(en1));
+            // 이어받은 뒤 다른 프로필(높이 252 → profile-mom)로 해석됨 → 새 트랙의 값(이미 이어받은 것은 되돌리지 않는다)
+            OcclCfg c2 = c1;
+            c2.new_h = 252;
             const OcclRun r2 = runOccl(c2);
             const auto* en2 = r2.nth(Ph::Ended, 0);
-            CHECK(r2.count(Ph::Started) == 1 && r2.count(Ph::Ended) == 1 && en2 && en2->second.profile_id == "profile-son",
-                  "33j: resolved new track -> the ENDED reports the new track's identity ('%s', STARTED %d ENDED %d)",
-                  en2 ? en2->second.profile_id.c_str() : "-", r2.count(Ph::Started), r2.count(Ph::Ended));
+            CHECK(oneEpisode(r2) && en2->second.profile_id == "profile-mom",
+                  "33j: resolved to another profile after the carry-over -> the ENDED reports the new track's identity "
+                  "('%s', STARTED %d ENDED %d)", pid(en2), r2.count(Ph::Started), r2.count(Ph::Ended));
+            // 이어받은 episode 의 remap · forget (프레임 110, Re-ID 는 105 뒤 꺼짐 — 다시 해석되지 않게): 새 트랙의 값을 따라간다
+            OcclCfg c3 = c1;
+            c3.reid_until = 105;
+            c3.remap_at = 110;
+            const OcclRun r3 = runOccl(c3);
+            const auto* en3 = r3.nth(Ph::Ended, 0);
+            CHECK(oneEpisode(r3) && en3->second.profile_id == "profile-papa" && en3->second.profile_known,
+                  "33j: remapProfile after the carry-over reaches the carried episode's ENDED ('%s')", pid(en3));
+            OcclCfg c4 = c1;
+            c4.reid_until = 105;
+            c4.forget_at = 110;
+            const OcclRun r4 = runOccl(c4);
+            const auto* en4 = r4.nth(Ph::Ended, 0);
+            CHECK(oneEpisode(r4) && en4->second.profile_id.empty() && !en4->second.profile_known,
+                  "33j: forgetProfile after the carry-over empties the carried episode's ENDED ('%s')", pid(en4));
         }
-        {   // k) 보류 중 프로필 병합(remap) → 보류 ENDED 도 새 id. 보류 중 관측 단절 → 그 ENDED 가 나간다(observation_cut 아님)
+        {   // k) 보류 중 프로필 병합(remap) → 보류 ENDED 도 새 id. 보류 중 삭제(forget) → 빈 값. 보류 중 관측 단절 → 그 ENDED 가
+            //    나간다(observation_cut 아님).
             OcclCfg c;
             c.reid = true;
             c.remap_at = 100;
             const OcclRun r = runOccl(c);
             const auto* en = r.nth(Ph::Ended, 0);
             CHECK(en && en->first == 149 && en->second.profile_id == "profile-papa" && en->second.profile_known,
-                  "33k: remapProfile reaches the held ENDED ('%s')", en ? en->second.profile_id.c_str() : "-");
+                  "33k: remapProfile reaches the held ENDED ('%s')", pid(en));
+            OcclCfg cf;
+            cf.reid = true;
+            cf.forget_at = 100;
+            const OcclRun rf = runOccl(cf);
+            const auto* enf = rf.nth(Ph::Ended, 0);
+            CHECK(rf.count(Ph::Ended) == 1 && enf && enf->first == 149 && tsFrame(enf) == 49 &&
+                      enf->second.profile_id.empty() && !enf->second.profile_known,
+                  "33k: forgetProfile during the hold empties the held ENDED ('%s', emitted %d want 149)", pid(enf),
+                  enf ? enf->first : -1);
+            // 삭제된 뒤에는 Re-ID 증거의 기준(episode 의 프로필)이 없다: B 가 제자리에서 사라졌고(b_until 59) 새 트랙이
+            // profile-dad 로 해석돼도(프레임 100 근처) 이어받지 못한다 → 새 트랙의 STARTED 판정(프레임 105)에 닫힌다.
+            OcclCfg cf2 = cf;
+            cf2.forget_at = 72;
+            cf2.b_until = 59;
+            cf2.new_from = 75;
+            const OcclRun rf2 = runOccl(cf2);
+            const auto* enf2 = rf2.nth(Ph::Ended, 0);
+            CHECK(rf2.count(Ph::Started) == 2 && enf2 && enf2->first == 105 && tsFrame(enf2) == 49 &&
+                      enf2->second.profile_id.empty() && rf2.st.occlusion_refused == 1,
+                  "33k: after forgetProfile there is no profile to match -> not carried over (STARTED %d want 2, ENDED "
+                  "emitted %d want 105, '%s', refused %lld)", rf2.count(Ph::Started), enf2 ? enf2->first : -1, pid(enf2),
+                  rf2.st.occlusion_refused);
             OcclCfg c2;
             c2.end_obs_at = 100;
             const OcclRun r2 = runOccl(c2);
@@ -4783,6 +5009,230 @@ namespace {
                       !std::get<graph::LoiteringData>(en2->second.payload).observation_cut,
                   "33k: endObservation flushes the held ENDED (emitted %d want 100, stamped %d want 49, not an "
                   "observation cut)", en2 ? en2->first : -1, tsFrame(en2));
+            CHECK(r2.st.occlusion_held == 1 && r2.st.occlusion_cut == 1 && r2.st.ended_lost == 0,
+                  "33k: stats held %lld cut %lld, F2 lost %lld (want 1/1/0)", r2.st.occlusion_held, r2.st.occlusion_cut,
+                  r2.st.ended_lost);
+        }
+        {   // l) 가려진 채 좌·우 변으로 나간 트랙은 보류하지 않는다: A 가 프레임 46..60 에 B 에 다 덮인 채 오른쪽 변까지 걸어가
+            //    사라짐(떠남 확정 = F2 보류 중) → 소멸(프레임 81)에 EXITED_FRAME 과 ENDED 가 바로 나간다. 그 뒤 A 의 자리에
+            //    생긴 새 트랙은 자기 STARTED.
+            OcclCfg c;
+            c.a_walks_out = true;
+            c.new_from = 85;
+            const OcclRun r = runOccl(c);
+            const auto* st = r.nth(Ph::Started, 0);
+            const auto* en = r.nth(Ph::Ended, 0);
+            CHECK(r.st.occlusion_held == 0 && st && en && en->second.track_id == st->second.track_id &&
+                      en->first >= 80 && en->first <= 82 && tsFrame(en) >= 45 && tsFrame(en) <= 47 &&
+                      r.transits(st->second.track_id) == 1,
+                  "33l: an occluded loss at the left/right edge is not held (held %lld want 0, ENDED emitted %d want "
+                  "80..82, stamped %d want 45..47, EXITED %d want 1)", r.st.occlusion_held, en ? en->first : -1,
+                  tsFrame(en), st ? r.transits(st->second.track_id) : -1);
+            CHECK(r.count(Ph::Started) == 2, "33l: the new track at A's place opens its own episode (STARTED %d want 2)",
+                  r.count(Ph::Started));
+        }
+        {   // m) S1 — 가린 B 가 그 자리에 선 채 B 의 트랙도 끊김(프레임 50..72 미검출 → A 와 함께 프레임 70 에 소멸), 프레임 73 에
+            //    새 id B′ 로 다시 잡힘. B′ 는 "새 트랙"이고 A 의 자리 2R 안에 정착하지만 가린 사람의 행방이 설명되지 않는다
+            //    → 이어받지 않는다: B′ 의 STARTED 판정(프레임 103)에 A 의 ENDED 가 원래 시각으로, B′ 는 자기 STARTED.
+            OcclCfg c;
+            c.b_stops = true;
+            c.b_miss_from = 50;
+            c.b_miss_until = 72;
+            refused(runOccl(c), "33m S1 (occluder's own track broke)", 103, 103, 103);
+            // Re-ID 가 켜져 있으면 B′ 가 B 의 프로필(profile-son)로 해석되는 순간(프레임 98 근처) 닫힌다. ENDED 는 A 의 이름.
+            OcclCfg c2 = c;
+            c2.reid = true;
+            const OcclRun r2 = runOccl(c2);
+            refused(r2, "33m S1 with Re-ID (new track resolves to the occluder's profile)", 95, 102, 103);
+            const auto* st2 = r2.nth(Ph::Started, 1);
+            const auto* en2 = r2.nth(Ph::Ended, 0);
+            CHECK(en2 && st2 && en2->second.profile_id == "profile-dad" && st2->second.profile_id == "profile-son",
+                  "33m: the ENDED is A's ('%s' want profile-dad), the STARTED is B's ('%s' want profile-son)", pid(en2),
+                  pid(st2));
+        }
+        {   // n) 가린 B 가 변에 닿기 전에 사라짐(b_until 59 = 제자리 소멸, 프레임 80) + A 의 자리에 새 트랙(프레임 75, 정착 85,
+            //    자격 90, STARTED 판정 105, Re-ID 해석 100 근처). 소거가 안 되므로 Re-ID 양성 증거만 이어받는다.
+            OcclCfg c;
+            c.b_until = 59;
+            c.new_from = 75;
+            c.new_until = 160;
+            refused(runOccl(c), "33n no Re-ID, occluder vanished in place", 105, 105, 105);
+            OcclCfg cd = c;      // A 의 프로필로 해석 → 그 프레임에 이어받음
+            cd.reid = true;
+            const OcclRun rd = runOccl(cd);
+            const auto* end = rd.nth(Ph::Ended, 0);
+            CHECK(oneEpisode(rd) && tsFrame(end) == 160 && end->second.profile_id == "profile-dad" &&
+                      rd.st.occlusion_refused == 0,
+                  "33n: the new track resolved to the episode's profile -> carried over (STARTED %d ENDED %d, ENDED "
+                  "frame %d want 160, '%s')", rd.count(Ph::Started), rd.count(Ph::Ended), tsFrame(end), pid(end));
+            OcclCfg cn = cd;     // 새 unknown 으로 해석 → 증거 아님 → STARTED 판정 때 이어받지 않음
+            cn.new_h = 251;
+            const OcclRun rn = runOccl(cn);
+            refused(rn, "33n new unknown is not evidence", 105, 105, 105);
+            const auto* stn = rn.nth(Ph::Started, 1);
+            CHECK(stn && stn->second.profile_id == "unknown-1", "33n: the new track is a NEW unknown ('%s')", pid(stn));
+            OcclCfg cm = cd;     // 다른 기존 프로필(profile-mom)로 해석 → 그 프레임에 닫힘
+            cm.new_h = 252;
+            refused(runOccl(cm), "33n resolved to another existing profile", 95, 104, 105);
+        }
+        {   // o) 소거가 되는 경우(B 는 변으로 나감)의 Re-ID: 새 트랙이 걸어 들어와(프레임 75..101, 해석 100 근처) 해석된 뒤
+            //    정착(프레임 109 — 멈추기 두 프레임 전부터 반경 안)한다.
+            OcclCfg c;
+            c.reid = true;
+            c.new_from = 75;
+            c.new_walk = 26;
+            c.new_until = 160;
+            c.new_h = 251;       // 새 unknown → 막지 않는다
+            const OcclRun rn = runOccl(c);
+            const auto* enn = rn.nth(Ph::Ended, 0);
+            CHECK(oneEpisode(rn) && enn->second.profile_id == "unknown-1" && !enn->second.profile_known,
+                  "33o: a NEW unknown does not block the carry-over when the occluder is accounted for (STARTED %d "
+                  "ENDED %d, '%s' want unknown-1)", rn.count(Ph::Started), rn.count(Ph::Ended), pid(enn));
+            const auto blocked = [&](int h, const char* name) {
+                OcclCfg cb = c;
+                cb.new_h = h;
+                const OcclRun r = runOccl(cb);
+                const auto* st = r.nth(Ph::Started, 0);
+                const auto* st2 = r.nth(Ph::Started, 1);
+                const auto* en = st ? r.ended(seq(st)) : nullptr;
+                CHECK(r.count(Ph::Started) == 2 && en && st2 && en->second.track_id == st->second.track_id &&
+                          tsFrame(en) == 49 && en->first == 109 && st2->first == 129 &&
+                          r.transits(st2->second.track_id) == 1 && r.st.occlusion_refused == 1 &&
+                          r.st.occlusion_carried == 0,
+                      "33o: %s -> blocked even though the occluder left (STARTED %d want 2, A's ENDED emitted %d want "
+                      "109 stamped %d want 49, own STARTED at %d want 129, Transit %d want 1, refused %lld)", name,
+                      r.count(Ph::Started), en ? en->first : -1, tsFrame(en), st2 ? st2->first : -1,
+                      st2 ? r.transits(st2->second.track_id) : -1, r.st.occlusion_refused);
+            };
+            blocked(500, "resolved to the occluder's profile");
+            blocked(252, "resolved to another existing profile");
+            c.new_h = 250;
+            const OcclRun rd = runOccl(c);
+            CHECK(oneEpisode(rd) && rd.nth(Ph::Ended, 0)->second.profile_id == "profile-dad",
+                  "33o: resolved to the episode's profile -> carried over (STARTED %d ENDED %d)", rd.count(Ph::Started),
+                  rd.count(Ph::Ended));
+        }
+        {   // p) 12/3 파일 4 의 151.5 s 모양: B 가 오른쪽 변으로 나가고(마지막 관측 프레임 60) 바로 다음 프레임(61)에 가려졌던
+            //    사람이 새 트랙으로 잡힌다. B 는 새 트랙이 생긴 뒤 관측되지 않았지만 변으로 나갔다 → B 의 소멸(프레임 81)에
+            //    나간 것이 확인되면 이어받는다(새 트랙의 STARTED 판정 91 보다 앞).
+            OcclCfg c;
+            c.new_from = 61;
+            c.new_x = 680;
+            c.new_until = 130;
+            const OcclRun r = runOccl(c);
+            const auto* en = r.nth(Ph::Ended, 0);
+            CHECK(oneEpisode(r) && tsFrame(en) == 130 && std::fabs(dwell(en) - 13.0f) < 0.05f && r.carried_at == 81,
+                  "33p: the occluder left by the edge one frame before the new track appeared -> carried over (STARTED "
+                  "%d ENDED %d, ENDED frame %d, dwell %.2f) when its exit is known (frame %d want 81)",
+                  r.count(Ph::Started), r.count(Ph::Ended), tsFrame(en), dwell(en), r.carried_at);
+            // 대조: 같은 간격인데 B 가 변에 닿기 전에 사라짐(마지막 관측 59, 새 트랙 60) → 이어받지 않음(STARTED 판정 90)
+            OcclCfg c2 = c;
+            c2.b_until = 59;
+            c2.new_from = 60;
+            refused(runOccl(c2), "33p control (occluder vanished short of the edge)", 90, 90, 90);
+        }
+        {   // q) 보류 2개 + 새 트랙 1개. A1 (600) 과 A2 (760) 가 함께 앉아 있다가 B 에 가려져(0.4 / 1.0) 함께 사라짐.
+            //    새 트랙은 두 자리 모두 2R 안. 가까운 자리의 episode 를 이어받고 다른 보류는 그대로 남아 시간 초과로 닫힌다.
+            const auto two = [&](int new_x, int b_until) {
+                OcclCfg c;
+                c.a2 = true;
+                c.new_from = 75;
+                c.new_x = new_x;
+                c.new_until = 130;
+                c.b_until = b_until;
+                return runOccl(c);
+            };
+            {   // A2 에 가깝다(40 px 대 120 px) → 늦게 열린 episode 여도 A2 의 것
+                const OcclRun r = two(720, 60);
+                const auto* s1 = r.startedAt(600);
+                const auto* s2 = r.startedAt(760);
+                const auto* e1 = r.ended(seq(s1));
+                const auto* e2 = r.ended(seq(s2));
+                CHECK(r.count(Ph::Started) == 2 && r.count(Ph::Ended) == 2 && s1 && s2 && e1 && e2 &&
+                          e2->second.track_id != s2->second.track_id && tsFrame(e2) == 130 &&
+                          e1->second.track_id == s1->second.track_id && tsFrame(e1) == 49 && e1->first == 149,
+                      "33q: the new track takes the nearer hold (A2's ENDED on the new track at frame %d want 130; A1's "
+                      "ENDED stamped %d want 49, emitted %d want 149; STARTED %d ENDED %d)", tsFrame(e2), tsFrame(e1),
+                      e1 ? e1->first : -1, r.count(Ph::Started), r.count(Ph::Ended));
+                CHECK(r.st.occlusion_held == 2 && r.st.occlusion_carried == 1 && r.st.occlusion_expired == 1 &&
+                          r.st.occlusion_refused == 0,
+                      "33q: stats held %lld carried %lld expired %lld refused %lld (want 2/1/1/0)", r.st.occlusion_held,
+                      r.st.occlusion_carried, r.st.occlusion_expired, r.st.occlusion_refused);
+            }
+            {   // 두 자리에서 같은 거리(80 px) → 오래된 episode(작은 seq)
+                const OcclRun r = two(680, 60);
+                const auto* s1 = r.startedAt(600);
+                const auto* s2 = r.startedAt(760);
+                const auto* old_s = seq(s1) < seq(s2) ? s1 : s2;
+                const auto* new_s = seq(s1) < seq(s2) ? s2 : s1;
+                const auto* eo = r.ended(seq(old_s));
+                const auto* en = r.ended(seq(new_s));
+                CHECK(s1 && s2 && eo && en && seq(s1) != seq(s2) && eo->second.track_id != old_s->second.track_id &&
+                          tsFrame(eo) == 130 && en->second.track_id == new_s->second.track_id && en->first == 149,
+                      "33q: equal distance -> the older episode is taken (its ENDED at frame %d want 130 on the new "
+                      "track; the other emitted %d want 149)", tsFrame(eo), en ? en->first : -1);
+            }
+            {   // 가를 수 없음(B 가 제자리에서 사라짐) → 새 트랙의 STARTED 판정(프레임 105)에 두 보류 모두 닫힌다
+                const OcclRun r = two(680, 59);
+                const auto* s1 = r.startedAt(600);
+                const auto* s2 = r.startedAt(760);
+                const auto* e1 = r.ended(seq(s1));
+                const auto* e2 = r.ended(seq(s2));
+                CHECK(r.count(Ph::Started) == 3 && e1 && e2 && e1->first == 105 && e2->first == 105 &&
+                          tsFrame(e1) == 49 && tsFrame(e2) == 49 && r.st.occlusion_held == 2 &&
+                          r.st.occlusion_refused == 2 && r.st.occlusion_carried == 0,
+                      "33q: undecidable -> both holds close at the new track's STARTED (STARTED %d want 3, ENDED "
+                      "emitted %d/%d want 105, refused %lld want 2)", r.count(Ph::Started), e1 ? e1->first : -1,
+                      e2 ? e2->first : -1, r.st.occlusion_refused);
+            }
+        }
+        {   // r) 연쇄: A → 새 트랙 N1(프레임 75..136, 이어받음 90) → N1 도 지나가는 C 에 가려져(프레임 136 에 0.4) 사라짐 →
+            //    C 는 오른쪽 변으로 나감(프레임 147) → 새 트랙 N2(프레임 160..200)가 다시 이어받음. STARTED 1, ENDED 1.
+            OcclCfg c;
+            c.new_from = 75;
+            c.new_until = 136;
+            c.frames = 240;
+            c.extra = [](int i, std::vector<inference::Detection>& d) {
+                if (i >= 120 && i <= 147) d.push_back(det(660 - 40 * (136 - i), 150, 200, 500));   // C
+                if (i >= 160 && i <= 200) d.push_back(det(600, 300, 100, 250));                    // N2
+            };
+            const OcclRun r = runOccl(c);
+            const auto* st = r.nth(Ph::Started, 0);
+            const auto* en = r.nth(Ph::Ended, 0);
+            CHECK(r.count(Ph::Started) == 1 && r.count(Ph::Ended) == 1 && st && en && seq(en) == seq(st) &&
+                      startNs(en) == startNs(st) && tsFrame(en) == 200 && std::fabs(dwell(en) - 20.0f) < 0.05f,
+                  "33r: chained carry-over keeps one episode (STARTED %d ENDED %d, ENDED frame %d want 200, dwell %.2f "
+                  "want 20.0)", r.count(Ph::Started), r.count(Ph::Ended), tsFrame(en), dwell(en));
+            CHECK(r.st.occlusion_held == 2 && r.st.occlusion_carried == 2, "33r: stats held %lld carried %lld (want 2/2)",
+                  r.st.occlusion_held, r.st.occlusion_carried);
+        }
+        {   // s) 가린 트랙이 둘: 지나가는 B(0.4, 변으로 나감)와 옆에 서 있던 B2(0.5, 프레임 22..49 뒤 제자리에서 사라짐).
+            //    둘 다 설명돼야 한다 — B2 의 조각일 수 있으므로 이어받지 않는다(B 만 있으면 a 처럼 이어받는다).
+            OcclCfg c;
+            c.new_from = 75;
+            c.extra = [](int i, std::vector<inference::Detection>& d) {
+                if (i >= 22 && i <= 49) d.push_back(det(650, 250, 150, 350));
+            };
+            refused(runOccl(c), "33s two occluders, one vanished in place", 105, 105, 105);
+        }
+        {   // t) 시작할 때의 설정 경고: 트랙 유지 시간이 dwell 이상이면 새 트랙의 STARTED 가 옛 트랙의 소멸보다 먼저 나갈 수
+            //    있고, 병합 창 이상이면 보류 자체가 없다.
+            const auto warns = [](float max_missed, float cover_min, const char* needle) {
+                LogCapture cap;
+                graph::SpatioTemporalGraph::Params p{};
+                p.tracker.max_missed_sec = max_missed;
+                p.occlusion_cover_min = cover_min;
+                graph::SpatioTemporalGraph g(kW, kH, p);
+                return cap.count(needle);
+            };
+            const char* kDwell = "TRACKER_MAX_MISSED_SEC(3) >= GRAPH_LOITER_DWELL_SEC(3)";
+            const char* kMerge = "TRACKER_MAX_MISSED_SEC(10) >= GRAPH_LOITER_MERGE_SEC(10)";
+            CHECK(warns(3.0f, 0.3f, kDwell) == 1 && warns(10.0f, 0.3f, kMerge) == 1,
+                  "33t: a warning when max_missed >= dwell (%zu want 1) and when max_missed >= merge window (%zu want 1)",
+                  warns(3.0f, 0.3f, kDwell), warns(10.0f, 0.3f, kMerge));
+            CHECK(warns(2.0f, 0.3f, "TRACKER_MAX_MISSED_SEC") == 0 && warns(3.0f, 0.0f, "TRACKER_MAX_MISSED_SEC") == 0,
+                  "33t: no warning with the defaults (%zu) or with carry-over off (%zu)",
+                  warns(2.0f, 0.3f, "TRACKER_MAX_MISSED_SEC"), warns(3.0f, 0.0f, "TRACKER_MAX_MISSED_SEC"));
         }
     }
 
