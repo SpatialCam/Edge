@@ -427,6 +427,28 @@ namespace edge::graph {
             // 동반 대상은 상태 기계를 거치지 않아 오검출이 그대로 실린다. Re-ID min_hits(5)·min_track_sec(1.5 s) 보다 낮게:
             // 막 들어온 사람도 장면에는 넣는다(5fps 에서 ≈0.6s, 30fps 에서 ≈0.1s).
             int scene_min_hits = 3;
+            // 잠깐 보인 트랙 제외 (GRAPH_MIN_SEEN_SEC, 사용자 결정 12-04). 트랙의 자격 = 관측 누적 시간(Track::seen_ns —
+            // 매칭된 프레임의 프레임 간격 합, 미관측 구간 제외) ≥ 이 값 이거나 정체성이 해석됨(profile_id 있음).
+            // 자격이 있는 트랙만 (1) 동반 대상(Event.present)에 실리고 (2) Loitering STARTED · Transit Settled/ExitedFrame 의
+            // 주체가 된다. 0 = 끔(기존 동작: present 는 hits 만, 주체 조건 없음).
+            //  - 나이(ts − first_seen)가 아닌 이유(ReIdPolicy::min_track_sec 와 같음): 트랙은 미관측인 채 max_missed_sec(2 s)
+            //    까지 살아 있어 깜빡이는 정적 오검출은 나이만 쌓인다. 12/3 재생 1번 trk 23(화면 왼쪽 위 고정 오검출):
+            //    관측 26 프레임 → 1.9 s 미관측 → 1 프레임 재관측에 dwell 3.2 s 로 STARTED 가 나갔다(dwell 은 구간
+            //    시작부터의 경과 시간이라 미관측 구간도 센다). 관측 누적은 약 0.87 s 뿐이다.
+            //  - Loitering STARTED: dwell 이 찼어도 자격이 없으면 내지 않고(episode 도 열지 않음 → ENDED 도 없음), 같은 구간에서
+            //    자격이 생기는 프레임에 낸다(미룸 — 가림이 잦은 실제 사람은 늦게라도 나간다). 시각은 그 판정 프레임 기준.
+            //  - Transit Settled: 정착했을 때 자격이 없으면 같은 구간에서 자격이 생길 때 낸다. 그 전에 구간이 끝나면 없음.
+            //    ExitedFrame: 소멸한 트랙이 끝내 자격이 없었으면 없음.
+            //  - Loitering ENDED 는 따로 보지 않는다: STARTED 가 나간 episode 만 닫으므로 짝이 맞는다. 자격은 한번 얻으면
+            //    유지한다(프로필 삭제로 정체성이 초기화돼도 열린 episode 는 닫힌다).
+            //  - Fall 은 주체 조건 면제(안전 이벤트). Fall 판정은 window 안의 직립 표본 + 하강 + 누운 비율이 필요해 정적
+            //    오검출이 만들기 어렵고, 넘어지는 순간 트랙이 끊겨 새 트랙이 되면(관측 누적 0 부터) 조건이 진짜 넘어짐을
+            //    지운다(12/3 재생 4번 Fall 2건의 판정 프레임에는 관측 0.5–0.6 s 짜리 새 트랙이 함께 있었다 [계산]).
+            //    Fall 의 present 에는 같은 장면 조건이 적용된다. UnknownDetected 는 해석된 트랙이라 해당 없음.
+            //  - Re-ID 겹침 게이트(maxOverlap)의 상대 조건은 그대로 hits 만 본다(다른 목적).
+            // 기본 1.5 s = Re-ID warm-up(min_track_sec)과 같은 값. 근거 [계산: runs/W2/item2_min_seen.py, 12/3 재생 8회]:
+            // 오검출 동반 3건·오검출 주체 STARTED/ENDED 1쌍이 빠지고, 0.1–0.2 s 조각 트랙의 EXITED 3건이 빠진다.
+            float min_seen_sec = 1.5f;
 
             // ---- 그룹 NMS (tracker 입력 직전) ----
             // YOLO NMS 는 클래스별이라 한 동물에 cat·dog 박스가 함께 남고, 트랙이 2개 생긴다
@@ -561,6 +583,9 @@ namespace edge::graph {
             std::vector<spatial::Point3D> ref;    // 첫 K 개 평활값 → 판정 기준점(고정, creep 방지)
             std::deque<spatial::Point3D> samples; // 구간 내 평활값 → 구간 좌표(A/B)
             bool settled = false;                 // dwell ≥ settle_sec 도달
+            // 정착했지만 Transit Settled 판정을 아직 못 함: 주체 자격(min_seen_sec)이 없어 미룬 것. 같은 구간에서 자격이
+            // 생기면 그때 판정하고, 구간이 먼저 끝나면 버린다(출발점 A 는 이 구간으로 바뀐다).
+            bool transit_open = false;
             bool loiter_fired = false;            // 구간당 1회 (Started 발생 = episode 열림)
             std::uint64_t episode_seq = 0;        // loiter_fired 시 부여 → Ended 가 같은 값
             // F2: episode 가 처음 열린 구간의 2D 기준점. 이어 붙인 구간도 물려받는다 → "원래 자리" 판정은 항상
@@ -620,6 +645,8 @@ namespace edge::graph {
             std::string inside_profile_id;
             bool inside_profile_known = false;
             std::optional<PendingEnd> pending;    // F2 보류 Ended (트랙당 최대 1개)
+            // 주체 자격(Params::min_seen_sec). 관측 프레임마다 갱신, 한번 true 면 유지(트랙 소멸 뒤 판정에도 쓴다).
+            bool qualified = false;
 
             Loc lastLoc() const;
         };
@@ -680,6 +707,8 @@ namespace edge::graph {
         std::optional<TransitData> makeTransit(const Loc& a, const Loc& b,
                                                TransitEnd end) const;
         bool isSettleClass(int class_id) const;
+        // 잠깐 보인 트랙이 아닌가(Params::min_seen_sec): 관측 누적 ≥ 값 또는 정체성 해석됨. 끔(0)이면 항상 true.
+        bool qualifiedTrack(const Track& t) const;
 
         // 내보내는 정체성 — 주체(Event.profile_*)와 동반(SceneObject.profile_*)이 같은 규칙을 쓴다
         // (proto: 두 필드는 같은 의미). 그 프레임에 Re-ID 대상 클래스로 관측됐을 때만 실린다.
@@ -691,7 +720,7 @@ namespace edge::graph {
         };
         ExportedIdentity exportedIdentity(const Track& t) const;
 
-        // 이번 프레임 장면: 관측된(missed=0) event_classes 트랙 중 hits ≥ scene_min_hits, 정렬.
+        // 이번 프레임 장면: 관측된(missed=0) event_classes 트랙 중 hits ≥ scene_min_hits 이고 자격(min_seen_sec) 있는 것, 정렬.
         // 상한·주체 제외는 이벤트별로 companions() 에서 (주체가 장면 안에 있으면 상한 1칸을 먹지 않게).
         using ScenePtr = std::shared_ptr<const std::vector<SceneObject>>;
         ScenePtr snapshotScene() const;
@@ -750,6 +779,7 @@ namespace edge::graph {
         // scene (present)
         int scene_max_objects_;
         int scene_min_hits_;
+        std::uint64_t min_seen_ns_;   // 0 = 끔
         // group NMS
         std::set<int> group_nms_classes_;
         float group_nms_iou_;

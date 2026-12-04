@@ -354,6 +354,7 @@ int main() {
         overridden += override_if_set(graph_params.fall_z_consistency,   g.fall_z_consistency);
         overridden += override_if_set(graph_params.scene_max_objects,    g.scene_max_objects);
         overridden += override_if_set(graph_params.scene_min_hits,       g.scene_min_hits);
+        overridden += override_if_set(graph_params.min_seen_sec,         g.min_seen_sec);
         overridden += override_if_set(graph_params.group_nms_classes,    g.group_nms_classes);
         overridden += override_if_set(graph_params.group_nms_iou,        g.group_nms_iou);
 

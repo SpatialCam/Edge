@@ -172,6 +172,7 @@ namespace edge::graph {
           // 음수 = 0(끔), hits 는 1 이상 (갓 생성 트랙 hits=1)
           scene_max_objects_(std::max(0, params.scene_max_objects)),
           scene_min_hits_(std::max(1, params.scene_min_hits)),
+          min_seen_ns_(toNs(std::max(0.0f, params.min_seen_sec))),
           group_nms_classes_(std::move(params.group_nms_classes)),
           group_nms_iou_(params.group_nms_iou),
           reid_(reid),
@@ -259,6 +260,11 @@ namespace edge::graph {
         else
             spdlog::info("graph: scene present ON (max={}, min_hits={})",
                          scene_max_objects_, scene_min_hits_);
+        if (min_seen_ns_ > 0)
+            spdlog::info("graph: briefly seen tracks excluded from companions and from Loitering/Transit subjects "
+                         "(observed < {:.2f}s and unresolved; Fall exempt)", min_seen_ns_ / 1e9);
+        else
+            spdlog::info("graph: min_seen_sec=0 — no observed-time condition on companions or subjects");
         spdlog::info("graph: tracker class gate {} ({} group(s)), group NMS {} ({} classes, iou={})",
                      tracker_.classGateEnabled() ? "ON" : "OFF", params.tracker.class_groups.size(),
                      group_nms_classes_.empty() ? "OFF" : "ON", group_nms_classes_.size(), group_nms_iou_);
@@ -853,6 +859,10 @@ namespace edge::graph {
         return event_classes_.empty() || event_classes_.count(class_id) > 0;
     }
 
+    bool SpatioTemporalGraph::qualifiedTrack(const Track& t) const {
+        return min_seen_ns_ == 0 || t.seen_ns >= min_seen_ns_ || !t.profile_id.empty();
+    }
+
     SpatioTemporalGraph::ExportedIdentity SpatioTemporalGraph::exportedIdentity(const Track& t) const {
         // Re-ID 비대상 클래스로 관측된 프레임이면 빈 값 (proto: "비대상 클래스면 빈 값").
         // YOLO 클래스 흔들림(사람 → 개)에 사람 프로필이 개 박스로 나가던 것 [실측-MX450 dog1 e2e].
@@ -869,6 +879,7 @@ namespace edge::graph {
             if (t.missed_frames > 0) continue;
             if (!isSettleClass(t.class_id)) continue;   // 가구 등 정적 객체 제외
             if (t.hits < scene_min_hits_) continue;     // 1~2 프레임 오검출 깜빡임
+            if (!qualifiedTrack(t)) continue;           // 잠깐 보인 트랙(관측 누적 < min_seen_sec, 미해석)
             ExportedIdentity id = exportedIdentity(t);   // 주체와 같은 규칙
             scene->push_back(SceneObject{t.track_id, t.class_id, t.box, std::move(id.profile_id), id.known});
         }
@@ -940,6 +951,7 @@ namespace edge::graph {
             EventState& st = state_[id];
             SettleState& ss = st.settle;
             ss.class_id = trk.class_id;
+            ss.qualified = ss.qualified || qualifiedTrack(trk);   // 주체 자격 — 한번 얻으면 유지
             const auto s3 = smoothPosition(trk, ss.pos_hist, ts_ns);
             // 가구 기준 위치: 이번 프레임 판정 → 기록 (이벤트별 시점의 다수결은 이 기록에서)
             std::vector<int> place_abstain;   // 깊이가 없어 ON 을 못 정한 가구 (착석 완충 자리)
@@ -1246,23 +1258,26 @@ namespace edge::graph {
             // F2: 보류 Ended 가 있으면 먼저 정리. 같은 자리 재정착이면 episode 를 잇고 Transit 도 없다
             // (같은 자리 = 2D 반경 ×2 안 < 2D Transit 거리라 F1 에서도 Transit 이 아니지만 명시적으로 막는다).
             const bool merged = resolvePending(ss, seg, r);
-            if (ss.origin) {
-                if (!merged) {
-                    // 시각 = 판정(도착 + settle) − lead_transit. 기본값이면 구간 시작 − 0.5 s 로, 같은 구간 STARTED
-                    // (판정 − dwell − lead_loiter = 구간 시작 − 0.5 s)와 같은 시각(프레임 반올림 ±1)이 된다. box·keyframe 은 판정 프레임.
-                    if (auto d = makeTransit(*ss.origin, seg.loc(), TransitEnd::Settled)) {
-                        r.transit = Event::transit(trk.track_id, trk.class_id, trk.box, backFrom(ts_ns, lead_transit_ns_), *d);
-                        r.transit->judged_ns = ts_ns;
-                    }
-                }
-                ss.origin.reset();
+            if (merged) ss.origin.reset();
+            seg.transit_open = static_cast<bool>(ss.origin);
+        }
+        // Transit Settled 판정: 정착 프레임에, 주체 자격(min_seen_sec)이 없으면 같은 구간에서 자격이 생기는 프레임에.
+        if (seg.transit_open && ss.origin && ss.qualified) {
+            // 시각 = 판정(도착 + settle) − lead_transit. 기본값이면 구간 시작 − 0.5 s 로, 같은 구간 STARTED
+            // (판정 − dwell − lead_loiter = 구간 시작 − 0.5 s)와 같은 시각(프레임 반올림 ±1)이 된다. box·keyframe 은 판정 프레임.
+            if (auto d = makeTransit(*ss.origin, seg.loc(), TransitEnd::Settled)) {
+                r.transit = Event::transit(trk.track_id, trk.class_id, trk.box, backFrom(ts_ns, lead_transit_ns_), *d);
+                r.transit->judged_ns = ts_ns;
             }
+            ss.origin.reset();
+            seg.transit_open = false;
         }
 
         // settle_sec ≥ loiter_dwell_sec 설정이면 정착 전에 Started 시점이 온다 → 그 전에 보류부터 정리
         if (!seg.loiter_fired && dwell_ns >= loiter_dwell_ns_ && ss.pending) resolvePending(ss, seg, r);
 
-        if (!seg.loiter_fired && dwell_ns >= loiter_dwell_ns_) {
+        // 주체 자격이 없으면 dwell 이 찼어도 내지 않는다(episode 도 열지 않음) — 자격이 생기는 프레임에 낸다.
+        if (!seg.loiter_fired && dwell_ns >= loiter_dwell_ns_ && ss.qualified) {
             seg.loiter_fired = true; // 구간당 1회(밀려도 소비)
             // episode 는 arbitration 에 밀려 Started 가 안 나가도 열린다 → Ended 는 나간다.
             // 서버는 Started 없는 Ended 를 받을 수 있음(드묾: 같은 프레임 Fall/Transit).
@@ -1371,6 +1386,8 @@ namespace edge::graph {
         // 경계가 아닌 곳에서 사라짐(가림/미검출/문 안으로)은 Transit 아님.
         // 경계 = 기본은 좌·우 변만(exit_edges_lr): 위·아래 변에만 닿은 소멸은 경계 밖 소멸과 같다.
         if (!atExitEdge(ss.last_box)) return std::nullopt;
+        // 잠깐 보인 트랙(끝내 자격 없음)은 이탈의 주체가 아니다 — 0.1 s 짜리 조각 트랙이 "나갔다"가 되지 않게.
+        if (!ss.qualified) return std::nullopt;
 
         // A: 마지막 구간이 정착 상태였거나 입장 구간이면 그 구간 자체,
         //    아니면(이동 중 이탈) 보존된 A.

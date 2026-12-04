@@ -65,6 +65,12 @@
 //  27) ExitedFrame 으로 치는 변(GRAPH_EXIT_EDGES, 기본 lr): a) 위·아래 변에만 닿은 채(화면 가운데) 소멸 → lr 이면 Transit 없음,
 //      all 이면 EXITED(예전 동작) b) 왼쪽·오른쪽 변에 닿아 소멸 → 두 모드 모두 EXITED c) 위·아래 소멸에서도 열린 체류는
 //      ENDED 로 닫힌다(경계 밖 소멸과 같음) d) 기본값 lr
+//  28) 잠깐 보인 트랙 제외(GRAPH_MIN_SEEN_SEC, 기본 1.5): 자격 = 관측 누적 ≥ 값 또는 정체성 해석
+//      a) 동반: 관측 0.8 s 트랙은 present 에서 빠지고 1.8 s 트랙은 남는다(끔이면 둘 다) b) 12/3 1번 trk 23 재현: 관측 0.8 s →
+//      미관측 1.9 s → 1 프레임 재관측에 dwell 이 차도 STARTED·ENDED 없음(끔이면 둘 다 나감) c) 같은 구간에서 관측이 1.5 s 가
+//      되면 그 프레임에 STARTED(미룸), 뒤에 ENDED 짝 d) 해석된 트랙은 관측 시간이 짧아도 주체·동반 e) Transit SETTLED 도
+//      자격이 생기는 프레임으로 미룸, 그 전에 구간이 끝나면 없음 f) 0.5 s 짜리 트랙의 ExitedFrame 없음 g) Fall 은 면제
+//      (관측 0.7 s 에도 나감), Fall 의 present 는 같은 조건 h) 기본값 1.5
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -177,6 +183,9 @@ namespace {
         // F1 반대(먼 2D 이동 = 즉시 떠남)는 끔: 기존 시나리오는 20 px/프레임 걷기·settle 0.2 s 로 떠남 대기(1 s)의 프레임
         // 단위 시각(Ended·보류 만료·중간 정착 Transit)을 확인한다. 이 규칙은 [25] 가 따로 켜서 확인.
         p.move_2d_far_k = 0.0f;
+        // 잠깐 보인 트랙 제외(min_seen_sec)도 끔: 기존 시나리오는 몇 프레임짜리 트랙의 동반·주체 판정 프레임을 확인한다.
+        // 이 규칙은 [28] 이 따로 켜서 확인.
+        p.min_seen_sec = 0.0f;
         return p;
     }
 
@@ -3712,6 +3721,207 @@ namespace {
         }
     }
 
+    // ================= 28: 잠깐 보인 트랙 제외 (GRAPH_MIN_SEEN_SEC) =================
+    struct SeenRun {
+        std::vector<Event> all;
+        std::vector<int> at;   // all[k] 가 나온 프레임
+        int count(EventType t, int phase_or_end = -1) const {
+            int n = 0;
+            for (const auto& e : all) {
+                if (e.type != t) continue;
+                if (t == EventType::Loitering && phase_or_end >= 0 &&
+                    static_cast<int>(std::get<graph::LoiteringData>(e.payload).phase) != phase_or_end) continue;
+                if (t == EventType::Transit && phase_or_end >= 0 &&
+                    static_cast<int>(std::get<graph::TransitData>(e.payload).end) != phase_or_end) continue;
+                ++n;
+            }
+            return n;
+        }
+        int frameOf(EventType t, int phase_or_end = -1) const {
+            for (std::size_t k = 0; k < all.size(); ++k) {
+                const auto& e = all[k];
+                if (e.type != t) continue;
+                if (t == EventType::Loitering && phase_or_end >= 0 &&
+                    static_cast<int>(std::get<graph::LoiteringData>(e.payload).phase) != phase_or_end) continue;
+                if (t == EventType::Transit && phase_or_end >= 0 &&
+                    static_cast<int>(std::get<graph::TransitData>(e.payload).end) != phase_or_end) continue;
+                return at[k];
+            }
+            return -1;
+        }
+    };
+    // boxes(i) = 프레임 i 의 검출들(빈 벡터 = 아무도 없음). frames 프레임을 돌린다.
+    SeenRun runSeen(const graph::SpatioTemporalGraph::Params& p, int frames,
+                    const std::function<std::vector<inference::Detection>(int)>& boxes,
+                    graph::IReIdExtractor* ex = nullptr, graph::IProfileGallery* gal = nullptr) {
+        graph::SpatioTemporalGraph g(kW, kH, p, ex, gal);
+        const cv::Mat frame(kH, kW, CV_8UC3, cv::Scalar(0, 0, 0));
+        SeenRun r;
+        for (int i = 0; i < frames; ++i) {
+            auto d = boxes(i);
+            for (auto& e : g.update(d, (i + 1) * kStep, ex ? frame : cv::Mat())) {
+                r.all.push_back(std::move(e));
+                r.at.push_back(i);
+            }
+        }
+        return r;
+    }
+
+    void testMinSeen() {
+        std::printf("[28] briefly seen tracks are not companions or Loitering/Transit subjects (GRAPH_MIN_SEEN_SEC)\n");
+        constexpr int kStarted = static_cast<int>(graph::LoiterPhase::Started);
+        constexpr int kEnded = static_cast<int>(graph::LoiterPhase::Ended);
+        constexpr int kSettledEnd = static_cast<int>(graph::TransitEnd::Settled);
+        constexpr int kExitedEnd = static_cast<int>(graph::TransitEnd::ExitedFrame);
+        CHECK(graph::SpatioTemporalGraph::Params{}.min_seen_sec == 1.5f, "28h: default min_seen_sec = 1.5");
+
+        {   // a) 동반: A 는 프레임 0 부터(dwell 2.0 s → STARTED 프레임 20). C 는 프레임 2 부터(관측 1.8 s), B 는 프레임 12 부터(0.8 s)
+            for (const float min_seen : {1.5f, 0.0f}) {
+                auto p = baseParams();
+                p.min_seen_sec = min_seen;
+                p.loiter_dwell_sec = 2.0f;
+                int c_id = -1, b_id = -1;
+                const SeenRun r = runSeen(p, 24, [&](int i) {
+                    std::vector<inference::Detection> d{det(100, 100, 100, 250)};
+                    if (i >= 2) d.push_back(det(500, 100, 100, 250));
+                    if (i >= 12) d.push_back(det(900, 100, 100, 250));
+                    return d;
+                });
+                // 트랙 id: A 0, C 1, B 2 (생성 순서)
+                c_id = 1; b_id = 2;
+                const Event* st = nullptr;
+                for (const auto& e : r.all)
+                    if (e.type == EventType::Loitering && e.track_id == 0 &&
+                        std::get<graph::LoiteringData>(e.payload).phase == graph::LoiterPhase::Started) st = &e;
+                const std::vector<int> want = min_seen > 0.0f ? std::vector<int>{c_id} : std::vector<int>{c_id, b_id};
+                CHECK(st && ids(st->present) == want, "28a: min_seen %.1f -> present %s (want %s)", min_seen,
+                      st ? str(ids(st->present)).c_str() : "-", str(want).c_str());
+            }
+        }
+        // b·c) 관측 프레임 0..8(누적 0.8 s) → 미관측 19 프레임(1.9 s) → 프레임 28 재관측(dwell 2.8 s ≥ 2.5, 누적 0.9 s)
+        const auto flicker = [](int last) {
+            return [last](int i) {
+                std::vector<inference::Detection> d;
+                if (i <= 8 || (i >= 28 && i <= last)) d.push_back(det(100, 100, 100, 250));
+                return d;
+            };
+        };
+        for (const float min_seen : {1.5f, 0.0f}) {   // b) 재관측 1 프레임 뒤 소멸
+            auto p = baseParams();
+            p.min_seen_sec = min_seen;
+            p.tracker.max_missed_sec = 2.0f;
+            p.loiter_dwell_sec = 2.5f;
+            const SeenRun r = runSeen(p, 60, flicker(28));
+            const int st = r.count(EventType::Loitering, kStarted), en = r.count(EventType::Loitering, kEnded);
+            if (min_seen > 0.0f)
+                CHECK(st == 0 && en == 0, "28b: flicker (0.9 s observed, dwell 2.8 s) -> no STARTED/ENDED (%d/%d)", st, en);
+            else
+                CHECK(st == 1 && en == 1 && r.frameOf(EventType::Loitering, kStarted) == 28,
+                      "28b control: off -> STARTED on the re-observed frame and ENDED (%d/%d, frame %d)", st, en,
+                      r.frameOf(EventType::Loitering, kStarted));
+        }
+        {   // c) 재관측이 이어지면 누적 1.5 s 가 되는 프레임(28 + 6 = 34)에 STARTED, 소멸 뒤 ENDED
+            auto p = baseParams();
+            p.tracker.max_missed_sec = 2.0f;
+            p.loiter_dwell_sec = 2.5f;
+            p.min_seen_sec = 1.5f;
+            const SeenRun r = runSeen(p, 80, flicker(40));
+            const Event* st = nullptr;
+            for (const auto& e : r.all)
+                if (e.type == EventType::Loitering &&
+                    std::get<graph::LoiteringData>(e.payload).phase == graph::LoiterPhase::Started) st = &e;
+            CHECK(r.count(EventType::Loitering, kStarted) == 1 && r.frameOf(EventType::Loitering, kStarted) == 34,
+                  "28c: STARTED deferred to the frame the track reaches 1.5 s observed (frame %d want 34, count %d)",
+                  r.frameOf(EventType::Loitering, kStarted), r.count(EventType::Loitering, kStarted));
+            CHECK(st && frameIndex(st->judgedNs()) == 34 &&
+                      st->timestamp_ns == st->judgedNs() - 3'000'000'000ULL &&
+                      std::fabs(std::get<graph::LoiteringData>(st->payload).dwell_sec - 3.4f) < 0.01f,
+                  "28c: deferred STARTED is stamped from its judged frame (judged - dwell 2.5 - lead 0.5), dwell_sec = real %.2f",
+                  st ? std::get<graph::LoiteringData>(st->payload).dwell_sec : -1.0f);
+            CHECK(r.count(EventType::Loitering, kEnded) == 1, "28c: the deferred STARTED still gets its ENDED (%d)",
+                  r.count(EventType::Loitering, kEnded));
+        }
+        {   // d) 해석된 트랙: 관측 0.5 s 에도 주체(STARTED 프레임 5)이고 동반
+            auto p = baseParams();
+            p.min_seen_sec = 1.5f;
+            p.loiter_dwell_sec = 0.5f;
+            FakeExtractor ex;
+            FakeGallery gal;
+            const SeenRun r = runSeen(p, 10, [](int i) {
+                std::vector<inference::Detection> d{det(100, 100, 100, 250)};
+                if (i >= 3) d.push_back(det(500, 100, 100, 250));   // 프레임 5 에 관측 0.2 s, 해석됨
+                return d;
+            }, &ex, &gal);
+            const Event* st = nullptr;
+            for (std::size_t k = 0; k < r.all.size(); ++k)
+                if (r.all[k].type == EventType::Loitering && r.all[k].track_id == 0 && !st) st = &r.all[k];
+            CHECK(st && frameIndex(st->judgedNs()) == 5 && !st->profile_id.empty(),
+                  "28d: a resolved track is a subject at once (STARTED frame %d want 5, profile '%s')",
+                  st ? frameIndex(st->judgedNs()) : -1, st ? st->profile_id.c_str() : "");
+            CHECK(st && ids(st->present) == std::vector<int>{1} && !st->present[0].profile_id.empty(),
+                  "28d: a resolved track is a companion at once (present %s)", st ? str(ids(st->present)).c_str() : "-");
+        }
+        // e) 입장 직후 이동·정착: x 100 → 40 px 씩 x 340 (프레임 6) → 멈춤. 정착(0.2 s)은 프레임 8 쯤, 관측 1.5 s 는 프레임 15
+        const auto walk_in = [](int leave_at) {
+            return [leave_at](int i) {
+                int x = 100 + 40 * std::min(i, 6);
+                if (leave_at > 0 && i >= leave_at) x += 40 * std::min(i - leave_at + 1, 8);   // 다시 걸어 감 → x 660
+                return std::vector<inference::Detection>{det(x, 100, 100, 250)};
+            };
+        };
+        {
+            auto off = baseParams();
+            auto on = baseParams();
+            on.min_seen_sec = 1.5f;
+            const SeenRun r0 = runSeen(off, 30, walk_in(0)), r1 = runSeen(on, 30, walk_in(0));
+            const int f0 = r0.frameOf(EventType::Transit, kSettledEnd), f1 = r1.frameOf(EventType::Transit, kSettledEnd);
+            CHECK(r0.count(EventType::Transit, kSettledEnd) == 1 && f0 >= 7 && f0 <= 9,
+                  "28e control: off -> SETTLED when it settles (frame %d)", f0);
+            CHECK(r1.count(EventType::Transit, kSettledEnd) == 1 && f1 == 15,
+                  "28e: SETTLED deferred to the frame the track reaches 1.5 s observed (frame %d want 15)", f1);
+            // 자격이 생기기 전에(프레임 10) 다시 떠나 x 660 에 정착 → 미뤄 둔 판정은 버려지고, 새 정착의 Transit 1건만(출발 = x 340 자리)
+            const SeenRun r2 = runSeen(on, 40, walk_in(10));
+            const Event* tr = nullptr;
+            for (const auto& e : r2.all) if (e.type == EventType::Transit) tr = &e;
+            CHECK(r2.count(EventType::Transit, kSettledEnd) == 1 && tr &&
+                      std::fabs(std::get<graph::TransitData>(tr->payload).from.x - 390.0f) < 45.0f &&
+                      r2.frameOf(EventType::Transit, kSettledEnd) >= 18,
+                  "28e: the segment ended before the track qualified -> that judgment is dropped, next Transit starts there "
+                  "(count %d, from x %.0f want ~390, frame %d)",
+                  r2.count(EventType::Transit, kSettledEnd), tr ? std::get<graph::TransitData>(tr->payload).from.x : -1.0f,
+                  r2.frameOf(EventType::Transit, kSettledEnd));
+        }
+        for (const float min_seen : {1.5f, 0.0f}) {   // f) x 200 에서 왼쪽 변까지 5 프레임(관측 0.5 s) 뒤 소멸
+            auto p = baseParams();
+            p.min_seen_sec = min_seen;
+            const SeenRun r = runSeen(p, 16, [](int i) {
+                std::vector<inference::Detection> d;
+                if (i <= 5) d.push_back(det(200 - 40 * i, 100, 100, 250));
+                return d;
+            });
+            const int ex = r.count(EventType::Transit, kExitedEnd);
+            CHECK(ex == (min_seen > 0.0f ? 0 : 1), "28f: min_seen %.1f -> ExitedFrame of a 0.5 s track %d (want %d)", min_seen,
+                  ex, min_seen > 0.0f ? 0 : 1);
+        }
+        {   // g) Fall 면제: 직립 6 프레임 → 프레임 7 넘어짐(관측 0.7 s). 동반 B 는 프레임 3 부터(0.4 s) → present 에서는 빠진다
+            auto p = baseParams();
+            p.min_seen_sec = 1.5f;
+            const SeenRun r = runSeen(p, 8, [](int i) {
+                const cv::Rect ab = i < 6 ? cv::Rect(100, 100, 100, 250)
+                                          : (i == 6 ? cv::Rect(75, 180, 150, 180) : cv::Rect(40, 260, 220, 110));
+                std::vector<inference::Detection> d{det(ab.x, ab.y, ab.width, ab.height)};
+                if (i >= 3) d.push_back(det(700, 100, 100, 250));
+                return d;
+            });
+            const Event* fall = nullptr;
+            for (const auto& e : r.all) if (e.type == EventType::Fall) fall = &e;
+            CHECK(fall && r.frameOf(EventType::Fall) == 7, "28g: Fall is exempt from the subject condition (frame %d want 7)",
+                  r.frameOf(EventType::Fall));
+            CHECK(fall && fall->present.empty(), "28g: Fall companions use the same scene condition (present %s want [])",
+                  fall ? str(ids(fall->present)).c_str() : "-");
+        }
+    }
+
 }  // namespace
 
 int main() {
@@ -3743,6 +3953,7 @@ int main() {
     testFar2DMore();
     testUnknownScene();
     testExitEdges();
+    testMinSeen();
 #ifdef USE_GRPC
     testMapper();
     testProfileChangeMapper();

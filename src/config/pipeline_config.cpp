@@ -392,6 +392,8 @@ PipelineConfig PipelineConfig::from_env() {
     g.fall_z_consistency   = get_env_opt_float("GRAPH_FALL_Z_CONSISTENCY",   0.0f, 10.0f);
     g.scene_max_objects    = get_env_opt_int  ("GRAPH_SCENE_MAX_OBJECTS",    0, 256);
     g.scene_min_hits       = get_env_opt_int  ("GRAPH_SCENE_MIN_HITS",       1, 1000);
+    // 잠깐 보인 트랙 제외(동반·Loitering/Transit 주체): 관측 누적 시간 ≥ 값 또는 정체성 해석. 0 = 끔. 범위 밖은 warn 후 기본값.
+    g.min_seen_sec         = get_env_opt_float("GRAPH_MIN_SEEN_SEC",         0.0f, 60.0f);
     if (const char* gn = std::getenv("GRAPH_GROUP_NMS_CLASSES")) g.group_nms_classes = parse_int_csv(gn);
     g.group_nms_iou        = get_env_opt_float("GRAPH_GROUP_NMS_IOU",        0.05f, 1.0f);
 
