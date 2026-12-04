@@ -49,10 +49,12 @@ namespace edge::transmit {
     }
 
     GrpcClipSender::GrpcClipSender(Params p) : impl_(std::make_unique<Impl>(std::move(p))) {
-        spdlog::info("GrpcClipSender ready (server={}, tls={}, stream_timeout={}ms, stall={}ms, finish={}ms, chunk={}KB)",
+        spdlog::info("GrpcClipSender ready (server={}, tls={}, stream_timeout={}ms + size/{}B/s, stall={}ms, finish={}ms, "
+                     "chunk={}KB)",
                      impl_->params.server_address, impl_->params.security.tls ? "on" : "OFF",
-                     impl_->params.stream_timeout.count(), impl_->params.stall_timeout.count(),
-                     impl_->params.finish_timeout.count(), impl_->params.chunk_bytes / 1024);
+                     impl_->params.stream_timeout.count(), impl_->params.min_rate_bytes_per_sec,
+                     impl_->params.stall_timeout.count(), impl_->params.finish_timeout.count(),
+                     impl_->params.chunk_bytes / 1024);
     }
 
     GrpcClipSender::~GrpcClipSender() = default;
@@ -106,7 +108,8 @@ namespace edge::transmit {
         }
 
         grpc::ClientContext ctx;
-        ctx.set_deadline(std::chrono::system_clock::now() + impl_->params.stream_timeout);
+        // 전체 deadline 은 크기에 비례한다(고정값이면 큰 payload 는 느린 회선에서 끝낼 수 없다 — streamDeadline)
+        ctx.set_deadline(std::chrono::system_clock::now() + streamDeadline(impl_->params, payload.size()));
         applyDeviceAuth(ctx, impl_->params.credential);
         {
             std::lock_guard<std::mutex> lk(impl_->cm);
@@ -149,9 +152,7 @@ namespace edge::transmit {
             }
             // ack 단계 한도 = 기본 + 버퍼에 남았을 수 있는 bytes 의 drain 시간(최악 = payload 전체 ÷ 최저 처리량)
             auto finish_limit = impl_->params.finish_timeout;
-            if (finish_limit.count() > 0 && impl_->params.min_rate_bytes_per_sec > 0)
-                finish_limit += std::chrono::milliseconds(
-                    static_cast<std::int64_t>(payload.size() * 1000 / impl_->params.min_rate_bytes_per_sec));
+            if (finish_limit.count() > 0) finish_limit += sizeBudget(payload.size(), impl_->params.min_rate_bytes_per_sec);
             wd.arm(finish_limit);
             in_finish = true;   // arm 뒤: 그 전에 fire 했다면 write 단계 기한이라 write 로 적힌다
             st = w->Finish();

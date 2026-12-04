@@ -35,7 +35,8 @@
 //  13) ClipUploader Transient 로그: 한 클립만 계속 실패하고 다른 클립은 나가면 keeping/reachable 이 번갈아
 //      찍히지 않음, 실패가 이어지면 주기 요약 warn(건수·마지막 사유) 1회, 진짜 단절은 warn 1회 + 복구 1회,
 //      막힌 클립 뒤의 진짜 단절·인증 거부 뒤 재실패는 첫 warn 이 다시 나옴, 집계 창은 성공·주기 넘는 공백으로 닫힘
-//  14) GrpcClipSender::Params 기본값 고정: stream_timeout 60 s (8162859 — 헤더만 씀, gRPC 링크 불필요)
+//  14) GrpcClipSender::Params 기본값 고정: stream_timeout 60 s (8162859 — 헤더만 씀, gRPC 링크 불필요),
+//      전체 deadline = stream_timeout + payload ÷ min_rate(크기 비례), min_rate 0 = 고정, 큰 값에서 넘치지 않음
 //  15) 클립 스풀 권한(가족 영상): umask 022 에서도 디렉터리 0700 · 파일 0600, 열린 기존 디렉터리·0644 파일은 좁혀서
 //      그대로 복구, 하위 디렉터리가 심볼릭 링크면 디스크를 쓰지 않음
 //
@@ -1798,6 +1799,30 @@ namespace {
               "clip stall %lld ms / finish %lld ms / min rate %zu B/s (want 15000 / 30000 / 125000)",
               static_cast<long long>(p.stall_timeout.count()), static_cast<long long>(p.finish_timeout.count()),
               p.min_rate_bytes_per_sec);
+        // 전체 deadline 은 크기 비례(조각 녹화 도입): stream_timeout + payload ÷ min_rate
+        using ms = std::chrono::milliseconds;
+        using S = transmit::GrpcClipSender;
+        CHECK(S::streamDeadline(p, 0) == ms(60000), "deadline of an empty payload = stream_timeout (%lld ms)",
+              static_cast<long long>(S::streamDeadline(p, 0).count()));
+        CHECK(S::streamDeadline(p, 1'500'000) == ms(72000), "1.5 MB event clip: %lld ms (want 72000 = 60 s + 12 s)",
+              static_cast<long long>(S::streamDeadline(p, 1'500'000).count()));
+        CHECK(S::streamDeadline(p, 12'500'000) == ms(160000),
+              "12.5 MB payload: %lld ms (want 160000; the fixed 60 s could not finish it at 125 KB/s)",
+              static_cast<long long>(S::streamDeadline(p, 12'500'000).count()));
+        S::Params q = p;
+        q.min_rate_bytes_per_sec = 0;
+        q.stream_timeout = ms(5000);
+        CHECK(S::streamDeadline(q, 50'000'000) == ms(5000), "min rate 0 turns the size part off (%lld ms, want 5000)",
+              static_cast<long long>(S::streamDeadline(q, 50'000'000).count()));
+        // 큰 값에서 넘치지 않는다(payload × 1000 을 먼저 하지 않음) · 나머지는 ms 로 내림
+        CHECK(S::sizeBudget(static_cast<std::size_t>(1) << 40, 125000).count() == (std::int64_t{1} << 40) / 125 &&
+                  S::sizeBudget(static_cast<std::size_t>(1) << 60, 125000).count() == (std::int64_t{1} << 60) / 125,
+              "size budget does not overflow for a 1 TiB payload (%lld ms)",
+              static_cast<long long>(S::sizeBudget(static_cast<std::size_t>(1) << 40, 125000).count()));
+        CHECK(S::sizeBudget(124999, 125000) == ms(999) && S::sizeBudget(1, 125000) == ms(0),
+              "size budget rounds down to ms (%lld, %lld; want 999, 0)",
+              static_cast<long long>(S::sizeBudget(124999, 125000).count()),
+              static_cast<long long>(S::sizeBudget(1, 125000).count()));
     }
 
     mode_t modeOf(const std::string& p) {
