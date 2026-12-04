@@ -344,6 +344,11 @@ namespace edge::graph {
             // (Z 가 작으면 옆 이동이 3D 에서 작게 잡힘), 2건은 떠남 대기 1 s 가 0.1–0.5 s 짧게 나간 것을 흡수.
             // 2배(128 px)면 4건 모두 없어지고 나머지 19건(착석·체류 14건 = 발화까지 구간 2D 최대 ≤ 73 px)은 그대로
             // [계산: 12/3 서버 재생 로그 프레임별 재계산, runs/V/b_recalc.py B2=1]. 0 = 끔(기존 동작).
+            // 정착 구간은 먼 조건이 그 트랙의 연속 2 관측에서 성립해야 끝난다(사용자 결정 12-04, N1): 박스가 한 프레임 튄
+            // 것만으로 구간을 끝내지 않는다. 첫 먼 프레임은 이 규칙으로는 아무 일도 하지 않는다 — 기존 2D/3D 판정대로
+            // (반경 밖이면 떠남 대기, 3D 로 반경 안이면 표본만 넣지 않고 유지). 2 프레임이면 위 4건은 여전히 없어진다
+            // [계산: runs/V/N1/n1_far2d_jitter.py]. 정착 전 구간은 첫 먼 프레임에 바로 리셋(그대로): 정착 전에는 원래
+            // 반경 밖 한 프레임에 리셋되고(대기 없음), 잘못 리셋해도 정착이 settle_sec 안에서 다시 시작될 뿐이다.
             float move_2d_far_k = 2.0f;
             // ② 박스 크기 비례 2D 반경. 2D "같은 자리" 반경 R(h) = clamp(k·h, loiter_radius_ratio·W, radius_max_ratio·W),
             // h = 구간의 반경 내 관측 박스 높이 median (순간 박스가 아님 — 다가오며 커지는 박스가 반경을 키우지 않게).
@@ -490,7 +495,8 @@ namespace edge::graph {
             long long ended_lost = 0;          // F2: 보류 중 트랙 소멸·관측 단절 → Ended
             long long z_only_moves = 0;        // F1: 3D 로는 반경 밖인데 2D 로는 안이라 이동으로 보지 않은 관측
             long long far_2d_moves = 0;        // F1 반대: 3D 로는 반경 안인데 2D 이동이 move_2d_far_k × 반경을 넘어 이동으로 본 관측
-            long long far_2d_leaves = 0;       // F1 반대: 정착 구간이 2D 로 멀리 가서 떠남 대기 없이 끝난 수
+            long long far_2d_leaves = 0;       // F1 반대: 정착 구간이 2D 로 멀리 가서(연속 2 관측) 떠남 대기 없이 끝난 수
+            long long far_2d_single = 0;       // 정착 구간의 첫 먼 프레임(아직 1 관측) — 이 규칙으로는 끝내지 않은 수
             long long transit_2d_rejected = 0; // F1: 3D 거리는 넘었지만 2D 거리 미달로 Transit 아님
         };
         const SettleStats& settleStats() const { return settle_stats_; }
@@ -558,6 +564,8 @@ namespace edge::graph {
             // 정착 구간에서 반경 밖으로 처음 나간 시각. 반경 안으로 돌아오면 해제.
             // 비어 있음 = 반경 안. loiter_leave_sec 이상 지속되면 구간 종료.
             std::optional<std::uint64_t> outside_since_ns;
+            // 먼 2D 조건(move_2d_far_k)이 연속으로 성립한 관측 수. 정착 구간은 2 이상이어야 그 조건으로 끝난다.
+            int far2d_run = 0;
             PlaceTally place_tally;               // 반경 내 관측마다 가구 관계 누계 → Ended 의 체류 구간 다수결
             std::deque<float> heights;            // 반경 내 관측 박스 높이(최근 우선, 상한 있음) → ② 기준 높이
 

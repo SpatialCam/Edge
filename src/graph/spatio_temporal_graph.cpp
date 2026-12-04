@@ -1166,7 +1166,18 @@ namespace edge::graph {
         }
         // F1 의 반대: 2D 로 반경 × k 를 넘게 움직였으면 3D 와 무관하게 이동이고, 정착 구간이어도 떠남 대기 없이 바로 끝
         // (Z 가 작으면 옆 이동이 3D 에서 작게 잡히고, 떠남 대기 1 s 가 짧게 걸어 나간 0.1–0.5 s 를 흡수했다).
-        const bool far2d = move_2d_far_k_ > 0.0f && disp2d > move_2d_far_k_ * radius2d;
+        // 정착 구간은 이 조건이 연속 2 관측에서 성립해야 한다(박스가 한 프레임 튄 것은 무시). 정착 전 구간은 첫 프레임에
+        // 바로(정착 전에는 원래 반경 밖 한 프레임에 리셋된다).
+        const bool far_now = move_2d_far_k_ > 0.0f && disp2d > move_2d_far_k_ * radius2d;
+        seg.far2d_run = far_now ? seg.far2d_run + 1 : 0;
+        const bool far2d = far_now && (!seg.settled || seg.far2d_run >= 2);
+        if (far_now && !far2d) {
+            // 정착 구간의 첫 먼 프레임: 이 규칙으로는 아무 일도 하지 않는다. 기존 판정으로 반경 밖이면 아래에서 떠남
+            // 대기로 간다. 반경 안(3D 로는 그대로)이면 구간을 유지하되 이 관측은 표본·마지막 반경 내 위치에 넣지 않는다
+            // (튄 박스가 구간 좌표·Ended 박스를 끌고 가지 않게). 다음 관측도 멀면 그때 끝난다.
+            ++settle_stats_.far_2d_single;
+            if (!moved) return r;
+        }
         if (far2d && !moved) {
             moved = true;
             ++settle_stats_.far_2d_moves;
@@ -1176,7 +1187,8 @@ namespace edge::graph {
             // 정착 구간은 반경 밖이 loiter_leave 이상 이어져야 "떠남"으로 본다(2D 로 멀리 간 경우는 바로).
             // 대기 중엔 구간을 유지하되 표본은 넣지 않는다(반경 밖 위치가 구간
             // 좌표 A/B 와 Ended anchor 를 끌고 가지 않게). 정착 전 구간은 즉시 종료(기존).
-            // 2D 로 멀리 간 한 프레임(박스 튐)에 끝나도 F2(같은 자리 10 s 안 재정착 = 같은 episode)가 잇는다.
+            // 2D 로 멀리 간 것은 연속 2 관측이어야 여기 온다(한 프레임 튐은 위에서 걸러짐). 두 프레임 튄 경우에도
+            // F2(같은 자리 10 s 안 재정착 = 같은 episode)가 잇는다.
             if (far2d && seg.settled && loiter_leave_ns_ > 0) ++settle_stats_.far_2d_leaves;
             if (!far2d && seg.settled && loiter_leave_ns_ > 0) {
                 if (!seg.outside_since_ns) seg.outside_since_ns = ts_ns;
