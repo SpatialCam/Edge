@@ -331,6 +331,31 @@ namespace edge::graph {
             // 영향: Ended 가 최대 이 시간 + loiter_leave 만큼 늦게 도착 → main 이 클립 링 window 를 그만큼 늘린다.
             // 0 = 끔(기존 동작: 떠남 확정 프레임에 즉시 Ended). 사용자 결정 2026-12-01: 10 s.
             float loiter_merge_sec = 10.0f;
+            // A — 가림으로 끊긴 episode 를 새 트랙이 이어받기 (GRAPH_OCCLUSION_COVER_MIN, 사용자 결정 12-04).
+            // 열린 Loitering episode(STARTED 가 나간 뒤 ENDED 가 아직 안 나간 것 — 정착 구간이 열려 있거나 F2 보류 중)를 가진
+            // 사람 트랙이 소멸할 때, 그 트랙의 마지막 관측 박스가 다른 사람 트랙의 박스에 이 비율 이상 덮여 있었으면
+            // (덮임 = 겹친 넓이 / 내 박스 넓이 — IoU 아님) ENDED 를 바로 내지 않고 F2 보류(loiter_merge_sec)에 둔다.
+            // 그 안에 새 사람 트랙이 episode 의 최초 자리(2D 반경 ×2, F2 와 같은 식)에 정착하면 그 트랙이 episode 를
+            // 이어받는다: ENDED 없음, 새 STARTED 없음, 같은 episode_seq · 최초 자리 · episode 시작.
+            // 이유(12/3 촬영본 4번 [실측-Jetson], runs/W4): 앉아 있는 사람 앞을 다른 사람이 지나가면 tracker 가 뒤 사람을
+            // 놓치고(트랙 소멸 → ENDED), 같은 사람이 새 트랙으로 다시 잡혀 STARTED 가 또 나갔다 — 아무도 떠나지 않았는데
+            // "자리 떠남". 가림으로 끊긴 4건의 마지막 프레임 덮임 0.42–1.00, 가림 없는 소멸은 0.00–0.21.
+            //  - 가린 트랙의 자격: 사람(class 0)이고 잠깐 보인 트랙이 아님(min_seen_sec — 마지막 관측 프레임 또는 소멸 판정
+            //    시점에 자격이 있으면 됨. 실측 1건은 가린 트랙이 마지막 관측 0.33 s 전에 생겼다). 미관측(얼린 박스) 트랙은 세지 않는다.
+            //  - 새 트랙 = 옛 트랙의 마지막 관측 뒤에 생긴 사람 트랙. 가린 트랙·그때 이미 있던 트랙은 이어받지 못한다
+            //    (아무 트랙이나 허용하면 가린 사람이 그 자리에 멈췄을 때 남의 episode 를 가져갔다 [계산: w4_sim who=any]).
+            //    Re-ID 는 조건이 아니다(새 트랙의 해석은 늦고 틀릴 수 있다). 자격(min_seen_sec)은 필요 — 깜빡이는 오검출이
+            //    이어받지 않게. 옛 트랙이 지워지기 전에 이미 정착한 새 트랙도 이어받는다(소멸 판정은 마지막 관측 + max_missed).
+            //  - 보류 시간: 정착 구간이 열린 채 소멸 = 마지막 관측부터, F2 보류 중 소멸 = 그 보류가 열린 때부터 loiter_merge_sec.
+            //    → ENDED 가 늦는 상한은 F2 와 같다(클립 링 window 그대로). 못 이으면 ENDED 는 원래 시각(마지막 반경 내 관측)으로.
+            //  - 좌·우 변으로 나가며 사라진 트랙(Transit ExitedFrame 이 나가는 소멸)은 보류하지 않는다 — 떠난 증거가 있다.
+            //  - 이어받은 뒤의 정체성: 새 트랙이 해석돼 있으면 그 값(다른 이벤트의 같은 트랙과 일치), 아직 미해석이면 episode 가
+            //    들고 있던 값(STARTED 와 같은 사람이라는 것이 이어받기의 전제). 이어받은 구간의 Transit Settled 는 없다(F2 와 같음).
+            //    Fall 상태는 옮기지 않는다(트랙별 — 누운 채 이어받아도 Fall 은 직립 표본이 있어야 다시 난다).
+            //  - 알려진 한계: 새 트랙이 옛 트랙의 소멸 판정 전에 자기 STARTED 를 내면(max_missed_sec ≥ loiter_dwell_sec 인
+            //    설정에서만 가능) 잇지 못하고 보류 ENDED 가 시간 초과로 나간다.
+            // 0 = 끔(기존 동작: 소멸 프레임에 ENDED). loiter_merge_sec = 0 이면 이것도 꺼진다.
+            float occlusion_cover_min = 0.3f;
             // F1 — 이동 판정에 2D 이동 필수. 3D 판정(평활 Z 포함)이 반경·Transit 거리를 넘어도, 화면상(2D 박스 중심)
             // 이동이 2D 반경(loiter_radius_ratio)·2D Transit 거리(transit_dist_ratio)를 넘지 않으면 이동이 아니다.
             // 예외: Transit ExitedFrame(프레임 이탈)은 2D 거리 조건 면제 — 경계 접촉 + 소멸이 이동의 증거.
@@ -560,6 +585,9 @@ namespace edge::graph {
             long long far_2d_single = 0;       // 정착 구간의 첫 먼 프레임(아직 1 관측) — 이 규칙으로는 끝내지 않은 수
             long long transit_2d_rejected = 0; // F1: 3D 거리는 넘었지만 2D 거리 미달로 Transit 아님
             long long transit_after_fall = 0;  // Fall 직후(일어서기 전, fall_transit_suppress_sec 안)라 내지 않은 Transit
+            long long occlusion_held = 0;      // A: 가려진 채 소멸 → ENDED 를 보류
+            long long occlusion_carried = 0;   // A: 보류 중 새 트랙이 같은 자리에 정착 → episode 를 이어받음
+            long long occlusion_expired = 0;   // A: 보류 시간 초과 → ENDED (관측 단절로 닫힌 보류는 ended_lost)
         };
         const SettleStats& settleStats() const { return settle_stats_; }
 
@@ -680,10 +708,33 @@ namespace edge::graph {
             std::string inside_profile_id;
             bool inside_profile_known = false;
             std::optional<PendingEnd> pending;    // F2 보류 Ended (트랙당 최대 1개)
+            // A: 마지막 관측 프레임에서 이 트랙의 박스를 덮은 다른 사람 트랙들(관측된 것만). 열린 episode 가 있을 때만 채운다.
+            struct Cover {
+                int by = -1;              // 덮은 트랙
+                float fraction = 0.0f;    // 겹친 넓이 / 내 박스 넓이
+                bool qualified = false;   // 그 프레임에 자격(min_seen_sec)이 있었는가 — 소멸 판정 때 다시 본다
+            };
+            std::vector<Cover> last_cover;
+            // A: 이어받은 episode 가 들고 있던 정체성. 그 episode 의 ENDED 를 낼 때 이 트랙이 미해석이면 이 값을 쓴다.
+            struct CarriedIdentity {
+                std::uint64_t episode_seq = 0;
+                std::string profile_id;
+                bool profile_known = false;
+            };
+            std::optional<CarriedIdentity> carried;
             // 주체 자격(Params::min_seen_sec). 관측 프레임마다 갱신, 한번 true 면 유지(트랙 소멸 뒤 판정에도 쓴다).
             bool qualified = false;
 
             Loc lastLoc() const;
+        };
+
+        // A: 가려진 채 소멸한 트랙의 보류 Ended. 트랙 상태가 지워진 뒤에도 남아 새 트랙의 정착을 기다린다.
+        struct OccludedHold {
+            PendingEnd pend;              // F2 보류와 같은 내용. opened_ns = 보류 시간의 기준
+            int track_id = -1;            // 소멸한 트랙
+            std::uint64_t last_seen_ns = 0;   // 그 트랙의 마지막 관측 — 이 뒤에 생긴 트랙만 이어받는다
+            float cover = 0.0f;           // 마지막 관측 박스가 덮인 비율
+            int cover_by = -1;            // 덮은 트랙 (이어받지 못한다)
         };
 
         struct FallState {
@@ -736,6 +787,22 @@ namespace edge::graph {
         // F2: 새 구간이 정착(또는 Started 직전)했을 때 보류 Ended 를 정리. 같은 자리면 episode 를 이어
         // 받고 true, 다른 자리면 보류 Ended 를 r.flushed_end 로 내보내고 false. 보류가 없으면 false.
         bool resolvePending(SettleState& ss, Segment& seg, SettleResult& r);
+        // 보류된 episode 를 새 구간이 이어 간다 (F2 재정착 · A 이어받기 공용): seq · 시작 · 최초 자리 · 가구 누계를 물려받는다.
+        static void continueEpisode(Segment& seg, const PendingEnd& p);
+        // ---- A: 가림으로 끊긴 episode 이어받기 (Params::occlusion_cover_min) ----
+        // 이번 프레임에 관측된 trk 의 박스를 덮은 다른 사람 트랙들 → ss.last_cover
+        void recordCover(const Track& trk, SettleState& ss) const;
+        // 소멸한 트랙의 마지막 관측 박스가 자격 있는 사람 트랙에 덮인 최대 비율과 그 트랙 (없으면 {0, -1})
+        std::pair<float, int> lastCover(const SettleState& ss) const;
+        // 이번 프레임에 소멸한 트랙 중 가려진 채 사라진 것의 ENDED 를 보류로 옮긴다(트랙별 판정보다 먼저 —
+        // 같은 프레임에 새 트랙이 이어받거나 자기 STARTED 를 내기 전에).
+        void holdOccludedLosses(std::uint64_t ts_ns);
+        // 정착한(아직 episode 없는) 새 트랙 구간이 보류된 episode 의 자리면 이어받고 true.
+        bool adoptOccluded(const Track& trk, SettleState& ss, Segment& seg, std::uint64_t ts_ns);
+        // 트랙 소멸로 닫는 Ended (시각·박스·정체성·클래스·장면 = 마지막 반경 내 관측). 열린 episode 가 없으면 nullopt.
+        std::optional<Event> makeLossEnded(int track_id, const SettleState& ss) const;
+        // 이어받은 episode 의 Ended 인데 주체가 미해석이면 episode 가 들고 있던 정체성을 채운다.
+        void applyCarriedIdentity(Event& e, const SettleState& ss) const;
         std::optional<Event> checkExit(int track_id, const SettleState& ss) const;
         // 열린 episode(loiter_fired) 를 닫는 Ended 이벤트. 열려 있지 않으면 nullopt.
         std::optional<Event> makeLoiterEnd(int track_id, int class_id, const cv::Rect& box,
@@ -779,6 +846,7 @@ namespace edge::graph {
         std::uint64_t settle_ns_;
         std::uint64_t loiter_leave_ns_;
         std::uint64_t loiter_merge_ns_;
+        float occlusion_cover_min_;   // A (0 = 끔)
         bool move_require_2d_;
         float move_2d_far_k_;
         float radius_box_k_;     // ② (0 = 끔)
@@ -837,6 +905,7 @@ namespace edge::graph {
         void mergeGroupDuplicates(std::vector<inference::Detection>& dets);
 
         std::unordered_map<int, EventState> state_;
+        std::vector<OccludedHold> occluded_;   // A: 소멸한 트랙의 보류 Ended (보통 0~1개)
 
         // re-id
         IReIdExtractor* reid_ = nullptr;   // 비소유. 예외 발생 시 nullptr 로 끈다

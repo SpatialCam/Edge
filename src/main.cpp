@@ -301,6 +301,7 @@ int main() {
         overridden += override_if_set(graph_params.settle_sec,           g.settle_sec);
         overridden += override_if_set(graph_params.loiter_leave_sec,     g.loiter_leave_sec);
         overridden += override_if_set(graph_params.loiter_merge_sec,     g.loiter_merge_sec);
+        overridden += override_if_set(graph_params.occlusion_cover_min,  g.occlusion_cover_min);
         overridden += override_if_set(graph_params.move_require_2d,      g.move_require_2d);
         overridden += override_if_set(graph_params.move_2d_far_k,        g.move_2d_far_k);
         overridden += override_if_set(graph_params.radius_box_k,         g.radius_box_k);
@@ -393,12 +394,14 @@ int main() {
     spdlog::info("tuning: {} param(s) overridden from env", overridden);
     spdlog::info("tracker: iou_thresh={}, max_missed={}s",
                  graph_params.tracker.iou_thresh, graph_params.tracker.max_missed_sec);
-    spdlog::info("graph settle: radius_ratio={}, dwell={}s, settle={}s, leave={}s, merge={}s, move_2d={}, move_2d_far_k={}, "
+    spdlog::info("graph settle: radius_ratio={}, dwell={}s, settle={}s, leave={}s, merge={}s, occlusion_cover_min={}, "
+                 "move_2d={}, move_2d_far_k={}, "
                  "radius_rel={}, transit_rel={}, transit_ratio={}, smooth={}s/{}, exit_margin={}px, exit_edges={}, "
                  "radius_box_k={}, radius_max_ratio={}, radius_box_scope={}",
                  graph_params.loiter_radius_ratio, graph_params.loiter_dwell_sec,
                  graph_params.settle_sec, graph_params.loiter_leave_sec,
-                 graph_params.loiter_merge_sec, graph_params.move_require_2d, graph_params.move_2d_far_k,
+                 graph_params.loiter_merge_sec, graph_params.occlusion_cover_min,
+                 graph_params.move_require_2d, graph_params.move_2d_far_k,
                  graph_params.loiter_radius_rel,
                  graph_params.transit_dist_rel, graph_params.transit_dist_ratio,
                  graph_params.smooth_window_sec, graph_params.smooth_min_samples,
@@ -1433,10 +1436,11 @@ int main() {
         const auto& ss = stgraph.settleStats();
         spdlog::info("graph settle summary: episodes merged={} ended(elsewhere={} expired={} lost={}) "
                      "z-only moves ignored={} far 2D moves={} far 2D leaves={} (single far frames ignored={}) "
-                     "transits rejected by 2D={} suppressed after a Fall={}",
+                     "transits rejected by 2D={} suppressed after a Fall={} "
+                     "occlusion holds={} (carried over={} expired={})",
                      ss.merged, ss.ended_elsewhere, ss.ended_expired, ss.ended_lost, ss.z_only_moves,
                      ss.far_2d_moves, ss.far_2d_leaves, ss.far_2d_single, ss.transit_2d_rejected,
-                     ss.transit_after_fall);
+                     ss.transit_after_fall, ss.occlusion_held, ss.occlusion_carried, ss.occlusion_expired);
         const auto& ps = stgraph.placeStats();
         spdlog::info("graph place summary: judged={} pairs={} (on={} in_front={} behind={} screen={}) "
                      "judge time mean={:.1f}us max={:.1f}us",

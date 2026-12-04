@@ -117,6 +117,7 @@ struct PipelineConfig
         std::optional<float> settle_sec;
         std::optional<float> loiter_leave_sec;
         std::optional<float> loiter_merge_sec;   // F2 (0 = 끔)
+        std::optional<float> occlusion_cover_min;   // GRAPH_OCCLUSION_COVER_MIN: 가림으로 끊긴 episode 이어받기의 덮임 비율 (0 = 끔)
         std::optional<bool>  move_require_2d;    // F1
         std::optional<float> move_2d_far_k;      // F1 반대 GRAPH_MOVE_2D_FAR_K (0 = 끔, 아니면 ≥ 1 — 0~1 사이는 1 로)
         std::optional<float> radius_box_k;       // ② 박스 크기 비례 2D 반경 (0 = 끔)

@@ -343,6 +343,9 @@ PipelineConfig PipelineConfig::from_env() {
     g.settle_sec           = get_env_opt_float("GRAPH_SETTLE_SEC",           0.1f,  600.0f);
     g.loiter_leave_sec     = get_env_opt_float("GRAPH_LOITER_LEAVE_SEC",     0.0f,  60.0f);
     g.loiter_merge_sec     = get_env_opt_float("GRAPH_LOITER_MERGE_SEC",     0.0f,  60.0f);
+    // 가림으로 끊긴 Loitering episode 이어받기: 소멸한 트랙의 마지막 박스가 다른 사람 박스에 이 비율 이상 덮였으면 ENDED 를
+    // 보류(GRAPH_LOITER_MERGE_SEC)하고 새 트랙의 정착을 기다린다. 0 = 끔. 범위 밖은 warn 후 기본값(0.3).
+    g.occlusion_cover_min  = get_env_opt_float("GRAPH_OCCLUSION_COVER_MIN",  0.0f,  1.0f);
     if (const auto m2 = get_env_opt_int("GRAPH_MOVE_REQUIRE_2D", 0, 1)) g.move_require_2d = (*m2 == 1);
     g.move_2d_far_k        = get_env_opt_float("GRAPH_MOVE_2D_FAR_K",        0.0f,  10.0f);
     // 0 = 끔, 아니면 1 이상. 0 과 1 사이면 "먼 이동" 기준이 2D 반경보다 작아져 F1(2D 반경 안 = 이동 아님)과 어긋난다 → 1 로.
