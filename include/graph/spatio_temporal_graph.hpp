@@ -75,6 +75,10 @@ namespace edge::graph {
         std::string profile_id;          // 새로 만든 임시 프로필 (unknown-N)
         std::vector<float> embedding;    // 트랙 평균 임베딩 (L2 정규화) — 서버 Pinecone 등록용
         cv::Mat snapshot;                // 박스 crop (BGR, clone). JPEG 인코딩은 transmit 레이어
+        // snapshot 을 잘라 낸 바로 그 프레임의 전체 화면 축소본(BGR) → UnknownData.scene_jpeg. graph 는 채우지 않는다:
+        // orchestrator 가 사진 프레임(Event.keyframe 이 있으면 그것, 없으면 해석 프레임)을 클립 대표 이미지와 같은
+        // 축소로 넣는다(transmit/event_frames.hpp). 프레임이 없으면 빈 값. JPEG 인코딩은 transmit 레이어.
+        cv::Mat scene;
         float best_score = -1.0f;        // 임계 미달이었던 최고 후보 점수 (-1 = 갤러리 비어 있음)
         std::string best_profile_id;     // 그 후보 (임계 보정용 진단)
     };
@@ -112,6 +116,7 @@ namespace edge::graph {
         // 클립 대상 이벤트에만 orchestrator 가 넣는다. 예외: 얼굴 사진을 기다린 UnknownDetected 는 graph 가 고른
         // 사진 프레임 원본을 넣는다(스냅샷 crop·box 와 같은 프레임 — 판정 프레임이 아님). orchestrator 는 비어 있지
         // 않으면 그것을 축소해 쓴다. JPEG 인코딩은 전송 쪽(UnknownData.snapshot 과 같은 원칙).
+        // UnknownDetected 의 장면(UnknownData.scene)도 같은 프레임·같은 축소본이다(버퍼 공유, 클립 대상이 아니어도 실림).
         cv::Mat keyframe;
 
         // 이벤트를 판정한 프레임의 원본 크기(px, box 와 같은 좌표계) → EventDTO.frame_width/height.

@@ -31,6 +31,8 @@ namespace edge::transmit {
      * semantic_tag 는 graph::describe(ev) 결과로 채운다(서버 벡터 임베딩용).
      * ev.timestamp_ns(steady)는 wire 로 나가지 않는다 — stamp.wall_time_unix_ms 가 대체.
      * frame_width/height 는 ev 의 값 그대로(0 = 모름) — 매퍼는 프레임을 보지 않는다.
+     * UnknownDetected: snapshot → snapshot_jpeg, scene(사진 프레임 축소본) → scene_jpeg (대표 이미지와 같은 품질,
+     * kSceneJpegMaxBytes 초과·인코딩 실패면 비움 — transmit/event_frames.hpp).
      * present 도 ev.present 그대로(순서·상한은 graph 책임) — 매퍼는 거르지 않는다.
      */
     void toDto(const graph::Event& ev,
@@ -42,9 +44,12 @@ namespace edge::transmit {
      * Event → 직렬화된 EventDTO bytes (저장/전송 단위).
      * 저장소에 넣는 것도, 서버로 보내는 것도 이 bytes 다 → 재전송이 원본과 바이트 단위로 같다.
      * UnknownDetected 의 JPEG 인코딩도 여기서 1회만 일어난다.
+     * scene_jpeg_out: UnknownDetected 에 실은 scene_jpeg 사본(없으면 빈 값)을 돌려준다 — 같은 축소본을 쓰는 클립
+     * 대표 이미지가 다시 인코딩하지 않게(main 의 수용 훅). nullptr 이면 돌려주지 않는다.
      */
     std::string encode(const graph::Event& ev,
                        const std::string& camera_id,
-                       const EventStamp& stamp);
+                       const EventStamp& stamp,
+                       std::string* scene_jpeg_out = nullptr);
 
 }

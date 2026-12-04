@@ -1,5 +1,6 @@
 #include "transmit/event_mapper.hpp"
 #include "transmit/event_stamp.hpp"
+#include "transmit/event_frames.hpp"
 
 #include "graph/spatio_temporal_graph.hpp"
 #include "edge_event.pb.h"      // 빌드 디렉터리(generated)에서 생성됨
@@ -103,6 +104,21 @@ namespace edge::transmit {
                     else
                         spdlog::warn("toDto: snapshot JPEG encode failed ({})", d.profile_id);
                 }
+                // 장면: snapshot 을 자른 프레임의 전체 화면(orchestrator 가 클립 대표 이미지와 같은 축소로 넣음).
+                // 대표 이미지와 같은 품질로 인코딩한다. 프레임 없음·인코딩 실패·상한 초과 → 비운다(이벤트는 그대로 나감).
+                // 로그에는 크기만 남긴다.
+                if (!d.scene.empty()) {
+                    std::string jpg = encodeFrameJpeg(d.scene, "toDto: scene");
+                    if (jpg.size() > kSceneJpegMaxBytes) {
+                        spdlog::warn("toDto: scene JPEG {} bytes ({}x{}) is over the {} byte limit -> sent without "
+                                     "scene_jpeg ({})", jpg.size(), d.scene.cols, d.scene.rows, kSceneJpegMaxBytes,
+                                     d.profile_id);
+                    } else if (!jpg.empty()) {
+                        spdlog::debug("toDto: scene JPEG {} bytes ({}x{}) for {}", jpg.size(), d.scene.cols,
+                                      d.scene.rows, d.profile_id);
+                        p->set_scene_jpeg(std::move(jpg));
+                    }
+                }
             }
 
             // 썸네일 용도라 85 면 충분 (사람 crop ~150x400 → 대략 10~20KB)
@@ -172,9 +188,14 @@ namespace edge::transmit {
 
     std::string encode(const graph::Event& ev,
                        const std::string& camera_id,
-                       const EventStamp& stamp) {
+                       const EventStamp& stamp,
+                       std::string* scene_jpeg_out) {
         pb::EventDTO dto;
         toDto(ev, camera_id, stamp, dto);
+        if (scene_jpeg_out) {
+            if (dto.has_unknown()) *scene_jpeg_out = dto.unknown().scene_jpeg();
+            else scene_jpeg_out->clear();
+        }
         std::string out;
         // 실패 조건은 필수 필드 누락뿐인데 proto3 엔 required 가 없다 → 사실상 불가.
         // 그래도 계약상 실패를 무시하지 않는다(빈 bytes 저장 방지).

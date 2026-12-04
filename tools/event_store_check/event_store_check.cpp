@@ -225,6 +225,38 @@ int main(int argc, char** argv) {
         check(s.pendingCount() == 0, "outbox drained");
     }
 
+    // UnknownDetected 레코드는 scene_jpeg(post-freeze F) 로 커졌다: 보통 50–110 KB, 상한(kSceneJpegMaxBytes 512 KiB)
+    // 까지 차면 약 600 KB. 저장소에 값 크기 상한은 없다(개수 상한뿐) → 큰 값도 그대로 왕복하는지 확인. 합성 bytes.
+    std::printf("7. large record (UnknownDetected with scene_jpeg): 100 KB / 600 KB, N=50\n");
+    for (const std::size_t size : {std::size_t{100} * 1024, std::size_t{600} * 1024}) {
+        RedisEventStore s(p);
+        const std::string big = rec(11, size);
+        std::vector<double> a, pk, rm;
+        bool same = true;
+        for (int i = 0; i < 50; ++i) {
+            auto t0 = Clock::now();
+            const bool ok = s.append(big) == StoreStatus::Ok;
+            auto t1 = Clock::now();
+            auto h = s.peekOldest();
+            auto t2 = Clock::now();
+            same = same && ok && h.status == StoreStatus::Ok && h.record == big;
+            // 짝수 = 전송 성공(remove), 홀수 = 서버 거부(dead-letter) 경로
+            const StoreStatus st = i % 2 == 0 ? s.removeOldest(h.record) : s.deadLetterOldest(h.record);
+            auto t3 = Clock::now();
+            same = same && st == StoreStatus::Ok;
+            a.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            pk.push_back(std::chrono::duration<double, std::micro>(t2 - t1).count());
+            rm.push_back(std::chrono::duration<double, std::micro>(t3 - t2).count());
+        }
+        std::printf("       %zu KB: append median %.0f us max %.0f us | peek median %.0f us max %.0f us | "
+                    "remove/dead-letter median %.0f us max %.0f us\n", size / 1024, pct(a, 0.5),
+                    *std::max_element(a.begin(), a.end()), pct(pk, 0.5), *std::max_element(pk.begin(), pk.end()),
+                    pct(rm, 0.5), *std::max_element(rm.begin(), rm.end()));
+        check(same, "large record: append / peek (bytes equal) / remove / dead-letter all ok");
+        check(s.pendingCount() == 0 && rawLlen(raw, prefix + ":deadletter") == 25, "outbox drained, 25 dead-lettered");
+        rawDel(raw, prefix);
+    }
+
     rawDel(raw, prefix);
     redisFree(raw);
     std::printf(g_fail ? "\nFAILED: %d\n" : "\nALL PASSED\n", g_fail);

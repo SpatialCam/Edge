@@ -51,11 +51,16 @@
 //      c) 게이트에 막힌 트랙의 Fall 은 그 프레임에 바로, profile 빈 값 (d = touch 횟수, [20] 의 20e 에 합침) e) warm-up 은 시간 기준(10·20·5 fps),
 //      끊김 없는 트랙은 관측 누적 = 나이 f) 기본값 고정 g) warm-up 은 관측 누적 시간 — 1.2 s 미관측 뒤 다시 잡힌 트랙은
 //      나이 1.7 s 여도 관측 1.5 s 가 될 때까지 해석 안 함
+//  26) UnknownDetected 장면(post-freeze F, UnknownData.scene_jpeg): attachEventFrames 가 snapshot 과 같은 프레임의 축소본을
+//      싣는다 — a) 즉시(해석 프레임) b) 얼굴 대기로 사진 프레임이 바뀌면 장면도 그 프레임(보낸 프레임 아님) c) 관측 단절
+//      d) 프레임 없음 → 빈 값 e) 다른 이벤트의 대표 이미지 규칙은 그대로 f) (USE_GRPC) 매퍼가 scene_jpeg 로 싣고,
+//      인코딩 실패·상한 초과면 비우되 이벤트는 나간다 g) 축소 + JPEG 비용 측정(출력만)
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
 #include "graph/spatio_temporal_graph.hpp"
 #include "spatial/depth_map_query.hpp"
+#include "transmit/event_frames.hpp"
 
 #ifdef USE_GRPC
 #include "transmit/event_mapper.hpp"
@@ -66,6 +71,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -2999,6 +3005,226 @@ namespace {
         }
     }
 
+    // ---- [26] UnknownDetected 장면 (post-freeze F, UnknownData.scene_jpeg) ----
+    // runFace 의 프레임은 640x480, 픽셀 값 = 프레임 번호 → 장면이 어느 프레임인지 픽셀로 확인한다.
+    void testUnknownScene() {
+        std::printf("[26] UnknownDetected scene (same frame as the photo, downscaled like the clip keyframe)\n");
+        constexpr std::uint64_t kMs = 1'000'000ULL;
+        constexpr int kMaxW = 320, kMaxH = 240;   // 시험용 "클립 해상도" → 640x480 의 절반
+        auto frameAt = [](int i) { return cv::Mat(480, 640, CV_8UC3, cv::Scalar(i % 256, 0, 0)); };
+        auto tsAt = [&](int i) { return static_cast<std::uint64_t>(i + 1) * 100 * kMs; };
+        auto sceneOf = [](const Event& e) -> const cv::Mat& { return std::get<graph::UnknownData>(e.payload).scene; };
+        auto cropPixel = [](const Event& e) { return pixel(std::get<graph::UnknownData>(e.payload).snapshot); };
+
+        {   // a) 채점기 없음: 해석 프레임에서 즉시 → 장면 = 그 프레임. 클립 대상이 아니면 keyframe 은 비어 있다
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal);
+            const auto r = runFace(g, 5, 5);
+            const auto* u = findUnknown(r);
+            CHECK(u != nullptr, "a: UnknownDetected");
+            if (u) {
+                Event e = u->second;
+                CHECK(sceneOf(e).empty(), "a: graph itself does not fill the scene");
+                transmit::attachEventFrames(e, frameAt(u->first), tsAt(u->first), false, kMaxW, kMaxH);
+                CHECK(pixel(sceneOf(e)) == r.resolved_at && cropPixel(e) == r.resolved_at && sceneOf(e).cols == kMaxW &&
+                          sceneOf(e).rows == kMaxH,
+                      "a: scene = resolution frame %d (got %d), %dx%d", r.resolved_at, pixel(sceneOf(e)), sceneOf(e).cols,
+                      sceneOf(e).rows);
+                CHECK(e.keyframe.empty() && e.frame_width == 640 && e.frame_height == 480,
+                      "a: not a clip event -> no keyframe, frame size = original %dx%d", e.frame_width, e.frame_height);
+                Event c = u->second;   // 클립 대상이면 keyframe 과 장면이 같은 버퍼(복사·인코딩 1회)
+                transmit::attachEventFrames(c, frameAt(u->first), tsAt(u->first), true, kMaxW, kMaxH);
+                CHECK(!c.keyframe.empty() && c.keyframe.data == sceneOf(c).data, "a: clip event -> keyframe shares the scene buffer");
+            }
+        }
+        {   // b) 얼굴 대기: 최고 사진 = 해석 + 1 프레임, 보낸 것은 트랙이 사라진 뒤 → 장면은 사진 프레임(지금 프레임 아님)
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f;
+            f.seq = {0.1f, 0.5f, 0.3f, 0.2f};
+            graph::SpatioTemporalGraph::FacePhotoPolicy pol; pol.every_n = 1;
+            g.setFaceScorer(&f, pol);
+            const auto r = runFace(g, 15, 6);
+            const auto* u = findUnknown(r);
+            CHECK(u && u->first > r.resolved_at + 1, "b: sent after the photo frame (frame %d)", u ? u->first : -1);
+            if (u) {
+                Event e = u->second;
+                const int photo = r.resolved_at + 1;
+                transmit::attachEventFrames(e, frameAt(u->first), tsAt(u->first), false, kMaxW, kMaxH);
+                CHECK(pixel(sceneOf(e)) == photo && cropPixel(e) == photo && e.box.x == 100 + photo && e.judged_ns == tsAt(photo),
+                      "b: scene, crop, box and judged time all from the photo frame %d (scene %d, crop %d, sent at %d)", photo,
+                      pixel(sceneOf(e)), cropPixel(e), u->first);
+                CHECK(sceneOf(e).cols == kMaxW && sceneOf(e).rows == kMaxH && e.keyframe.empty() && e.frame_width == 640,
+                      "b: downscaled %dx%d, original-size frame released", sceneOf(e).cols, sceneOf(e).rows);
+            }
+        }
+        {   // b2) 대기 중 더 좋은 프레임으로 여러 번 바뀌어도 마지막 최고 프레임을 따른다(good 에 닿아 보냄)
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f;
+            f.seq = {0.2f, 0.3f, 0.5f, 0.7f, 0.85f};
+            graph::SpatioTemporalGraph::FacePhotoPolicy pol; pol.every_n = 1;
+            g.setFaceScorer(&f, pol);
+            const auto r = runFace(g, 12, 12);
+            const auto* u = findUnknown(r);
+            const int good_frame = r.resolved_at + 4;
+            CHECK(u && u->first == good_frame, "b2: sent at the good-face frame");
+            if (u) {
+                Event e = u->second;
+                transmit::attachEventFrames(e, frameAt(u->first), tsAt(u->first), true, kMaxW, kMaxH);
+                CHECK(pixel(sceneOf(e)) == good_frame && cropPixel(e) == good_frame && e.keyframe.data == sceneOf(e).data,
+                      "b2: scene follows the last best frame %d (got %d)", good_frame, pixel(sceneOf(e)));
+            }
+        }
+        {   // c) 관측 단절(endObservation): 지금 프레임이 없어도 대기 중이던 사진 프레임으로
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f; f.seq = {0.1f, 0.4f};
+            graph::SpatioTemporalGraph::FacePhotoPolicy pol; pol.every_n = 1;
+            g.setFaceScorer(&f, pol);
+            const auto r = runFace(g, 5, 5, true);
+            const auto* u = findUnknown(r);
+            CHECK(u != nullptr, "c: UnknownDetected at endObservation");
+            if (u) {
+                Event e = u->second;
+                transmit::attachEventFrames(e, cv::Mat(), 0, false, kMaxW, kMaxH);
+                CHECK(!sceneOf(e).empty() && pixel(sceneOf(e)) == cropPixel(e) && e.frame_width == 640,
+                      "c: input cut -> scene = waiting photo frame (scene %d, crop %d)", pixel(sceneOf(e)), cropPixel(e));
+            }
+        }
+        {   // d) 프레임 없음 → 빈 값(이벤트는 그대로)
+            graph::UnknownData d; d.profile_id = "unknown-x";
+            Event e = Event::unknown(1, 0, cv::Rect(1, 2, 3, 4), tsAt(3), std::move(d));
+            transmit::attachEventFrames(e, cv::Mat(), 0, true, kMaxW, kMaxH);
+            CHECK(sceneOf(e).empty() && e.keyframe.empty() && e.frame_width == 0, "d: no frame at all -> empty scene, size unknown");
+            Event late = e;   // 지금 프레임이 판정 프레임이 아니면(방어) 엉뚱한 화면을 싣지 않는다
+            transmit::attachEventFrames(late, frameAt(9), tsAt(9), true, kMaxW, kMaxH);
+            CHECK(sceneOf(late).empty() && late.keyframe.empty() && late.frame_width == 640,
+                  "d: current frame is not the judged frame -> empty scene");
+            Event bad = e;    // 축소 한계가 잘못됨 → 빈 값
+            transmit::attachEventFrames(bad, frameAt(3), tsAt(3), true, 0, 0);
+            CHECK(sceneOf(bad).empty() && bad.keyframe.empty(), "d: invalid downscale size -> empty scene");
+        }
+        {   // e) 다른 이벤트: 예전 규칙 그대로(클립 대상 + 이 프레임에서 판정됐을 때만 대표 이미지)
+            Event l = Event::loitering(7, 0, cv::Rect(1, 2, 3, 4), tsAt(4), graph::LoiteringData{});
+            Event a = l, b = l, c = l;
+            transmit::attachEventFrames(a, frameAt(4), tsAt(4), true, kMaxW, kMaxH);
+            transmit::attachEventFrames(b, frameAt(4), tsAt(4), false, kMaxW, kMaxH);
+            transmit::attachEventFrames(c, frameAt(6), tsAt(6), true, kMaxW, kMaxH);
+            CHECK(pixel(a.keyframe) == 4 && a.keyframe.cols == kMaxW && a.frame_width == 640, "e: clip event -> downscaled keyframe");
+            CHECK(b.keyframe.empty() && b.frame_width == 640, "e: not a clip event -> no keyframe");
+            CHECK(c.keyframe.empty() && c.frame_width == 640, "e: judged on an earlier frame -> no keyframe");
+            cv::Mat small_frame(100, 200, CV_8UC3, cv::Scalar(9, 0, 0));   // 클립 해상도보다 작으면 키우지 않는다(새 버퍼)
+            const cv::Mat same = transmit::downscaleToFit(small_frame, kMaxW, kMaxH);
+            CHECK(same.cols == 200 && same.rows == 100 && same.data != small_frame.data, "e: never upscaled, separate buffer");
+        }
+        {   // 인코딩: 실패(JPEG 이 못 받는 2채널)·빈 입력은 빈 문자열, 던지지 않는다
+            const cv::Mat two_ch(36, 64, CV_8UC2, cv::Scalar(1, 2));
+            CHECK(transmit::encodeFrameJpeg(two_ch, "scene_check").empty() && transmit::encodeFrameJpeg(cv::Mat(), "scene_check").empty(),
+                  "encode failure / empty input -> empty JPEG, no throw");
+            const std::string ok = transmit::encodeFrameJpeg(frameAt(5), "scene_check");
+            CHECK(ok.size() > 2 && static_cast<unsigned char>(ok[0]) == 0xFF && static_cast<unsigned char>(ok[1]) == 0xD8,
+                  "valid frame -> JPEG (%zu bytes)", ok.size());
+        }
+#ifdef USE_GRPC
+        {   // f) 매퍼: scene → scene_jpeg (사진 프레임, 축소 크기), 실패·상한 초과는 비우고 이벤트는 나간다
+            FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f;
+            f.seq = {0.1f, 0.5f, 0.3f, 0.2f};
+            graph::SpatioTemporalGraph::FacePhotoPolicy pol; pol.every_n = 1;
+            g.setFaceScorer(&f, pol);
+            const auto r = runFace(g, 15, 6);
+            const auto* u = findUnknown(r);
+            CHECK(u != nullptr, "f: UnknownDetected");
+            if (u) {
+                const int photo = r.resolved_at + 1;
+                Event e = u->second;
+                transmit::attachEventFrames(e, frameAt(u->first), tsAt(u->first), false, kMaxW, kMaxH);
+                transmit::EventStamp st{"cam-1-1700000000000-9", 1700000000123LL, "cam-1-1700000000000"};
+                std::string memo = "stale";
+                edge::event::v1::EventDTO dto;
+                CHECK(dto.ParseFromString(transmit::encode(e, "cam-1", st, &memo)) && dto.has_unknown(), "f: parse");
+                const std::string& sj = dto.unknown().scene_jpeg();
+                const std::vector<unsigned char> raw(sj.begin(), sj.end());
+                const cv::Mat dec = raw.empty() ? cv::Mat() : cv::imdecode(raw, cv::IMREAD_COLOR);
+                CHECK(!dec.empty() && dec.cols == kMaxW && dec.rows == kMaxH && std::abs(pixel(dec) - photo) <= 2,
+                      "f: scene_jpeg decodes to the photo frame %d at %dx%d (got %d, %dx%d, %zu bytes)", photo, kMaxW, kMaxH,
+                      pixel(dec), dec.cols, dec.rows, sj.size());
+                CHECK(!dto.unknown().snapshot_jpeg().empty() && dto.frame_width() == 640 && dto.frame_height() == 480 &&
+                          dto.box().x() == 100 + photo,
+                      "f: snapshot, box and original frame size go with it (box.x %d)", dto.box().x());
+                CHECK(memo == sj && sj.size() <= transmit::kSceneJpegMaxBytes, "f: encode() hands back the same scene JPEG (keyframe reuse)");
+                CHECK(transmit::encode(e, "cam-1", st) == transmit::encode(e, "cam-1", st, &memo), "f: bytes do not depend on the out param");
+
+                Event none = u->second;   // 프레임 없음 → scene_jpeg 없음(구 엣지와 같은 wire)
+                std::get<graph::UnknownData>(none.payload).scene.release();
+                none.keyframe.release();
+                memo = "stale";
+                CHECK(dto.ParseFromString(transmit::encode(none, "cam-1", st, &memo)) && dto.unknown().scene_jpeg().empty() &&
+                          memo.empty() && !dto.unknown().snapshot_jpeg().empty(),
+                      "f: no scene frame -> scene_jpeg empty, snapshot still sent");
+
+                Event bad = e;            // 인코딩 실패 → 비움, 이벤트는 나간다
+                std::get<graph::UnknownData>(bad.payload).scene = cv::Mat(36, 64, CV_8UC2, cv::Scalar(1, 2));
+                std::string bytes;
+                bool threw = false;
+                try { bytes = transmit::encode(bad, "cam-1", st); } catch (const std::exception&) { threw = true; }
+                CHECK(!threw && dto.ParseFromString(bytes) && dto.unknown().scene_jpeg().empty() &&
+                          !dto.unknown().snapshot_jpeg().empty() && dto.unknown().profile_id() == e.profile_id,
+                      "f: scene encode failure -> event still encoded, scene_jpeg empty");
+
+                Event big = e;            // 상한 초과(잡음 1920x1080 은 JPEG 이 1 MB 를 넘는다) → 비움, 이벤트는 나간다
+                cv::Mat noise(1080, 1920, CV_8UC3);
+                cv::randu(noise, cv::Scalar::all(0), cv::Scalar::all(255));
+                const std::size_t noise_bytes = transmit::encodeFrameJpeg(noise, "scene_check").size();
+                std::get<graph::UnknownData>(big.payload).scene = noise;
+                memo = "stale";
+                const std::string big_bytes = transmit::encode(big, "cam-1", st, &memo);
+                CHECK(noise_bytes > transmit::kSceneJpegMaxBytes && dto.ParseFromString(big_bytes) &&
+                          dto.unknown().scene_jpeg().empty() && memo.empty() && !dto.unknown().snapshot_jpeg().empty() &&
+                          big_bytes.size() < 64 * 1024,
+                      "f: %zu-byte scene is over the %zu-byte limit -> dropped, event %zu bytes", noise_bytes,
+                      transmit::kSceneJpegMaxBytes, big_bytes.size());
+
+                Event l = Event::loitering(7, 0, cv::Rect(1, 2, 3, 4), tsAt(4), graph::LoiteringData{});
+                memo = "stale";
+                (void)transmit::encode(l, "cam-1", st, &memo);
+                CHECK(memo.empty(), "f: other event types hand back no scene");
+            }
+        }
+#endif
+        {   // g) 비용 측정(출력만, 단언 없음): 합성 1280x720 → 640x360 축소 + JPEG. 이미지는 메모리에서만.
+            auto measure = [](const char* name, const cv::Mat& frame) {
+                constexpr int kN = 60;
+                double sum_ds = 0, sum_enc = 0, max_ds = 0, max_enc = 0;
+                std::size_t bytes = 0;
+                for (int i = 0; i < kN + 5; ++i) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const cv::Mat small = transmit::downscaleToFit(frame, 640, 360);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    const std::string jpg = transmit::encodeFrameJpeg(small, "scene_check");
+                    const auto t2 = std::chrono::steady_clock::now();
+                    if (i < 5) continue;   // 준비 구간 제외
+                    const double ds = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    const double en = std::chrono::duration<double, std::milli>(t2 - t1).count();
+                    sum_ds += ds; sum_enc += en; max_ds = std::max(max_ds, ds); max_enc = std::max(max_enc, en);
+                    bytes = jpg.size();
+                }
+                std::printf("  [measure] %-22s 1280x720 -> 640x360: downscale mean %.2f ms max %.2f ms | JPEG q%d mean %.2f ms "
+                            "max %.2f ms | %zu bytes (n=%d)\n", name, sum_ds / kN, max_ds, transmit::kFrameJpegQuality,
+                            sum_enc / kN, max_enc, bytes, kN);
+            };
+            cv::Mat smooth(720, 1280, CV_8UC3);   // 완만한 밝기 변화 + 도형 + 약한 잡음(실내 화면에 가까운 쪽)
+            for (int y = 0; y < smooth.rows; ++y)
+                for (int xx = 0; xx < smooth.cols; ++xx)
+                    smooth.at<cv::Vec3b>(y, xx) = cv::Vec3b(static_cast<uchar>(xx * 255 / smooth.cols),
+                                                            static_cast<uchar>(y * 255 / smooth.rows),
+                                                            static_cast<uchar>((xx + y) % 256));
+            for (int k = 0; k < 40; ++k)
+                cv::rectangle(smooth, cv::Rect(30 * k % 1200, 17 * k % 650, 60 + k, 50 + k), cv::Scalar(k * 6, 255 - k * 5, k * 3),
+                              k % 3 == 0 ? cv::FILLED : 3);
+            cv::Mat grain(smooth.size(), smooth.type());
+            cv::randn(grain, cv::Scalar::all(0), cv::Scalar::all(6));
+            cv::add(smooth, grain, smooth, cv::noArray(), CV_8UC3);
+            cv::Mat noise(720, 1280, CV_8UC3);    // 균일 잡음 = 크기 최악
+            cv::randu(noise, cv::Scalar::all(0), cv::Scalar::all(255));
+            measure("gradient+shapes+grain", smooth);
+            measure("uniform noise (worst)", noise);
+        }
+    }
+
 }  // namespace
 
 int main() {
@@ -3027,6 +3253,7 @@ int main() {
     testFacePhoto();
     testProfileSyncGraph();
     testFar2DMove();
+    testUnknownScene();
 #ifdef USE_GRPC
     testMapper();
 #else

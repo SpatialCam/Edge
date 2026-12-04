@@ -22,6 +22,7 @@
 
 #include <gst/gst.h>
 #include <opencv2/opencv.hpp>
+#include <utility>
 #include <algorithm>
 #include <atomic>
 #include <csignal>
@@ -33,6 +34,7 @@
 #include "spatial/pinhole_projector.hpp"
 #include "transmit/logging_transmitter.hpp"
 #include "transmit/event_stamp.hpp"
+#include "transmit/event_frames.hpp"
 #include "inference/yunet_face_scorer.hpp"
 #include "identity/profile_sync_apply.hpp"
 #include "transmit/profile_sync_agent.hpp"
@@ -141,40 +143,12 @@ namespace {
         return false;
     }
 
-    // graph 가 고른 사진 프레임(얼굴 대기 UnknownDetected 의 keyframe, 원본 해상도)을 클립 대표 이미지로 쓴다.
-    // 스냅샷 crop·box 와 같은 프레임이라 서버의 crop 이 맞는다. 프레임 크기 = 그 프레임의 원본 크기(box 좌표계).
-    // 클립 대상이 아니면 버린다(메모리). 반환: graph 가 넣은 keyframe 이 있었는지.
-    cv::Mat clipKeyframe(const cv::Mat& frame, int max_w, int max_h);
-    bool adoptGraphKeyframe(graph::Event& ev, bool clip_on, const config::PipelineConfig& cfg) {
-        if (ev.keyframe.empty()) return false;
-        ev.frame_width = ev.keyframe.cols;
-        ev.frame_height = ev.keyframe.rows;
-        ev.keyframe = (clip_on && clipWanted(cfg.clip_event_types, ev.type))
-                          ? clipKeyframe(ev.keyframe, cfg.clip.width, cfg.clip.height)
-                          : cv::Mat();
-        return true;
-    }
-
-    // 클립 대표 이미지: 클립 해상도 안에 비율 유지 축소(원본보다 키우지 않음). 결과는 새 버퍼라
-    // 원본 프레임(display 가 그 위에 박스를 그림)과 공유하지 않는다.
-    cv::Mat clipKeyframe(const cv::Mat& frame, int max_w, int max_h) {
-        if (frame.empty() || max_w <= 0 || max_h <= 0) return {};
-        const double s = std::min({1.0, static_cast<double>(max_w) / frame.cols,
-                                   static_cast<double>(max_h) / frame.rows});
-        if (s >= 1.0) return frame.clone();
-        cv::Mat out;
-        cv::resize(frame, out, cv::Size(), s, s, cv::INTER_AREA);
-        return out;
-    }
-
-    std::string toJpeg(const cv::Mat& m) {
-        if (m.empty()) return {};
-        std::vector<uchar> buf;
-        if (!cv::imencode(".jpg", m, buf, {cv::IMWRITE_JPEG_QUALITY, 80})) {
-            spdlog::warn("clip: keyframe JPEG encode failed");
-            return {};
-        }
-        return std::string(buf.begin(), buf.end());
+    // 이벤트에 프레임 싣기(클립 대표 이미지 + UnknownDetected 장면): transmit/event_frames.hpp 의 attachEventFrames.
+    // 축소·JPEG 규칙이 그 헤더 한곳에 있어 대표 이미지와 scene_jpeg 가 같은 축소·같은 품질이 된다.
+    void attachFrames(graph::Event& ev, const cv::Mat& current, std::uint64_t current_ts_ns, bool clip_on,
+                      const config::PipelineConfig& cfg) {
+        transmit::attachEventFrames(ev, current, current_ts_ns, clip_on && clipWanted(cfg.clip_event_types, ev.type),
+                                    cfg.clip.width, cfg.clip.height);
     }
 }
 
@@ -779,14 +753,26 @@ int main() {
     // 이벤트가 전송 계층에 수용되어 event_id 가 확정된 순간 → 그 이벤트의 클립 세션을 연다
     // (메타데이터와 같은 id·같은 wall 시각 → 서버에서 결합). 전송 워커 스레드에서 불린다.
     // JPEG 인코딩(360p, 수 ms)은 여기서 — orchestrator(depth 페이스)는 축소만 하고 넘긴다.
+    // scene_memo: 매퍼(encode)가 방금 만든 UnknownDetected 장면 JPEG — 같은 이벤트의 수용 훅이 대표 이미지로 다시 쓴다.
+    // encode → 훅은 전송 워커 스레드에서 이벤트마다 잇달아 불린다(EventForwarder::accept) → 잠금 불필요.
+    // pixels 는 비교만 한다(역참조 안 함). 훅이 불리면 바로 비운다 — 이미지 bytes 를 오래 들고 있지 않는다.
+    struct SceneMemo {
+        const unsigned char* pixels = nullptr;
+        std::string jpeg;
+    } scene_memo;
     auto on_event_accepted = [&](const graph::Event& ev, const transmit::EventStamp& st) {
+        SceneMemo memo = std::exchange(scene_memo, {});
         if (!clip_recorder || !clip_live.load() || !clipWanted(cfg.clip_event_types, ev.type)) return;
         clip::ClipRequest req;
         req.event_id = st.event_id;
         req.event_ts_ns = ev.timestamp_ns;
         req.judged_ts_ns = ev.judgedNs();   // 클립 = [발생 − PRE, 판정 + POST]
         req.event_wall_ms = st.wall_time_unix_ms;
-        req.keyframe_jpeg = toJpeg(ev.keyframe);
+        // UnknownDetected: 대표 이미지와 장면이 같은 축소본이다 → 방금 매퍼가 만든 scene JPEG 을 다시 쓴다(인코딩 1회).
+        if (!ev.keyframe.empty() && ev.keyframe.data == memo.pixels && !memo.jpeg.empty())
+            req.keyframe_jpeg = std::move(memo.jpeg);
+        else
+            req.keyframe_jpeg = transmit::encodeFrameJpeg(ev.keyframe, "clip keyframe");
         const bool loiter_started = ev.type == graph::EventType::Loitering &&
                                     std::get<graph::LoiteringData>(ev.payload).phase == graph::LoiterPhase::Started;
         if (loiter_started) req.pre_ns = clip_pre_loiter_ns;
@@ -984,9 +970,9 @@ int main() {
                              ended.size());
                 // 프레임이 없으니 keyframe 없음(비어도 됨), frame_width/height 도 0(모름). 클립은 수용 훅에서
                 // 요청 → 링의 끊기기 직전 구간. 예외: 얼굴 대기 UnknownDetected 는 graph 가 고른 사진 프레임을 싣고
-                // frame_width/height 도 그 프레임 크기다(adoptGraphKeyframe).
+                // frame_width/height 도 그 프레임 크기다. 장면(scene)도 그 사진 프레임이다(attachEventFrames).
                 for (auto& ev : ended) {
-                    adoptGraphKeyframe(ev, clip_recorder && clip_live.load(), cfg);
+                    attachFrames(ev, cv::Mat(), 0, clip_recorder && clip_live.load(), cfg);
                     event_queue.push(std::move(ev));
                 }
             }
@@ -1075,20 +1061,14 @@ int main() {
             for (auto& ev : events) {
                 // 판정 프레임의 원본 크기. YOLO 박스는 이 Mat 의 cols/rows 로 역변환·clamp 됐고(yolo worker
                 // 의 orig_width/height), 대표 프레임도 이 Mat 을 축소한 것 → 서버 crop 비율의 분모.
-                // 얼굴 대기 UnknownDetected: graph 가 고른 사진 프레임(crop·box 와 같은 프레임)을 쓴다 — 지금 프레임 아님
-                if (adoptGraphKeyframe(ev, clip_frames, cfg)) {
-                    event_queue.push(std::move(ev));
-                    continue;
-                }
-                ev.frame_width = best->frame.cols;
-                ev.frame_height = best->frame.rows;
+                // 얼굴 대기 UnknownDetected: graph 가 고른 사진 프레임(crop·box 와 같은 프레임)을 쓴다 — 지금 프레임 아님.
                 // 대표 프레임은 이벤트 시각의 프레임일 때만. 늦게 판정된 이벤트(트랙 소멸 뒤 ENDED·ExitedFrame,
                 // F2 보류 ENDED)는 시각·박스가 지난 관측이라 지금 프레임은 주체가 없는 엉뚱한 그림 → 싣지 않는다
                 // (endObservation 과 같음). 서버는 keyframe 이 없으면 person crop·frame 벡터를 건너뛰고,
                 // 클립 자체는 [이벤트 시각 − PRE, 판정 + POST] 로 정상 잘린다.
                 // 판정 시각으로 본다: Fall·STARTED·Settled 는 발생 시각이 판정보다 이르지만(lead) 이 프레임에서 판정됐다.
-                if (clip_frames && clipWanted(cfg.clip_event_types, ev.type) && ev.judgedNs() == best->timestamp_ns)
-                    ev.keyframe = clipKeyframe(best->frame, cfg.clip.width, cfg.clip.height);
+                // UnknownDetected 는 클립 대상이 아니어도 같은 축소본을 장면(scene_jpeg)으로 싣는다.
+                attachFrames(ev, best->frame, best->timestamp_ns, clip_frames, cfg);
                 event_queue.push(std::move(ev));
             }
 
@@ -1125,8 +1105,12 @@ int main() {
                               "'Handshake failed' lines in this log give the reason)";
     transmit::EventForwarder transmit_worker(
         fp, event_queue, grpc_agent, event_store,
-        [camera_id](const graph::Event& ev, const transmit::EventStamp& st) {
-            return transmit::encode(ev, camera_id, st);
+        [camera_id, &scene_memo](const graph::Event& ev, const transmit::EventStamp& st) {
+            scene_memo = {};
+            const auto* u = std::get_if<graph::UnknownData>(&ev.payload);
+            if (!u || u->scene.empty()) return transmit::encode(ev, camera_id, st);
+            scene_memo.pixels = u->scene.data;
+            return transmit::encode(ev, camera_id, st, &scene_memo.jpeg);
         });
     transmit_worker.setAcceptHook(on_event_accepted);
 #else
@@ -1407,7 +1391,7 @@ int main() {
         if (!ended.empty())
             spdlog::info("graph: shutdown -> closed {} loitering episode(s) / waiting face photo(s)", ended.size());
         for (auto& ev : ended) {
-            adoptGraphKeyframe(ev, clip_recorder && clip_live.load(), cfg);
+            attachFrames(ev, cv::Mat(), 0, clip_recorder && clip_live.load(), cfg);
             event_queue.push(std::move(ev));
         }
         if (face_scorer) {
