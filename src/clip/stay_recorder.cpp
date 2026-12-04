@@ -178,6 +178,16 @@ namespace edge::clip {
         if (const auto it = std::find_if(stays_.begin(), stays_.end(), [&](const Stay& x) { return x.id == s.episode_id; });
             it != stays_.end())
             return !it->capped;   // 같은 체류의 STARTED 가 다시 옴 — 상태를 바꾸지 않는다
+        // 추적 상한이 찼다: ENDED 를 잃은 capped 체류가 자리를 차지하고 있으면 가장 오래된 것부터 내보낸다(stays_ 는 수용 순서).
+        // capped 체류는 이미 조각에 적히지 않으므로 잊어도 녹화는 달라지지 않는다 — 뒤늦은 ENDED 는 모르는 체류로 false(자기 클립).
+        if (stays_.size() >= p_.max_stays) {
+            const auto old = std::find_if(stays_.begin(), stays_.end(), [](const Stay& x) { return x.capped; });
+            if (old != stays_.end()) {
+                spdlog::warn("clip stay: {} stays tracked -> forgetting {} (capped, its ENDED never came)", stays_.size(), old->id);
+                stays_.erase(old);
+                ++st_.stays_evicted;
+            }
+        }
         if (stays_.size() >= p_.max_stays || openCount() >= p_.max_open_stays) {
             ++st_.stays_rejected;
             spdlog::warn("clip stay: {} stays open ({} tracked) -> {} is not covered by segments (its ENDED keeps its own clip)",

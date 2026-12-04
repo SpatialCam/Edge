@@ -92,7 +92,8 @@ namespace edge::clip {
             std::uint64_t stall_timeout_ns = 3'000'000'000ULL;
             // 상한 전 열린 체류의 상한 = 조각 하나에 적을 수 있는 수(넘으면 그 체류는 덮지 않음 → 원래의 ENDED 클립)
             std::size_t max_open_stays = kMaxSegmentEpisodes;
-            std::size_t max_stays = 64;   // ENDED 를 기다리는 체류(capped 포함) 추적 상한 — 넘어도 덮지 않음
+            // ENDED 를 기다리는 체류(capped 포함) 추적 상한. 차면 가장 오래된 capped 체류를 내보내고, 그것도 없으면 덮지 않음
+            std::size_t max_stays = 64;
         };
         // target 이하 마지막 키프레임부터 링 끝까지 (ClipRing::from 과 같은 계약).
         using RingFrom = std::function<ClipRing::Slice(std::uint64_t target_ns)>;
@@ -126,6 +127,7 @@ namespace edge::clip {
             std::uint64_t runs = 0, segments = 0, run_end = 0, interrupted = 0;
             std::uint64_t stays_covered = 0;   // onStayStarted 가 true
             std::uint64_t stays_capped = 0, stays_rejected = 0;   // rejected = 링 비어 있음·상한
+            std::uint64_t stays_evicted = 0;   // 추적 상한이 차서 내보낸 capped 체류(ENDED 를 잃은 것)
             std::uint64_t ended_covered = 0, ended_uncovered = 0;
             std::uint64_t episode_ids_dropped = 0;   // 조각 하나에 16 개를 넘어 적지 못한 체류(누계)
             std::size_t open_stays = 0;        // 상한에 걸리지 않은 열린 체류

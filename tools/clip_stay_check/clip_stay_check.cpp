@@ -472,6 +472,35 @@ namespace {
         CHECK(q.end("ep1", 18040), "end + POST one frame into the run: covered");
     }
 
+    void testLostEndedEviction() {
+        std::printf("[n] capped stays whose ENDED was lost do not block new stays\n");
+        clip::StayRecorder::Params sp;
+        sp.max_stay_ns = 5 * kSec;
+        sp.max_stays = 3;
+        Rig r(sp);
+        r.feedUntil(10000);
+        CHECK(r.start("ep1", 6500) && r.start("ep2", 7000) && r.start("ep3", 7500), "three stays fill the tracking limit");
+        r.feedUntil(20000);   // 셋 다 상한(5 s)을 넘음, ENDED 는 오지 않는다
+        CHECK(r.stay.stats().stays_capped == 3 && !r.stay.stats().run_open, "all three capped, the run ended");
+        CHECK(r.start("ep4", 18000) && r.stay.stats().stays_evicted == 1 && r.stay.stats().stays_rejected == 0 &&
+                  r.stay.stats().run_open,
+              "a new stay is still accepted: the oldest capped one is forgotten");
+        const auto before = r.stay.stats().ended_uncovered;
+        CHECK(!r.end("ep1", 19000) && r.stay.stats().ended_uncovered == before + 1,
+              "a late ENDED of the forgotten stay is an unknown stay -> its own clip");
+        CHECK(!r.end("ep2", 19000), "a capped stay still tracked: ENDED not covered either");
+        r.feedUntil(21000);
+        CHECK(r.end("ep4", 20500), "the new stay is covered");
+        // 열린(상한 전) 체류만으로 찼으면 내보내지 않는다
+        clip::StayRecorder::Params sq;
+        sq.max_stays = 2;
+        Rig q(sq);
+        q.feedUntil(10000);
+        CHECK(q.start("ep1", 6500) && q.start("ep2", 7000) && !q.start("ep3", 7500) && q.stay.stats().stays_evicted == 0 &&
+                  q.stay.stats().stays_rejected == 1,
+              "open stays are never evicted: the new one is refused");
+    }
+
     void testNewRunAfterEnd() {
         std::printf("[i] a stay after the run ended starts a new run\n");
         Rig r;
@@ -633,6 +662,7 @@ int main() {
     testRingLimits();
     testNoKeyframe();
     testEndedBeforeRun();
+    testLostEndedEviction();
     testNewRunAfterEnd();
     testDuplicatesAndLimits();
     testContractDetails();
