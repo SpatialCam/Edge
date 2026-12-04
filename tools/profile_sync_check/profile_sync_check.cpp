@@ -5,6 +5,7 @@
 //   d) UNIMPLEMENTED → 느린 주기, UNAUTHENTICATED → 자격 증명 주기
 //   e) stop 이 대기 중에도 곧바로 끝남
 //   f) drain → applyProfileChanges 로 갤러리에 반영(통합)
+//   g) 다시 만들기 쌍(Remove + sub_embeddings 가 실린 Upsert)이 한 페이지로 와서 적용됨
 #include "transmit/profile_sync_agent.hpp"
 #include "identity/in_memory_profile_gallery.hpp"
 
@@ -232,6 +233,64 @@ int main() {
         a.stop();
         CHECK(g.has("p-dad") && !g.has(u) && g.syncVersion() == 9 && g.syncCamera() == "cam-t" && r.remaps.size() == 1,
               "applied: %s -> p-dad, gallery version 9", u.c_str());
+    }
+    std::printf("[g] rebuild pair (Remove + Upsert with sub_embeddings) in one page -> drain -> apply\n");
+    {
+        auto unit = [](int i) {
+            std::vector<float> v(8, 0.0f);
+            v[static_cast<std::size_t>(i)] = 1.0f;
+            return v;
+        };
+        auto subs = [](const identity::InMemoryProfileGallery& g, const std::string& id) {
+            for (const auto& p : g.profiles()) if (p.id == id) return p.subs.size();
+            return std::size_t{0};
+        };
+        identity::InMemoryProfileGallery g;
+        auto src = std::make_unique<FakeSource>();
+        auto* s = src.get();
+        // 1쪽: 등록(후보 3개). 2쪽: 후보 하나를 뺀 다시 만들기 쌍(같은 version) + 못 쓰는 원소 1개
+        auto first = ok(4, 0, false);
+        identity::SyncChange reg;
+        reg.version = 4;
+        reg.upsert.profile_id = "p-dad";
+        reg.upsert.display_name = "아빠";
+        reg.upsert.sub_embeddings = {unit(0), unit(1), unit(2)};
+        first.batch.changes.push_back(reg);
+        auto second = ok(6, 0, false);
+        identity::SyncChange rem, re;
+        rem.version = re.version = 6;
+        rem.remove = true;
+        rem.upsert.profile_id = "p-dad";
+        re.upsert.profile_id = "p-dad";
+        re.upsert.display_name = "아빠";
+        re.upsert.embedding = unit(0);
+        re.upsert.sub_embeddings = {unit(0), std::vector<float>(3, 0.5f), unit(1)};
+        second.batch.changes = {rem, re};
+        s->script = {first};
+        transmit::ProfileSyncAgent a(fast(), std::move(src));
+        a.start();
+        CHECK(waitUntil([&] { return a.sinceVersion() == 4; }, 1000ms), "since 4");
+        identity::SyncApplyState st;
+        identity::SyncApplyResult r;
+        for (const auto& b : a.drain()) r = identity::applyProfileChanges(g, b, st, 8);
+        CHECK(subs(g, "p-dad") == 3 && r.created_from_subs == 1 && g.syncVersion() == 4,
+              "page 1 (since=0 -> reset): p-dad created from 3 sub_embeddings (subs %zu)", subs(g, "p-dad"));
+        {
+            std::lock_guard<std::mutex> lk(s->m);
+            s->script = {second};
+        }
+        CHECK(waitUntil([&] { return a.sinceVersion() == 6; }, 2000ms), "since 6");
+        const auto pages = a.drain();
+        CHECK(pages.size() == 1 && pages[0].changes.size() == 2 && !pages[0].reset && pages[0].changes[0].remove &&
+                  pages[0].changes[1].upsert.sub_embeddings.size() == 3,
+              "the pair arrives as one page in order (pages %zu)", pages.size());
+        for (const auto& b : pages) r = identity::applyProfileChanges(g, b, st, 8);
+        a.stop();
+        const auto gone = g.rank(unit(2), 1);
+        CHECK(subs(g, "p-dad") == 2 && r.removed == std::vector<std::string>{"p-dad"} && r.created_from_subs == 1 &&
+                  r.bad_vectors == 1 && g.syncVersion() == 6 && !gone.empty() && gone[0].score < 0.5f,
+              "rebuild applied: p-dad has 2 subs, the removed candidate no longer matches, version 6 (subs %zu, bad %d)",
+              subs(g, "p-dad"), r.bad_vectors);
     }
     std::printf("\nprofile_sync_check: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

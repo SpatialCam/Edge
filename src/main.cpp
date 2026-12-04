@@ -538,7 +538,7 @@ int main() {
         const auto batches = profile_sync->drain();
         if (batches.empty() && !sync_save_pending) return;
         bool changed = sync_save_pending;
-        int upserts = 0, unmatched = 0;
+        int upserts = 0, unmatched = 0, from_subs = 0, from_embedding = 0, bad_vectors = 0;
         std::size_t remaps = 0, removed = 0;
         for (const auto& batch : batches) {
             const auto r = identity::applyProfileChanges(gallery, batch, sync_state, kReIdDim);
@@ -551,6 +551,9 @@ int main() {
             changed = changed || r.changed;
             upserts += r.upserts;
             unmatched += r.unmatched;
+            from_subs += r.created_from_subs;
+            from_embedding += r.created_from_embedding;
+            bad_vectors += r.bad_vectors;
             remaps += r.remaps.size();
             removed += r.removed.size();
         }
@@ -562,9 +565,9 @@ int main() {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         sync_save_pending = !ok;
         if (ok)
-            spdlog::info("profile sync: applied {} page(s) -> version {} (upserts={} remaps={} removed={} unmatched={}), "
-                         "gallery saved in {:.1f} ms{}", batches.size(), gallery.syncVersion(), upserts, remaps, removed,
-                         unmatched, ms, err.empty() ? "" : " (dir fsync failed: " + err + ")");
+            spdlog::info("profile sync: applied {} page(s) -> version {} (upserts={} remaps={} removed={} unmatched={} from_subs={} "
+                         "from_embedding={} bad_vectors={}), gallery saved in {:.1f} ms{}", batches.size(),
+                         gallery.syncVersion(), upserts, remaps, removed, unmatched, from_subs, from_embedding, bad_vectors, ms, err.empty() ? "" : " (dir fsync failed: " + err + ")");
         else
             spdlog::error("profile sync: gallery save failed ({}) -> removed profiles may come back after a restart; "
                           "retrying with the next frame", err);

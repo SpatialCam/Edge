@@ -13,10 +13,20 @@ namespace edge::identity {
      * (ProfileSyncAgent)이 ProfileChangesResponse 를 이 구조로 옮겨 orchestrator 스레드에서 부른다(갤러리 thread-safe 아님).
      *
      * 규칙 (proto ProfileSyncService 주석 + plans/edge_profile_sync.md 2절 표):
-     *  - Upsert, id 가 이미 있음: 이름 갱신·Known·서버 출처 + merged_from 중 로컬에 있는 것을 하위 벡터로 흡수(absorb). 멱등.
-     *  - Upsert, id 없음 + merged_from 이 로컬에 있음: 첫 것을 그 id 로 채택(adopt, 관측 누적 유지), 나머지는 흡수.
-     *  - Upsert, 둘 다 없음 + embedding 이 있고 차원이 맞음: 그 벡터 하나로 Known 생성(후퇴 경로 — 크래시·축출·재설치).
-     *  - Upsert, 아무것도 없음: 이름만 있고 매칭할 벡터가 없다 → 만들지 않음(unmatched). 다음 Upsert 가 채운다.
+     *  - Upsert A, id 가 이미 있음: 이름 갱신·Known·서버 출처 + merged_from 중 로컬에 있는 것을 하위 벡터로 흡수(absorb). 멱등.
+     *    embedding·sub_embeddings 는 쓰지 않는다(엣지가 쌓은 관측이 서버 사본보다 낫다).
+     *  - Upsert B, id 없음: 서버 벡터로 만든다 — sub_embeddings 중 쓸 수 있는 원소마다 하위 벡터 1개(앞에서 max_subs 개까지),
+     *    하나도 없으면 embedding 1개(후퇴 — 옛 서버·크래시·축출·재설치). 그다음 merged_from 중 로컬에 있는 것을 흡수한다.
+     *    서버 벡터가 하나도 없으면 로컬 첫 것을 그 id 로 채택(adopt, 관측 누적 유지)하고 나머지를 흡수한다.
+     *    서버 하위 벡터는 observations 1, last_matched 0 으로 시작한다(서버 값은 UnknownDetected 때의 벡터 1개 = 관측 1회 무게,
+     *    매칭 기록 없음). 갤러리에는 받은 순서의 역순(오래된 후보가 앞)으로 넣는다: 상한을 넘겨 버릴 때 동률이면 앞에서부터
+     *    버리므로(trimSubs) 서버 사본 중 가장 오래된 후보가 먼저 빠지고, 뒤에 붙는 로컬 관측은 남는다.
+     *  - Upsert, 서버 벡터도 로컬 unknown 도 없음: 이름만 있고 매칭할 벡터가 없다 → 만들지 않음(unmatched). 다음 Upsert 가 채운다.
+     *  - 쓸 수 있는 벡터(embedding·sub_embeddings 원소 공통): 차원 = 갤러리 차원(비었으면 expected_dim), 모든 값 유한,
+     *    제곱합이 (0.81, 1.21) 안(= L2 norm 0.9–1.1, 경계 제외). 아니면 그 벡터만 버리고 센다(bad_vectors).
+     *  - 다시 만들기(사용자가 합쳐진 후보를 뺌) = 한 응답 안의 Remove(p) 다음 Upsert(p): Remove 가 p 를 지우므로 Upsert 는 B 로
+     *    새로 만든다. p 가 없으면 Remove 는 무시된다. reset·since=0 응답 안에서도 같다(쌍에 나온 p 는 sweep 대상이 아니다).
+     *    호출자는 removed 의 p 를 graph.forgetProfile 로 넘긴다 → 화면 안 트랙은 새 p 와 다시 맞춰 본다(뺀 후보였던 사람은 새 unknown).
      *  - Remove: 프로필과 하위 벡터 삭제(없으면 무시).
      *  - reset(첫 페이지에만 옴): 표시만 하고(mark) 받은 것을 적용한 뒤, 마지막 페이지(has_more=false)에서 다시 오지 않은
      *    서버 출처 프로필만 지운다(sweep). 다시 온 프로필은 쌓아 둔 하위 벡터를 그대로 유지하고, 화면 안 트랙도 그대로다
@@ -35,7 +45,8 @@ namespace edge::identity {
         std::string profile_id;
         std::string display_name;
         std::vector<std::string> merged_from;
-        std::vector<float> embedding;   // L2 정규화 (서버 보관값). 비어 있을 수 있음
+        std::vector<float> embedding;   // L2 정규화 (서버 보관값 = 묶인 후보의 평균 방향). 비어 있을 수 있음
+        std::vector<std::vector<float>> sub_embeddings;   // 묶인 후보마다 1개, 최근 감지가 앞 (proto ReIdVector)
     };
     struct SyncChange {
         std::int64_t version = 0;
@@ -58,6 +69,8 @@ namespace edge::identity {
         std::vector<std::pair<std::string, std::string>> remaps;   // (옛 로컬 id, 서버 id) → graph.remapProfile(…, known)
         std::vector<std::string> removed;                          // 지운 id → graph.forgetProfile
         int upserts = 0, created_from_embedding = 0, unmatched = 0, ignored_merged = 0;
+        int created_from_subs = 0;   // sub_embeddings 로 만든 프로필 수 (created_from_embedding 과 겹치지 않음)
+        int bad_vectors = 0;         // 적용 B 에서 버린 서버 벡터 수 (차원·유한·norm)
         bool rejected = false;  // camera 없음 / version 역행 → 적용 안 함
         bool resync = false;    // 역행: since=0 부터 다시 받아야 함
         bool changed = false;   // 갤러리 또는 sync version 이 바뀜 → 바로 저장

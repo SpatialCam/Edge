@@ -52,22 +52,58 @@ namespace edge::identity {
                     g.markServer(u.profile_id, u.display_name);
                     r.changed = true;
                 }
-            } else if (!local.empty()) {
-                g.adopt(local[0], u.profile_id, u.display_name);
-                r.remaps.emplace_back(local[0], u.profile_id);
-                next = 1;
-                r.changed = true;
             } else {
+                // 적용 B: 서버 벡터로 만든다(sub_embeddings 의 쓸 수 있는 원소마다 1개, 없으면 embedding 1개).
                 const std::size_t want = g.dim() ? g.dim() : expected_dim;
-                if (!u.embedding.empty() && want && u.embedding.size() == want && isUnit(u.embedding)) {
-                    g.upsertKnown(u.profile_id, u.display_name, u.embedding);
-                    g.markServer(u.profile_id, u.display_name);
-                    ++r.created_from_embedding;
+                const auto usable = [want](const std::vector<float>& v) {
+                    return want && v.size() == want && isUnit(v);
+                };
+                const int bad_before = r.bad_vectors;
+                std::vector<const std::vector<float>*> vecs;   // 받은 순서(최근 후보가 앞)
+                for (const auto& v : u.sub_embeddings) {
+                    if (!usable(v)) ++r.bad_vectors;
+                    else if (vecs.size() < g.params().max_subs) vecs.push_back(&v);
+                }
+                const bool from_subs = !vecs.empty();
+                if (!from_subs && !u.embedding.empty()) {
+                    if (usable(u.embedding)) vecs.push_back(&u.embedding);
+                    else ++r.bad_vectors;
+                }
+                if (r.bad_vectors > bad_before)
+                    spdlog::warn("profile sync: {} carries {} unusable server vector(s) (dim != {}, non-finite or norm outside "
+                                 "0.9-1.1) -> ignored", u.profile_id, r.bad_vectors - bad_before, want);
+                bool created = false;
+                if (!vecs.empty()) {
+                    InMemoryProfileGallery::Profile p;
+                    p.id = u.profile_id;
+                    p.known = true;
+                    p.label = u.display_name;
+                    p.from_server = true;
+                    // 역순으로 넣는다(오래된 후보가 앞): 동률 trim 은 앞에서부터 버린다 → 최근 후보와 뒤에 붙는 로컬 관측이 남는다
+                    for (auto it = vecs.rbegin(); it != vecs.rend(); ++it) {
+                        InMemoryProfileGallery::Sub sub;
+                        sub.sum = **it;
+                        sub.observations = 1;
+                        p.subs.push_back(std::move(sub));
+                    }
+                    created = g.restore(std::move(p));   // prototype 재계산, last_matched 0
+                    if (!created)   // 위에서 검사했으므로 오지 않는다
+                        spdlog::error("profile sync: gallery refused {} built from {} server vector(s)", u.profile_id,
+                                      vecs.size());
+                }
+                if (created) {
+                    ++(from_subs ? r.created_from_subs : r.created_from_embedding);
+                    r.changed = true;
+                } else if (!local.empty()) {   // 서버 벡터 없음 → 로컬 첫 것을 그 id 로(관측 누적 유지)
+                    g.adopt(local[0], u.profile_id, u.display_name);
+                    r.remaps.emplace_back(local[0], u.profile_id);
+                    next = 1;
                     r.changed = true;
                 } else {
                     ++r.unmatched;
-                    spdlog::warn("profile sync: {} has no local unknown and no usable embedding (dim {} vs {}) -> not "
-                                 "matchable yet", u.profile_id, u.embedding.size(), want);
+                    spdlog::warn("profile sync: {} has no local unknown and no usable server vector ({} sub(s), embedding dim "
+                                 "{} vs {}) -> not matchable yet", u.profile_id, u.sub_embeddings.size(), u.embedding.size(),
+                                 want);
                     return;
                 }
             }

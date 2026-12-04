@@ -646,7 +646,7 @@ namespace {
     }
 
     void t15_syncApply() {
-        std::printf("[15] profile sync apply (merged_from, rename, embedding fallback, remove, reset, file)\n");
+        std::printf("[15] profile sync apply (merged_from, rename, embedding fallback, remove, reset, file, sub_embeddings, rebuild pair)\n");
         using identity::SyncBatch;
         using identity::SyncChange;
         auto up = [](std::string id, std::string name, std::vector<std::string> merged, std::vector<float> emb = {}) {
@@ -811,6 +811,220 @@ namespace {
             identity::applyProfileChanges(d, db, ds, 8);
             CHECK(identity::saveGallery(path("t15d.yaml"), d) && readAll(path("t15d.yaml")).find("p-del") == std::string::npos,
                   "after remove + save the file no longer has p-del");
+        }
+
+        // ---- R2: sub_embeddings (적용 B) / 다시 만들기 쌍 (Remove(p) → Upsert(p)) ----
+        auto ups = [&up](std::string id, std::string name, std::vector<std::vector<float>> subs, std::vector<float> emb = {},
+                         std::vector<std::string> merged = {}) {
+            SyncChange c = up(std::move(id), std::move(name), std::move(merged), std::move(emb));
+            c.upsert.sub_embeddings = std::move(subs);
+            return c;
+        };
+        auto scaled = [](std::vector<float> v, float k) {
+            for (auto& x : v) x *= k;
+            return v;
+        };
+        auto mix = [](int i, int j) {   // 두 방향의 평균(단위 벡터)
+            std::vector<float> v(8, 0.0f);
+            v[static_cast<std::size_t>(i)] = v[static_cast<std::size_t>(j)] = 0.70710678f;
+            return v;
+        };
+        auto prof = [](const InMemoryProfileGallery& gg, const std::string& id) -> const InMemoryProfileGallery::Profile* {
+            for (const auto& p : gg.profiles()) if (p.id == id) return &p;
+            return nullptr;
+        };
+        auto top = [](const InMemoryProfileGallery& gg, const std::vector<float>& v) {
+            const auto rr = gg.rank(v, 1);
+            return rr.empty() ? graph::ProfileMatch{} : rr[0];
+        };
+        {   // B: 쓸 수 있는 원소마다 하위 벡터 1개. 서버 하위 벡터는 observations 1 / last_matched 0, 오래된 후보가 앞
+            InMemoryProfileGallery s;
+            identity::SyncApplyState ss;
+            const auto kid2 = s.addUnknown(vec(2), 1);
+            SyncBatch sb;
+            sb.camera_id = "cam-1";
+            sb.version = 1;
+            sb.changes = {ups("p-s", "셋", {vec(0), vec(1), vec(3)}, mix(0, 1))};
+            const auto r1 = identity::applyProfileChanges(s, sb, ss, 8);
+            const auto* ps = prof(s, "p-s");
+            bool fresh_subs = ps != nullptr;
+            if (ps) for (const auto& sub : ps->subs) fresh_subs = fresh_subs && sub.observations == 1 && sub.last_matched_ns == 0;
+            CHECK(ps && ps->subs.size() == 3 && ps->known && ps->from_server && ps->label == "셋" && ps->observations == 3 &&
+                      r1.created_from_subs == 1 && r1.created_from_embedding == 0 && r1.bad_vectors == 0 && r1.changed,
+                  "B: 3 usable sub_embeddings -> 3 subs (subs %zu, from_subs %d, from_embedding %d)", ps ? ps->subs.size() : 0,
+                  r1.created_from_subs, r1.created_from_embedding);
+            CHECK(fresh_subs && ps && ps->subs.front().prototype[3] > 0.99f && ps->subs.back().prototype[0] > 0.99f,
+                  "B: server subs start at observations 1 / last_matched 0, oldest candidate first in the gallery");
+            CHECK(top(s, vec(1)).profile_id == "p-s" && top(s, vec(1)).score > 0.99f && top(s, mix(0, 1)).score < 0.8f &&
+                      s.has(kid2),
+                  "B: each candidate matches on its own sub; the mean embedding is not used (score %.3f)",
+                  top(s, mix(0, 1)).score);
+            // v2 파일 왕복
+            InMemoryProfileGallery l2;
+            CHECK(identity::saveGallery(path("t15s.yaml"), s) && readAll(path("t15s.yaml")).find("version: 2") != std::string::npos &&
+                      identity::loadGallery(path("t15s.yaml"), l2).ok && prof(l2, "p-s") && prof(l2, "p-s")->subs.size() == 3 &&
+                      prof(l2, "p-s")->from_server && top(l2, vec(3)).profile_id == "p-s" && top(l2, vec(3)).score > 0.99f,
+                  "B: the 3-sub server profile saves as v2 and loads back");
+            // A: 이미 있으면 이름만 — sub_embeddings·embedding 은 쓰지 않는다
+            sb.version = 2;
+            sb.changes = {ups("p-s", "셋2", {vec(6), vec(7)}, vec(6))};
+            const auto r2 = identity::applyProfileChanges(s, sb, ss, 8);
+            ps = prof(s, "p-s");
+            CHECK(ps && ps->subs.size() == 3 && ps->label == "셋2" && top(s, vec(6)).score < 0.5f && r2.created_from_subs == 0 &&
+                      r2.bad_vectors == 0,
+                  "A: an existing profile takes the name only, field 5 is ignored (subs %zu)", ps ? ps->subs.size() : 0);
+            // 다시 만들기 쌍: 로컬 관측이 쌓인 p-s 에서 vec(3) 후보를 뺀다 → Remove 뒤 B 로 새로
+            s.observe("p-s", vec(3), 50);
+            sb.version = 3;
+            sb.changes = {rm("p-s"), ups("p-s", "셋2", {vec(0), vec(1)}, mix(0, 1))};
+            const auto r3 = identity::applyProfileChanges(s, sb, ss, 8);
+            ps = prof(s, "p-s");
+            CHECK(ps && ps->subs.size() == 2 && ps->observations == 2 && r3.removed == std::vector<std::string>{"p-s"} &&
+                      r3.created_from_subs == 1 && top(s, vec(3)).score < 0.5f && top(s, vec(0)).profile_id == "p-s" &&
+                      s.syncVersion() == 3,
+                  "rebuild pair: p-s rebuilt from 2 subs, the removed candidate no longer matches (subs %zu, removed %zu)",
+                  ps ? ps->subs.size() : 0, r3.removed.size());
+            // 같은 응답 다시(크래시 뒤 재수신) → 같은 결과
+            const auto r4 = identity::applyProfileChanges(s, sb, ss, 8);
+            ps = prof(s, "p-s");
+            CHECK(ps && ps->subs.size() == 2 && ps->observations == 2 && ps->label == "셋2" && s.size() == 2 &&
+                      r4.removed == std::vector<std::string>{"p-s"} && top(s, vec(1)).score > 0.99f,
+                  "rebuild pair replayed -> the same profile again (subs %zu, size %zu)", ps ? ps->subs.size() : 0, s.size());
+            // p 가 없는 엣지: Remove 는 무시, Upsert 는 B
+            sb.version = 4;
+            sb.changes = {rm("p-new"), ups("p-new", "새", {vec(5)}, vec(5))};
+            const auto r5 = identity::applyProfileChanges(s, sb, ss, 8);
+            CHECK(r5.removed.empty() && prof(s, "p-new") && prof(s, "p-new")->subs.size() == 1 && r5.created_from_subs == 1,
+                  "rebuild pair on an edge without p: Remove is a no-op, Upsert creates it");
+        }
+        {   // 못 쓰는 원소만 버린다(차원, norm 경계 0.9/1.1 포함, NaN, 빈 값) / 전부 못 쓰면 embedding / 그것도 없으면 unmatched
+            InMemoryProfileGallery v;
+            identity::SyncApplyState vs;
+            v.addUnknown(vec(2), 1);
+            std::vector<float> nan = vec(4);
+            nan[1] = std::nanf("");
+            SyncBatch vb;
+            vb.camera_id = "cam-1";
+            vb.version = 1;
+            vb.changes = {ups("p-v", "v", {vec(0), std::vector<float>(4, 0.5f), scaled(vec(1), 1.2f), nan, scaled(vec(1), 0.9f),
+                                            scaled(vec(1), 1.1f), {}, scaled(vec(3), 0.95f), scaled(vec(5), 1.05f)})};
+            const auto r1 = identity::applyProfileChanges(v, vb, vs, 8);
+            const auto* pv = prof(v, "p-v");
+            CHECK(pv && pv->subs.size() == 3 && r1.bad_vectors == 6 && r1.created_from_subs == 1 &&
+                      top(v, vec(1)).score < 0.5f && top(v, vec(3)).score > 0.99f && top(v, vec(5)).score > 0.99f,
+                  "only bad elements are dropped: 3 subs kept, 6 dropped (subs %zu, bad %d)", pv ? pv->subs.size() : 0,
+                  r1.bad_vectors);
+            CHECK(pv && pv->subs.size() == 3 && std::abs(pv->subs[1].prototype[3] - 1.0f) < 1e-5f,
+                  "a kept vector with norm 0.95 is normalized again (%.6f)", pv ? pv->subs[1].prototype[3] : 0.0f);
+            vb.version = 2;
+            vb.changes = {ups("p-e", "e", {std::vector<float>(4, 0.5f), std::vector<float>(8, 0.0f)}, vec(6)),
+                          ups("p-n", "n", {scaled(vec(7), 2.0f)}, std::vector<float>(8, 0.5f)), ups("p-z", "z", {})};
+            const auto r2 = identity::applyProfileChanges(v, vb, vs, 8);
+            CHECK(prof(v, "p-e") && prof(v, "p-e")->subs.size() == 1 && top(v, vec(6)).profile_id == "p-e" &&
+                      r2.created_from_embedding == 1 && r2.created_from_subs == 0,
+                  "all sub_embeddings unusable -> embedding fallback, 1 sub");
+            CHECK(!v.has("p-n") && !v.has("p-z") && r2.unmatched == 2 && r2.bad_vectors == 4,
+                  "no usable server vector and no local unknown -> unmatched (%d), bad vectors counted (%d)", r2.unmatched,
+                  r2.bad_vectors);
+        }
+        {   // max_subs(8) 넘으면 앞에서 8개. 넘친 원소는 못 쓰는 벡터로 세지 않는다. 빈 갤러리는 expected_dim
+            InMemoryProfileGallery m;
+            identity::SyncApplyState ms;
+            SyncBatch mb;
+            mb.camera_id = "cam-1";
+            mb.version = 1;
+            std::vector<std::vector<float>> nine = {mix(0, 1)};
+            for (int i = 0; i < 8; ++i) nine.push_back(vec(i));
+            mb.changes = {ups("p-9", "9", nine)};
+            const auto r1 = identity::applyProfileChanges(m, mb, ms, 8);
+            const auto* p9 = prof(m, "p-9");
+            CHECK(p9 && p9->subs.size() == 8 && m.dim() == 8 && r1.bad_vectors == 0 && top(m, mix(0, 1)).score > 0.99f &&
+                      top(m, vec(6)).score > 0.99f && top(m, vec(7)).score < 0.5f,
+                  "9 sub_embeddings -> the first 8 are taken, the 9th is left out (subs %zu, 9th score %.3f)",
+                  p9 ? p9->subs.size() : 0, top(m, vec(7)).score);
+        }
+        {   // B + 로컬 merged_from: 서버 벡터로 만든 뒤 로컬 unknown 을 흡수 — 관측 수·first_seen·last_seen 이 넘어온다
+            InMemoryProfileGallery a;
+            identity::SyncApplyState as;
+            const auto u = a.addUnknown(vec(4), 10);
+            a.observe(u, vec(4), 20);
+            a.observe(u, vec(4), 30);
+            SyncBatch ab;
+            ab.camera_id = "cam-1";
+            ab.version = 1;
+            ab.changes = {ups("p-a", "a", {vec(0), vec(1)}, mix(0, 1), {u, "unknown-gone"})};
+            const auto r1 = identity::applyProfileChanges(a, ab, as, 8);
+            const auto* pa = prof(a, "p-a");
+            CHECK(pa && !a.has(u) && pa->subs.size() == 3 && r1.created_from_subs == 1 && r1.ignored_merged == 1 &&
+                      r1.remaps.size() == 1 && r1.remaps[0] == std::make_pair(u, std::string("p-a")),
+                  "B with a local merged_from: 2 server subs + the absorbed local sub (subs %zu, remaps %zu)",
+                  pa ? pa->subs.size() : 0, r1.remaps.size());
+            CHECK(pa && pa->observations == 5 && pa->subs.back().observations == 3 && pa->subs.back().last_matched_ns == 30 &&
+                      pa->first_seen_ns == 10 && pa->last_seen_ns == 30 && pa->known && pa->from_server,
+                  "absorb carries the local observation count, first_seen and last_seen (obs %d, first %llu, last %llu)",
+                  pa ? pa->observations : 0, static_cast<unsigned long long>(pa ? pa->first_seen_ns : 0),
+                  static_cast<unsigned long long>(pa ? pa->last_seen_ns : 0));
+            // A + 로컬 merged_from: 기존 프로필이 흡수(이름·관측 유지), 서버 벡터는 쓰지 않음
+            const auto u2 = a.addUnknown(vec(6), 40);
+            ab.version = 2;
+            ab.changes = {ups("p-a", "a", {vec(7)}, vec(7), {u2})};
+            const auto r2 = identity::applyProfileChanges(a, ab, as, 8);
+            pa = prof(a, "p-a");
+            CHECK(pa && pa->subs.size() == 4 && pa->observations == 6 && pa->first_seen_ns == 10 && pa->last_seen_ns == 40 &&
+                      !a.has(u2) && r2.remaps.size() == 1 && top(a, vec(7)).score < 0.5f,
+                  "A absorbs a later local merged_from and ignores the server vectors (subs %zu, obs %d)",
+                  pa ? pa->subs.size() : 0, pa ? pa->observations : 0);
+            // 상한: 서버 3개(최근 → 오래된 순) + 로컬 1개, max_subs 3 → 서버 사본 중 가장 오래된 후보가 빠지고 로컬은 남는다
+            // (로컬도 매칭 기록 0·관측 1 인 동률일 때 — 재시작 직후의 unknown)
+            InMemoryProfileGallery::Params cp;
+            cp.max_subs = 3;
+            InMemoryProfileGallery c(cp);
+            identity::SyncApplyState cs;
+            const auto lu = c.addUnknown(vec(4), 0);
+            ab.version = 1;
+            ab.changes = {ups("p-c", "c", {vec(0), vec(1), vec(2), vec(3)}, {}, {lu})};
+            identity::applyProfileChanges(c, ab, cs, 8);
+            const auto* pc = prof(c, "p-c");
+            CHECK(pc && pc->subs.size() == 3 && top(c, vec(0)).score > 0.99f && top(c, vec(1)).score > 0.99f &&
+                      top(c, vec(4)).score > 0.99f && top(c, vec(2)).score < 0.5f && top(c, vec(3)).score < 0.5f,
+                  "over the cap: wire elements past max_subs are not taken, then the oldest server copy goes first and the "
+                  "local sub stays (subs %zu)", pc ? pc->subs.size() : 0);
+        }
+        {   // reset·since=0 응답 안의 다시 만들기 쌍: p 는 새로 만들어지고 sweep 대상이 아니다. 안 온 서버 프로필만 지운다
+            InMemoryProfileGallery x;
+            identity::SyncApplyState xs;
+            SyncBatch xb;
+            xb.camera_id = "cam-1";
+            xb.version = 5;
+            xb.changes = {ups("p-r", "r", {vec(0), vec(1), vec(2)}), ups("p-keep", "k", {vec(4)}), ups("p-gone", "g", {vec(5)})};
+            identity::applyProfileChanges(x, xb, xs, 8);
+            x.observe("p-keep", vec(4), 9);
+            xb.reset = true;
+            xb.has_more = true;
+            xb.version = 6;
+            xb.changes = {rm("p-r"), ups("p-r", "r", {vec(0), vec(1)}, mix(0, 1))};
+            const auto p1 = identity::applyProfileChanges(x, xb, xs, 8);
+            CHECK(prof(x, "p-r") && prof(x, "p-r")->subs.size() == 2 && p1.removed == std::vector<std::string>{"p-r"} &&
+                      x.has("p-gone") && x.syncVersion() == 5,
+                  "reset page 1 with a rebuild pair: p-r rebuilt, nothing swept yet, version not stored yet");
+            xb.reset = false;
+            xb.has_more = false;
+            xb.version = 7;
+            xb.changes = {ups("p-keep", "k2", {vec(6)}, vec(6))};
+            const auto p2 = identity::applyProfileChanges(x, xb, xs, 8);
+            const auto* pk = prof(x, "p-keep");
+            CHECK(prof(x, "p-r") && prof(x, "p-r")->subs.size() == 2 && p2.removed == std::vector<std::string>{"p-gone"} &&
+                      pk && pk->label == "k2" && pk->observations == 2 && top(x, vec(6)).score < 0.5f && x.syncVersion() == 7,
+                  "last page: the rebuilt p-r survives the sweep, p-keep takes the name only (A), only p-gone is removed");
+            // 한 페이지짜리 since=0 응답(agent 가 reset 으로 표시)도 같다
+            xb.reset = true;
+            xb.version = 8;
+            xb.changes = {rm("p-r"), ups("p-r", "r", {vec(1)}, vec(1))};
+            const auto p3 = identity::applyProfileChanges(x, xb, xs, 8);
+            CHECK(prof(x, "p-r") && prof(x, "p-r")->subs.size() == 1 && !x.has("p-keep") && x.syncVersion() == 8 &&
+                      p3.removed.size() == 2 && p3.removed.front() == "p-r" && p3.removed.back() == "p-keep",
+                  "single-page reset with a rebuild pair: p-r rebuilt and kept, p-keep (not re-sent) swept (removed %zu)",
+                  p3.removed.size());
         }
 
         // 동기화 전 갤러리 파일에는 sync 키가 없다(기존 파일 그대로)

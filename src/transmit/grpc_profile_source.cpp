@@ -78,6 +78,9 @@ namespace edge::transmit {
                 sc.upsert.display_name = u.display_name();
                 sc.upsert.merged_from.assign(u.merged_from().begin(), u.merged_from().end());
                 sc.upsert.embedding.assign(u.embedding().begin(), u.embedding().end());
+                sc.upsert.sub_embeddings.reserve(static_cast<std::size_t>(u.sub_embeddings_size()));
+                for (const auto& v : u.sub_embeddings())   // 검사(차원·norm)·상한은 적용 쪽
+                    sc.upsert.sub_embeddings.emplace_back(v.values().begin(), v.values().end());
             } else {
                 continue;   // 모르는 변경 종류(새 서버) → 건너뜀
             }
