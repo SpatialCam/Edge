@@ -283,6 +283,12 @@ PipelineConfig PipelineConfig::from_env() {
     PipelineConfig cfg;
     cfg.width  = get_env_int("FRAME_WIDTH",  1280);
     cfg.height = get_env_int("FRAME_HEIGHT", 720);
+    // 0 이하는 caps(width=…,height=…)에 그대로 들어가 파이프라인이 열리지 않는다 → 둘 다 기본값으로(한쪽만 바꾸면 비율이 깨진다).
+    if (cfg.width <= 0 || cfg.height <= 0) {
+        spdlog::warn("FRAME_WIDTH={} FRAME_HEIGHT={} must be positive -> default 1280x720", cfg.width, cfg.height);
+        cfg.width = 1280;
+        cfg.height = 720;
+    }
     cfg.fps    = get_env_int("FRAME_FPS",    30);
     cfg.yolo_engine_path = get_env("YOLO_ENGINE_PATH", "models/yolov11n.fp16.engine");
     cfg.preprocessor_backend = get_env("PREPROCESSOR_BACKEND", "cpu");

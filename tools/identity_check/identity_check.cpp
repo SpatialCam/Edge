@@ -383,6 +383,18 @@ namespace {
                           std::string::npos,
                   "nvvidconv output is pinned to FRAME_WIDTH x FRAME_HEIGHT (not left to tee negotiation)");
         }
+        // 0 이하의 크기는 caps 에 넣지 않는다: warn 1회 후 둘 다 기본값(1280x720). 한쪽만 틀려도 둘 다 기본값.
+        for (const auto& [w, h] : {std::pair<const char*, const char*>{"0", "540"}, {"960", "-1"}, {"-5", "0"}}) {
+            ::setenv("FRAME_WIDTH", w, 1);
+            ::setenv("FRAME_HEIGHT", h, 1);
+            LogCapture cap;
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(c.width == 1280 && c.height == 720 && cap.count("must be positive") == 1 &&
+                      c.pipeline_str.find("width=1280,height=720") != std::string::npos &&
+                      c.pipeline_str.find("width=" + std::string(w) + ",") == std::string::npos,
+                  "FRAME_WIDTH=%s FRAME_HEIGHT=%s -> warned once (%zu) and default 1280x720 (got %dx%d), not in the caps",
+                  w, h, cap.count("must be positive"), c.width, c.height);
+        }
         ::unsetenv("FRAME_WIDTH");
         ::unsetenv("FRAME_HEIGHT");
         ::setenv("VIDEO_FILE_CONVERT", "none", 1);
