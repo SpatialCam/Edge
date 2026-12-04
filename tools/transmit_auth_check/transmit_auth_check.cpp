@@ -750,8 +750,12 @@ namespace {
             q.pop_front(); ++removed; return transmit::StoreStatus::Ok;
         }
         std::vector<std::string> dead;   // dead-letter 에 실제로 들어간 bytes
+        int dead_fail = 0;               // 남은 dead-letter 실패 횟수(저장소 오류 흉내), 시도 수는 dead_tries
+        int dead_tries = 0;
         using transmit::IEventStore::deadLetterOldest;
         transmit::StoreStatus deadLetterOldest(const std::string& e, const std::string& stored) override {
+            ++dead_tries;
+            if (dead_fail > 0) { --dead_fail; return transmit::StoreStatus::Error; }
             if (q.empty() || q.front() != e) return transmit::StoreStatus::Mismatch;
             q.pop_front(); ++dead_lettered; dead.push_back(stored); return transmit::StoreStatus::Ok;
         }
@@ -1067,6 +1071,25 @@ namespace {
             CHECK(st.rejected_dropped == 1 && st.dead_lettered == 0 && called == 0 && st.sent == 1,
                   "memory mode: rejected record dropped as before, filter not called");
         }
+        {   // dead-letter 이동이 실패하면(저장소 오류) 같은 레코드를 쉬지 않고 다시 보내지 않는다: idle_tick 뒤에 다시 본다
+            common::BoundedQueue<graph::Event> q(16);
+            FakeSender s;
+            for (int i = 0; i < 50; ++i) s.push(O::Permanent, true);
+            FakeStore store;
+            store.dead_fail = 3;
+            auto p = fastParams();
+            p.idle_tick = std::chrono::milliseconds(50);
+            transmit::EventForwarder f(p, q, s, &store, encodeTs);
+            pushEvents(q, 1);
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = runUntil(f, [&] { return f.stats().dead_lettered == 1; }, std::chrono::milliseconds(3000));
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            // 실패 3 번 + 성공 1 번 = RPC 4 회, 사이마다 idle_tick(50 ms) → 150 ms 이상. backoff 가 없으면 수 ms 에 끝난다
+            CHECK(ok && s.calls.size() == 4 && store.dead_tries == 4 && ms >= 140.0 && store.dead == std::vector<std::string>{"rec1"},
+                  "dead-letter move fails 3 times: 4 sends spaced by idle_tick (%.0f ms, want >= 140), then moved",
+                  ms);
+            drain(f, q);
+        }
         spdlog::default_logger()->set_level(lvl);
     }
 
@@ -1153,6 +1176,48 @@ namespace {
             CHECK(kept && f.stats().dead_lettered == 1 && s.calls.size() == 10,
                   "another result in between resets the count (kept after 4+1+4 %d, dead-lettered on the 5th in a row, calls %zu)",
                   kept, s.calls.size());
+            drain(f, q);
+        }
+        {   // 맨 앞이 다른 큰 레코드로 바뀌면 앞 레코드의 횟수를 이어 세지 않는다: A 4 번 → A 가 밀려남 → B 는 1 번째부터
+            auto two_big = [](const graph::Event& ev, const transmit::EventStamp&) {
+                std::string r = "rec" + std::to_string(ev.timestamp_ns);
+                r.resize(kBig, static_cast<char>('a' + ev.timestamp_ns));
+                return r;
+            };
+            common::BoundedQueue<graph::Event> q(16);
+            FakeSender s;
+            s.pushExhausted(4);
+            FakeStore store;
+            transmit::EventForwarder f(fastParams(), q, s, &store, two_big);
+            pushEvents(q, 2);
+            runUntil(f, [&] { return s.calls.size() >= 4; }, std::chrono::milliseconds(5000));
+            store.q.pop_front();          // 용량 초과로 A 가 밀려난 상황
+            s.pushExhausted(4);
+            runUntil(f, [&] { return s.calls.size() >= 8; }, std::chrono::milliseconds(5000));
+            const bool kept = f.stats().dead_lettered == 0 && store.q.size() == 1;   // B 는 4 번 받았을 뿐
+            s.pushExhausted(1);
+            runUntil(f, [&] { return f.stats().dead_lettered == 1; }, std::chrono::milliseconds(5000));
+            CHECK(kept && f.stats().dead_lettered == 1 && s.calls.size() == 9 && s.calls[4].substr(0, 4) == "rec2",
+                  "head changes to another big record: its count starts at 1 (kept after 4 %d, dead-lettered on its 5th, calls %zu)",
+                  kept, s.calls.size());
+            drain(f, q);
+        }
+        {   // 내보낸 뒤 다음 레코드는 backoff 처음 간격부터: 큰 레코드 5 번(간격 40→80→160→320) 뒤 다음 레코드가 Transient
+            //   1 번 → 그 재시도는 base(40 ms) 뒤. 이어받았다면 640 ms(상한) 뒤다.
+            auto p = fastParams();
+            p.backoff_base = std::chrono::milliseconds(40);
+            p.backoff_max = std::chrono::milliseconds(640);
+            common::BoundedQueue<graph::Event> q(16);
+            FakeSender s;
+            s.pushExhausted(5);
+            s.push(O::Transient);
+            FakeStore store;
+            transmit::EventForwarder f(p, q, s, &store, enc);
+            pushEvents(q, 2);
+            const bool ok = runUntil(f, [&] { return f.stats().sent == 1; }, std::chrono::milliseconds(5000));
+            const double gap = s.at.size() == 7 ? gapMs(s.at, 6) : -1.0;
+            CHECK(ok && s.calls.size() == 7 && gap >= 35.0 && gap < 300.0,
+                  "after the discard the next record retries from the base interval (%.0f ms, want about 40, not 640)", gap);
             drain(f, q);
         }
         {   // 메모리 모드: 폐기하고 다음으로. 끔(0): 큰 레코드도 계속 재시도

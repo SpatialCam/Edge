@@ -245,7 +245,9 @@ namespace edge::transmit {
             // → 인증 보류 해제 신호. nginx 가 만들 수 있는 UNKNOWN/INTERNAL 은 해제하지 않는다.
             spdlog::error("transmit: rejected id={} ({})", r.event_id, r.detail);
             if (r.server_authenticated) onServerAccepted();
-            discardHead(rec, from_store, r.event_id);
+            // dead-letter 로 못 옮겼으면(저장소 오류: 연결 끊김·EVAL 실패·OOM) 레코드가 그대로 맨 앞에 있다. backoff 가
+            // 없으면 같은 레코드를 쉬지 않고 다시 보내게 된다(RPC + 거부 로그 반복) → idle_tick 뒤에 다시 본다.
+            if (!discardHead(rec, from_store, r.event_id)) next_attempt_ = Clock::now() + params_.idle_tick;
             break;
         }
     }
@@ -257,19 +259,17 @@ namespace edge::transmit {
             exhausted_streak_ = 0;   // 다른 결과, 또는 작은 레코드(= 과부하로 보고 계속 재시도)
             return false;
         }
-        // 같은 레코드인가: bytes 를 들고 있지 않고 크기 + 해시로 본다(레코드가 수 MB 일 수 있다)
+        // 같은 레코드인가: bytes 를 들고 있지 않고 크기 + 해시로 본다(레코드가 수 MB 일 수 있다).
+        // 다른 레코드면(맨 앞이 바뀜 — 용량 초과로 밀려남 등) 앞 레코드의 횟수를 이어 세지 않고 이 레코드의 1 번째로 시작한다.
         const std::size_t h = std::hash<std::string>{}(rec);
-        if (exhausted_streak_ > 0 && exhausted_size_ == rec.size() && exhausted_hash_ == h) {
-            ++exhausted_streak_;
-        } else {
-            exhausted_size_ = rec.size();
-            exhausted_hash_ = h;
-            exhausted_streak_ = 1;
-        }
+        const bool same = exhausted_streak_ > 0 && exhausted_size_ == rec.size() && exhausted_hash_ == h;
+        exhausted_size_ = rec.size();
+        exhausted_hash_ = h;
+        exhausted_streak_ = same ? exhausted_streak_ + 1 : 1;
         if (exhausted_streak_ < std::max(1, params_.big_record_max_exhausted)) return false;
 
         spdlog::warn("transmit: id={} is {} bytes (> {}) and got RESOURCE_EXHAUSTED {} times in a row ({}) -> {} "
-                     "(larger than the server or proxy accepts?), continuing with the next event",
+                     "(larger than the server's receive limit?), continuing with the next event",
                      r.event_id, rec.size(), params_.big_record_bytes, exhausted_streak_, r.detail,
                      from_store ? "moving it to dead-letter" : "dropping it (memory mode)");
         // 저장소 Error 면 레코드가 그대로 맨 앞에 있다 → 횟수를 유지하고 보통 Transient 처럼 backoff 뒤 다시 본다
@@ -277,6 +277,9 @@ namespace edge::transmit {
         ++transient_;   // 이 결과도 일시 실패로 센다(backoff 는 걸지 않는다)
         ++big_discarded_;
         exhausted_streak_ = 0;
+        // 다음 레코드는 처음 간격부터: 앞의 재시도로 늘어난 backoff 를 이어받지 않는다(서버는 응답하고 있다)
+        delay_ = params_.backoff_base;
+        next_attempt_ = Clock::time_point{};
         return true;
     }
 
