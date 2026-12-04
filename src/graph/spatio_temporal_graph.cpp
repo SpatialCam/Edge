@@ -1031,9 +1031,17 @@ namespace edge::graph {
             it = tracks.find(it->first) == tracks.end() ? fresh_unknown_.erase(it) : std::next(it);
 
         // ---- 1) 트랙별 판정 + arbitration ----
-        for (const auto& kv : tracks) {
-            const int id = kv.first;
-            const Track& trk = kv.second;
+        // track_id 오름차순으로 본다 — unordered_map 순회 순서가 결과를 정하지 않게. 같은 프레임에 새 트랙 둘이 한 A 보류의
+        // 후보가 되면 먼저 판정된 쪽이 이어받으므로(adoptOccluded) 순서가 곧 결과다: 낮은 track_id 가 이어받는다.
+        // 같은 프레임 이벤트의 트랙 간 순서도 이 순서로 고정된다.
+        std::vector<const Track*> ordered;
+        ordered.reserve(tracks.size());
+        for (const auto& kv : tracks) ordered.push_back(&kv.second);
+        std::sort(ordered.begin(), ordered.end(),
+                  [](const Track* a, const Track* b) { return a->track_id < b->track_id; });
+        for (const Track* tp : ordered) {
+            const Track& trk = *tp;
+            const int id = trk.track_id;
 
             // 대상 클래스: loitering/transit 은 사람/반려동물(event_classes),
             // fall 은 person(fall_classes). 정적 가구는 둘 다 아님 → 상태도 안 만듦.

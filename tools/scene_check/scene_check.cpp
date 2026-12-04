@@ -4614,6 +4614,7 @@ namespace {
         bool a_walks_out = false;     // 프레임 46..60 에 B 와 나란히 40 px/프레임 걸어 오른쪽 변으로 나간다(B 에 덮인 채)
         bool a2 = false;              // 둘째로 앉은 사람 (760,300,100,250) 프레임 0..49 — 프레임 49 에 B 에 다 덮인다
         float cover_min = 0.3f;
+        float max_missed = 2.0f;      // tracker 의 트랙 유지 시간 (미검출 뒤 소멸까지)
         int frames = 200;
         bool reid = false;
         int reid_until = 100000;      // 이 프레임까지만 임베딩을 낸다
@@ -4666,6 +4667,7 @@ namespace {
     OcclRun runOccl(const OcclCfg& c) {
         graph::SpatioTemporalGraph::Params p{};
         p.occlusion_cover_min = c.cover_min;
+        p.tracker.max_missed_sec = c.max_missed;
         HeightExtractor ex;
         FakeGallery gal;
         gal.by_bucket[250 % 16] = graph::ProfileMatch{"profile-dad", 0.99f, true};
@@ -5214,6 +5216,113 @@ namespace {
                 if (i >= 22 && i <= 49) d.push_back(det(650, 250, 150, 350));
             };
             refused(runOccl(c), "33s two occluders, one vanished in place", 105, 105, 105);
+        }
+        {   // u) 가린 B 의 트랙이 미관측인 채 아직 살아 있다(지워지지 않음) + Re-ID 없음. 트랙 유지 5 s(> dwell 3 s — 기본값
+            //    2 s 로는 생기지 않는 순서): A 소멸 프레임 100, B 는 프레임 59 뒤 미검출(변에 닿지 않음) → 소멸 110.
+            //    새 트랙(프레임 75, x 680 — A 의 얼린 박스와 IoU 0.11)의 STARTED 판정(프레임 105)에 B 의 행방은 미정이다
+            //    (나가지도, 새 트랙 뒤에 보이지도 않음) → 가를 수 없으므로 이어받지 않는다: A 의 ENDED 원래 시각, 자기 STARTED.
+            OcclCfg c;
+            c.max_missed = 5.0f;
+            c.b_until = 59;
+            c.new_from = 75;
+            c.new_x = 680;
+            c.new_until = 130;
+            refused(runOccl(c), "33u occluder alive but unobserved at the STARTED frame", 105, 105, 105);
+            // 대조: B 가 프레임 104 에 같은 자리에서 다시 검출됨 → 같은 트랙(아직 살아 있었다)의 관측이 새 트랙 생성 뒤다
+            // → 소거 성립 → 그 프레임에 이어받는다. (트랙이 이미 지워졌다면 새 id 라 가린 트랙의 관측이 아니다.)
+            OcclCfg c2 = c;
+            c2.extra = [](int i, std::vector<inference::Detection>& d) {
+                if (i == 104) d.push_back(det(660 + 40 * 10, 150, 200, 500));
+            };
+            const OcclRun r2 = runOccl(c2);
+            CHECK(oneEpisode(r2) && r2.carried_at == 104 && r2.st.occlusion_refused == 0,
+                  "33u control: the occluder's live track observed again at frame 104 -> carried over there (STARTED %d "
+                  "ENDED %d, carried at %d want 104, refused %lld)", r2.count(Ph::Started), r2.count(Ph::Ended),
+                  r2.carried_at, r2.st.occlusion_refused);
+        }
+        {   // v) 새 트랙 둘이 같은 프레임(90: 둘 다 정착 + 자격)에 한 보류의 후보 → 낮은 track_id 가 이어받는다(트랙별 판정은
+            //    track_id 순 — tracker 의 unordered_map 순회 순서와 무관). B 는 변으로 나감(a 와 같음). 두 트랙은 A 의 자리에서
+            //    같은 거리(50 px): 왼쪽 (550) · 오른쪽 (650), 프레임 75..130. id 는 생긴 프레임의 검출 순서대로 붙는다.
+            //    순회 순서를 흔들려고 검출 순서를 바꾸고, 프레임 74 에만 보이는 조각 트랙 fill 개로 map 의 모양도 바꾼다.
+            for (const int fill : {0, 1, 5, 12}) {
+                for (const bool right_first : {false, true}) {
+                    OcclCfg c;
+                    c.extra = [fill, right_first](int i, std::vector<inference::Detection>& d) {
+                        if (i == 74)
+                            for (int k = 0; k < fill; ++k) d.push_back(det(20 + 60 * k, 10, 30, 60));
+                        if (i < 75 || i > 130) return;
+                        d.push_back(det(right_first ? 650 : 550, 300, 100, 250));
+                        d.push_back(det(right_first ? 550 : 650, 300, 100, 250));
+                    };
+                    const OcclRun r = runOccl(c);
+                    const auto* st = r.nth(Ph::Started, 0);
+                    const auto* st2 = r.nth(Ph::Started, 1);
+                    const auto* en = st ? r.ended(seq(st)) : nullptr;
+                    const int want_x = right_first ? 650 : 550;
+                    CHECK(r.count(Ph::Started) == 2 && r.count(Ph::Ended) == 2 && st && st2 && en &&
+                              r.st.occlusion_held == 1 && r.st.occlusion_carried == 1 && r.carried_at == 90 &&
+                              st2->first == 105 && seq(st2) != seq(st) &&
+                              en->second.track_id != st->second.track_id && en->second.track_id < st2->second.track_id &&
+                              en->second.box.x == want_x && st2->second.box.x == 1200 - want_x,
+                          "33v fill %d %s first: two new tracks qualify for one hold in the same frame -> the lower "
+                          "track_id carries it (carrier trk %d at x %d want %d, the other trk %d sends its own STARTED "
+                          "at %d want 105; carried at %d want 90, STARTED %d ENDED %d)", fill,
+                          right_first ? "right" : "left", en ? en->second.track_id : -1, en ? en->second.box.x : -1,
+                          want_x, st2 ? st2->second.track_id : -1, st2 ? st2->first : -1, r.carried_at,
+                          r.count(Ph::Started), r.count(Ph::Ended));
+                }
+            }
+        }
+        {   // w) Fall 직후 억제(fall_transit_suppress_sec) 중의 소멸. X 는 (400,100) 에 서 있다가(STARTED) 프레임 17 에 넘어져
+            //    누운 채 왼쪽 변까지 밀려가(프레임 26, x 0) 사라진다. 그 마지막 박스의 0.41 을 서 있는 O (20,100,90,400) 가 덮는다.
+            //    억제 중이면 이 소멸은 EXITED_FRAME 을 내지 않는다(29e: 누운 박스가 변에 닿은 것은 "나갔다"가 아니다). 보류를
+            //    하지 않는 조건은 "그 소멸이 EXITED_FRAME 을 내는가"와 같은 식(lossExitsFrame)이므로 → 떠난 증거가 없는
+            //    가려진 소멸 = 보류한다. 의도된 동작: 넘어진 사람은 그 자리에 있을 가능성이 크고, 못 이으면 ENDED 가 원래
+            //    시각으로 보류 시간 뒤에 나갈 뿐이다. 억제를 끄면 같은 소멸이 EXITED_FRAME 을 내고 보류하지 않는다.
+            for (const float sup : {5.0f, 0.0f}) {
+                auto p = baseParams();
+                p.loiter_dwell_sec = 1.0f;
+                p.fall_transit_suppress_sec = sup;
+                graph::SpatioTemporalGraph g(kW, kH, p);
+                int x_id = -1, falls = 0, exited = 0, ended = 0, ended_at = -1, ended_ts = -1, started = 0;
+                for (int i = 0; i < 140; ++i) {
+                    std::vector<inference::Detection> d;
+                    if (i <= 26) {
+                        const cv::Rect b = fallBox(i - 10, 400, -40, 9);
+                        d.push_back(det(std::max(0, b.x), b.y, b.width, b.height));
+                    }
+                    d.push_back(det(20, 100, 90, 400));
+                    for (auto& e : g.update(d, (i + 1) * kStep)) {
+                        if (e.track_id != x_id) continue;
+                        if (e.type == EventType::Fall) ++falls;
+                        if (e.type == EventType::Transit &&
+                            std::get<graph::TransitData>(e.payload).end == graph::TransitEnd::ExitedFrame) ++exited;
+                        if (e.type != EventType::Loitering) continue;
+                        if (std::get<graph::LoiteringData>(e.payload).phase == Ph::Started) ++started;
+                        if (std::get<graph::LoiteringData>(e.payload).phase == Ph::Ended) {
+                            ++ended;
+                            ended_at = i;
+                            ended_ts = frameIndex(e.timestamp_ns);
+                        }
+                    }
+                    if (i == 0) x_id = d[0].track_id;
+                }
+                const auto st = g.settleStats();
+                if (sup > 0.0f)
+                    // 보류: 마지막 관측(프레임 26) + 10 s = 프레임 126 에 ENDED, 시각은 마지막 반경 내 관측(프레임 16 — 서 있던 자리)
+                    CHECK(falls == 1 && started == 1 && exited == 0 && ended == 1 && ended_at == 126 && ended_ts == 16 &&
+                              st.occlusion_held == 1 && st.occlusion_expired == 1 && st.transit_after_fall >= 1,
+                          "33w: lost at the edge while the Fall suppression is active and covered -> no EXITED_FRAME "
+                          "(%d), so the ENDED is held (held %lld) and goes out when the hold expires (ENDED %d at frame "
+                          "%d want 126, stamped %d want 16; falls %d, STARTED %d, expired %lld)", exited,
+                          st.occlusion_held, ended, ended_at, ended_ts, falls, started, st.occlusion_expired);
+                else
+                    CHECK(falls == 1 && started == 1 && exited == 1 && ended == 1 && ended_at == 30 && ended_ts == 16 &&
+                              st.occlusion_held == 0,
+                          "33w control: suppression off -> the same loss is an EXITED_FRAME (%d want 1) and is not held "
+                          "(held %lld): ENDED at the loss (%d at frame %d want 30, stamped %d want 16)", exited,
+                          st.occlusion_held, ended, ended_at, ended_ts);
+            }
         }
         {   // t) 시작할 때의 설정 경고: 트랙 유지 시간이 dwell 이상이면 새 트랙의 STARTED 가 옛 트랙의 소멸보다 먼저 나갈 수
             //    있고, 병합 창 이상이면 보류 자체가 없다.
