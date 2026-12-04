@@ -15,7 +15,8 @@
 //   k) S1: 병합 대기 중 flush·입력 재시작·stall(tick) 마감 — 패킷이 끝까지 있으면 truncated 아님(끝 뒤는 잘라냄),
 //      끝 전에 닫히면 truncated, 병합 끔에서 끝 전 flush 도 truncated(그대로)
 //   l) S3(ClipRequest.track_id): 다른 트랙 + 둘 다 keyframe → 따로(각자 자기 keyframe), 다른 트랙 + 한쪽만 keyframe → 1 클립
-//      (있는 쪽이 대표, 누가 먼저 왔든), 같은 트랙·트랙 모름 → 예전 규칙 그대로, 막힌 세션을 건너뛰고 같은 트랙 세션에 합침
+//      (있는 쪽이 대표, 누가 먼저 왔든), 같은 트랙·트랙 모름 → 예전 규칙 그대로, 막힌 세션을 건너뛰고 같은 트랙 세션에 합침,
+//      keyframe 없는 요청은 같은 트랙 세션 우선(없거나 tol 밖·상한이면 조건을 채우는 첫 세션)
 //   m) 리뷰 후속(N3–N6·N8): 대표가 바뀐 뒤 wall 환산이 새 대표 기준으로 일관, 연장된 세션은 첫 끝 + 2 × tol 안에 마감,
 //      대기 중 flush·tick·재시작 마감은 끝 뒤 패킷을 잘라냄, 링이 짧아 앞을 못 덧붙이면 truncated, 같은 id 재요청은
 //      extra·merged 로 세지 않음(상한이 찬 세션이어도 새 세션을 열지 않음), 대표가 바뀐 뒤 세 번째 요청(비교 기준 = 첫 요청의 판정)
@@ -358,6 +359,46 @@ int main() {
             CHECK(r.done.size() == 1 && q.done.size() == 1 && clip::ClipRequest{}.track_id < 0,
                   "l6 unknown track (one side / both): %zu / %zu clip (want 1 / 1), default track_id unknown",
                   r.done.size(), q.done.size());
+        }
+        {   // 같은 트랙 세션 우선: 세션 둘(트랙 1 이 먼저, 트랙 2), keyframe 없는 트랙 2 요청 → 트랙 2 세션에 붙는다.
+            // 같은 트랙 세션이 없거나(트랙 3) 트랙을 모르면(-1) 지금처럼 첫 세션. 같은 트랙 세션이 상한에 차 있으면 첫 세션.
+            auto p = params(true);
+            p.merge_max_extra = 2;
+            Rig r(p);
+            r.feedUntil(20 * kSec);
+            r.rec.request(mk("a1", 19.0, 1, "jpegA", 1));
+            r.rec.request(mk("b1", 19.2, 1, "jpegB", 2));   // 다른 트랙·둘 다 keyframe → 따로
+            r.rec.request(mk("b-exit", 19.4, 1, "", 2));    // 트랙 2, keyframe 없음 → b1 세션
+            r.rec.request(mk("c-exit", 19.5, 1, "", 3));    // 같은 트랙 세션 없음 → 첫 세션(a1)
+            r.rec.request(mk("x", 19.6, 1, "", -1));        // 트랙 모름 → 첫 세션(a1)
+            r.rec.request(mk("b-ended", 19.7, 0, "", 2));   // 트랙 2 → b1 세션(extra 2 = 상한)
+            r.rec.request(mk("b-late", 19.8, 0, "", 2));    // b1 세션은 상한 → 조건을 채우는 첫 세션… a1 도 상한 → 새 세션
+            r.feedUntil(30 * kSec);
+            const auto* a = find(r.done, "a1");
+            const auto* b = find(r.done, "b1");
+            const auto* late = find(r.done, "b-late");
+            CHECK(a && b && b->extra_event_ids == (std::vector<std::string>{"b-exit", "b-ended"}),
+                  "l8 same-track session first: track 2 requests without a keyframe join track 2's clip (%zu extras)",
+                  b ? b->extra_event_ids.size() : 0);
+            CHECK(a && a->extra_event_ids == (std::vector<std::string>{"c-exit", "x"}),
+                  "l8 no same-track session / unknown track: joins the first qualifying session (%zu extras)",
+                  a ? a->extra_event_ids.size() : 0);
+            CHECK(r.done.size() == 3 && late && late->extra_event_ids.empty(),
+                  "l8 same-track session at its cap, first one too: opens its own (%zu clips)", r.done.size());
+        }
+        {   // 같은 트랙 세션이 tol 밖이면 조건을 채우는 첫 세션에 붙는다
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            r.rec.request(mk("b1", 17.0, 1, "jpegB", 2));   // 트랙 2, 판정 17.0
+            r.feedUntil(20.5 * kSec);
+            r.rec.request(mk("a1", 20.5, 1, "jpegA", 1));   // 트랙 1, 판정 20.5 (b1 과 3.5 s → 따로)
+            r.rec.request(mk("b-exit", 20.7, 1, "", 2));    // 트랙 2 지만 b1 과 3.7 s > tol → a1 세션
+            r.feedUntil(32 * kSec);
+            const auto* a = find(r.done, "a1");
+            const auto* b = find(r.done, "b1");
+            CHECK(r.done.size() == 2 && a && b && a->extra_event_ids == std::vector<std::string>{"b-exit"} &&
+                      b->extra_event_ids.empty(),
+                  "l9 same-track session outside tol: joins the first qualifying session instead (%zu clips)", r.done.size());
         }
         {   // 막힌 세션은 건너뛰고 같은 트랙 세션에 합친다; keyframe 없는 다른 트랙 요청은 먼저 연 세션에 붙는다
             Rig r(params(true));

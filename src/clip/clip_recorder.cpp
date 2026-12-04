@@ -84,17 +84,43 @@ namespace edge::clip {
             }
             if (p_.merge && ring_.newest_ns() <= until + hold) {
                 auto diff = [](std::uint64_t a, std::uint64_t b) { return a > b ? a - b : b - a; };
-                for (auto& s : open_) {
-                    if (s.clip.extra_event_ids.size() >= p_.merge_max_extra) continue;
-                    if (diff(s.judged_ns, judged) > p_.merge_tol_ns) continue;
+                // 이 요청이 붙을 수 있는 세션인가: extra 상한, 판정 차 ≤ tol, S3.
+                const auto qualifies = [&](const Session& s) {
+                    if (s.clip.extra_event_ids.size() >= p_.merge_max_extra) return false;
+                    if (diff(s.judged_ns, judged) > p_.merge_tol_ns) return false;
                     // S3: 다른 트랙(둘 다 앎)이고 둘 다 keyframe 이 있으면 합치지 않는다 — 합치면 extra 가 되는 쪽의
                     // 사진(다른 사람)이 버려진다. 한쪽만 있으면 아래에서 있는 쪽이 대표가 된다.
                     if (req.track_id >= 0 && s.clip.req.track_id >= 0 && req.track_id != s.clip.req.track_id &&
                         !req.keyframe_jpeg.empty() && !s.clip.req.keyframe_jpeg.empty()) {
                         spdlog::debug("clip: {} (trk {}) not merged into {} (trk {}): different tracks, both have a keyframe",
                                       req.event_id, req.track_id, s.clip.req.event_id, s.clip.req.track_id);
-                        continue;
+                        return false;
                     }
+                    return true;
+                };
+                // 고르는 순서(사용자 결정 12-04): 자기 keyframe 이 없는 요청은 같은 트랙의 세션(대표의 트랙 = 요청의 트랙,
+                // 둘 다 앎)이 있으면 그쪽에 붙는다 — 그 사람의 클립·사진에 그 사람의 이벤트가 모이게(나가는 EXITED 가
+                // 옆 사람 클립에 붙지 않게). 없으면 지금처럼 붙을 수 있는 첫 세션. keyframe 이 있는 요청은 S3 가 이미
+                // 다른 트랙의 keyframe 세션을 막으므로 첫 세션 그대로.
+                Session* pick = nullptr;
+                if (req.keyframe_jpeg.empty() && req.track_id >= 0) {
+                    for (auto& s : open_) {
+                        if (s.clip.req.track_id == req.track_id && qualifies(s)) {
+                            pick = &s;
+                            break;
+                        }
+                    }
+                }
+                if (!pick) {
+                    for (auto& s : open_) {
+                        if (qualifies(s)) {
+                            pick = &s;
+                            break;
+                        }
+                    }
+                }
+                if (pick) {
+                    Session& s = *pick;
                     // 합집합 시작: 더 이른 시작이면 링에서 세션 첫 패킷 앞까지 덧붙인다(키프레임부터 연속)
                     // 로그용: 합치기 전 세션의 요청 시작·끝과의 차(아래에서 target_ns·until_ns 를 바꾸기 전에 계산)
                     const double start_diff_s = (static_cast<double>(target) - static_cast<double>(s.target_ns)) / 1e9;
