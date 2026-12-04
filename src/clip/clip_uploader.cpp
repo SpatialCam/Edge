@@ -128,6 +128,7 @@ namespace edge::clip {
                    : r.outcome == ClipOutcome::Unauthorized ? 2
                    : r.outcome == ClipOutcome::Unsupported  ? 3
                                                             : 0;
+        if (r.outcome != ClipOutcome::Transient) streak_name_.clear();   // 연속 Transient 가 끊김
         switch (r.outcome) {
         case ClipOutcome::Ok: {
             spool_.done(*item);
@@ -182,13 +183,44 @@ namespace edge::clip {
             }
             break;
         }
-        case ClipOutcome::Transient:
-            spool_.retry(*item);
+        case ClipOutcome::Transient: {
             ++transient_;
+            const auto now = Clock::now();
+            if (item->name != streak_name_) {
+                streak_name_ = item->name;
+                streak_count_ = 0;
+                streak_since_ = now;
+            }
+            ++streak_count_;
+            // 앞을 막는 클립: 연속 N 번 실패 + 그 사이 다른 RPC 가 통했다는 최근 증거(공유 게이트의 accept).
+            // 증거가 없으면 단절일 수 있다 → 몇 번이든 보관·재시도(헤더 주석).
+            if (p_.stuck_max_transient > 0 && streak_count_ >= p_.stuck_max_transient) {
+                const auto ok_at = gate_->lastAccept();
+                if (ok_at && *ok_at > streak_since_ && now - *ok_at <= p_.stuck_evidence_max_age) {
+                    spool_.dead(*item);
+                    ++dead_;
+                    ++stuck_dead_;
+                    spdlog::warn("clip upload: {} failed {} times in a row over {}s ({}) while other requests reached the "
+                                 "server -> dead-letter, moving on (spool pending={})",
+                                 item->name, streak_count_,
+                                 std::chrono::duration_cast<std::chrono::seconds>(now - streak_since_).count(), r.detail,
+                                 spool_.stats().pending);
+                    streak_name_.clear();
+                    if (item->name == last_failed_name_) {   // 로그 상태: 막힌 클립이 사라졌다
+                        last_failed_name_.clear();
+                        other_ok_since_fail_ = false;
+                    }
+                    blocked_ = 0;               // 서버는 닿는다 — 유예 종료를 "미도달"로 끝내지 않는다
+                    delay_ = p_.backoff_base;   // 다음 클립은 바로, 새 backoff 로
+                    break;
+                }
+            }
+            spool_.retry(*item);
             onTransient(*item, r.detail);
             waitFor(delay_);
             delay_ = std::min(delay_ * 2, p_.backoff_max);
             break;
+        }
         case ClipOutcome::Unsupported:
             spool_.retry(*item);
             ++unsupported_;
@@ -254,8 +286,10 @@ namespace edge::clip {
     }
 
     void ClipUploader::run() {
-        spdlog::info("worker[clip_upload] started (backoff={}..{}ms, unsupported_retry={}s)",
-                     p_.backoff_base.count(), p_.backoff_max.count(), p_.unsupported_retry.count() / 1000);
+        spdlog::info("worker[clip_upload] started (backoff={}..{}ms, unsupported_retry={}s, stuck dead-letter={})",
+                     p_.backoff_base.count(), p_.backoff_max.count(), p_.unsupported_retry.count() / 1000,
+                     p_.stuck_max_transient > 0 ? fmt::format("after {} transient in a row", p_.stuck_max_transient)
+                                                : std::string("off"));
         while (running_.load()) {
             if (!step()) waitFor(p_.idle_tick);
         }
@@ -271,6 +305,7 @@ namespace edge::clip {
         s.cancelled = cancelled_;
         s.unauthorized = unauthorized_;
         s.sent_bytes = sent_bytes_;
+        s.stuck_dead = stuck_dead_;
         s.last_lag_ms = last_lag_ms_;
         return s;
     }

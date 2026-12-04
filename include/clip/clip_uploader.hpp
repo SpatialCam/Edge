@@ -28,6 +28,16 @@ namespace edge::clip {
      *                 "keeping clips" ↔ "reachable again" 이 번갈아 찍히지 않게 그 클립의 재실패는 debug + 요약에만.
      *                 다른 클립이 실패하거나 Unauthorized·Unsupported 를 거치면 다시 첫 warn 대상.
      *                 집계 창은 막힌 클립 없이 성공하거나 마지막 실패에서 한 주기가 지나면 닫힌다.
+     *                 앞을 막는 클립(stuck_max_transient > 0 일 때만 — 녹화 조각 업로더가 켠다): 같은 클립이 연속
+     *                 stuck_max_transient 번 Transient 이고 **그 사이 다른 RPC 가 통했다는 증거**가 있으면 spool.dead 로
+     *                 보내고 다음 클립으로 간다(조각 스풀은 오래된 것부터라 한 조각이 뒤 전체를 막는다).
+     *                 증거 = 공유 AuthGate 의 lastAccept 가 (a) 이 연속 실패의 첫 실패보다 뒤이고 (b) 지금부터
+     *                 stuck_evidence_max_age 안. 연속 실패 중에는 이 업로더 자신이 accept 를 부를 수 없으므로(자기 Ok·
+     *                 Permanent 는 연속을 끊는다) 그 accept 는 이벤트 전송이나 이벤트 클립 업로드의 것이다.
+     *                 증거가 없으면(조각만 올라가는 조용한 구간·진짜 단절·게이트를 공유하지 않음) 몇 번을 실패해도
+     *                 dead-letter 하지 않고 지금처럼 backoff 재시도 — 단절을 "이 조각 탓"으로 읽어 조각을 차례로 버리지 않게.
+     *                 한계: 증거 직후 서버가 끊기면 조각 하나를 잘못 버릴 수 있다(다음 조각은 새 연속이라 증거가 없어 남는다).
+     *                 조용한 구간의 나쁜 조각은 다음 이벤트·이벤트 클립이 성공할 때까지 계속 막는다.
      *   Unsupported → spool.retry(보관), unsupported_retry(60 s) 간격 — 서버가 클립을 구현하면 자동 재개
      *   Permanent   → spool.dead
      *   Unauthorized → spool.retry(보관), auth 간격(30 s → ×2 → 10 min) 동안 전송 보류. 새 클립 notify 로
@@ -59,11 +69,18 @@ namespace edge::clip {
             std::chrono::milliseconds auth_log_every{600000};
             // Transient 실패가 이어질 때 warn 요약 주기 (건수·마지막 사유·클립)
             std::chrono::milliseconds transient_log_every{600000};
+            // 앞을 막는 클립 dead-letter(위 "앞을 막는 클립"). 0 = 끔(기본 — 이벤트 클립 업로더는 그대로).
+            // 조각 업로더는 CLIP_STAY_STUCK_MAX_TRANSIENT(기본 20, pipeline_config.hpp)로 켠다.
+            int stuck_max_transient = 0;
+            // "다른 RPC 가 통했다"는 증거의 유효 시간. backoff 상한(10 s)의 여러 배 — 증거 뒤 몇 번 더 실패해도 유효하고,
+            // 오래전 성공을 지금의 도달 가능으로 읽지 않을 만큼 짧게.
+            std::chrono::milliseconds stuck_evidence_max_age{60000};
         };
 
         struct Stats {
             std::uint64_t sent = 0, transient = 0, unsupported = 0, dead = 0, cancelled = 0, unauthorized = 0;
             std::uint64_t sent_bytes = 0;
+            std::uint64_t stuck_dead = 0;   // dead 중 "앞을 막는 클립"으로 보낸 수
             // 마지막 성공 클립의 이벤트 발생 → ack 지연(wall). 실시간 경로 확인용.
             std::int64_t last_lag_ms = 0;
         };
@@ -118,13 +135,17 @@ namespace edge::clip {
         std::uint64_t fail_window_count_ = 0;  // 이번 집계 창의 Transient 수 (0 = 창 닫힘)
         std::string fail_window_detail_, fail_window_name_;
         std::chrono::steady_clock::time_point fail_window_since_{}, summary_due_{}, last_fail_at_{};
+        // 같은 클립의 연속 Transient (업로더 스레드 전용). 다른 결과·다른 클립이면 새로 센다.
+        std::string streak_name_;
+        int streak_count_ = 0;
+        std::chrono::steady_clock::time_point streak_since_{};   // 이 연속의 첫 실패 시각
         // UNAUTHENTICATED 보류 상태 (이벤트 전송 워커와 공유 가능)
         using Clock = transmit::AuthGate::Clock;
         std::unique_ptr<transmit::AuthGate> own_gate_;
         transmit::AuthGate* gate_ = nullptr;
         void onServerAccepted();
         std::atomic<std::uint64_t> sent_{0}, transient_{0}, unsupported_{0}, dead_{0}, cancelled_{0}, sent_bytes_{0},
-            unauthorized_{0};
+            unauthorized_{0}, stuck_dead_{0};
         std::atomic<std::int64_t> last_lag_ms_{0};
     };
 

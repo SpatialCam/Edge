@@ -604,9 +604,10 @@ namespace {
               cfg.clip.fps, cfg.clip.bitrate_kbps);
         // 체류 전체 영상(녹화 조각) 기본값 고정: 꺼짐(서버 구현 뒤에 켠다 — proto 주석과 같은 값), TS, 10 s, 2 h, 2 GiB
         const auto& cs = cfg.clip_stay;
-        CHECK(!cs.enabled && cs.format == "ts" && cs.segment_sec == 10.0f && cs.max_sec == 7200.0f && cs.spool_max_gb == 2.0f,
-              "clip stay defaults enabled %d format %s segment %.0f s max %.0f s spool %.1f GB (want 0, ts, 10, 7200, 2)",
-              cs.enabled, cs.format.c_str(), cs.segment_sec, cs.max_sec, cs.spool_max_gb);
+        CHECK(!cs.enabled && cs.format == "ts" && cs.segment_sec == 10.0f && cs.max_sec == 7200.0f && cs.spool_max_gb == 2.0f &&
+                  cs.stuck_max_transient == 20,
+              "clip stay defaults enabled %d format %s segment %.0f s max %.0f s spool %.1f GB stuck %d (want 0, ts, 10, 7200, 2, 20)",
+              cs.enabled, cs.format.c_str(), cs.segment_sec, cs.max_sec, cs.spool_max_gb, cs.stuck_max_transient);
     }
 
     void t14_multiPrototype() {

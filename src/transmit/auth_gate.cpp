@@ -57,7 +57,13 @@ namespace edge::transmit {
         delay_ = p_.base;
         rejections_ = 0;
         since_report_ = 0;
+        last_accept_ = now;
         return a;
+    }
+
+    std::optional<AuthGate::Clock::time_point> AuthGate::lastAccept() const {
+        std::lock_guard<std::mutex> lk(m_);
+        return last_accept_;
     }
 
     std::optional<AuthGate::Clock::time_point> AuthGate::holdUntil(Clock::time_point now) const {

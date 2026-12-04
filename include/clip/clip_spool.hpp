@@ -30,7 +30,8 @@ namespace edge::clip {
      * backlog 뒤에서 기다리지 않게(5 s 예산). 서버는 event_id 로 결합하므로 순서와 무관.
      * 앞을 막는 경우(head-of-line): retry 된 항목은 자리를 지킨다 — 디스크 항목은 backlog 맨 앞(가장 오래된
      * 것인 동안), 메모리 항목은 memory 맨 앞. 계속 Transient 인 클립 하나가 그 뒤를 막는다(메모리면 디스크
-     * backlog 까지). fresh 는 언제나 먼저 나간다. 클립 INTERNAL 을 Transient 로 보는 근거·영향은
+     * backlog 까지). fresh 는 언제나 먼저 나간다. 조각 스풀(fifo)은 업로더가
+     * 서버 도달이 확인된 채 연속 N 번 실패한 조각을 dead/ 로 보내 푼다(clip_uploader.hpp "앞을 막는 클립"). 클립 INTERNAL 을 Transient 로 보는 근거·영향은
      * transmit/grpc_status_policy.hpp.
      *
      * 용량: pending 합 ≤ max_bytes, 그리고 파일시스템 여유 ≥ min_free_bytes. 넘으면 backlog 의 가장 오래된 것부터

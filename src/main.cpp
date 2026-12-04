@@ -820,7 +820,11 @@ int main() {
             ssp2.max_dead = 20;                 // 거부된 조각은 조금만 남긴다(진단용 — 조각 하나가 약 1.6 MB)
             ssp2.fifo = true;                   // 오래된 조각부터 보내고, 차면 오래된 조각부터 버린다
             stay_spool = std::make_unique<clip::ClipSpool>(std::move(ssp2));
-            stay_uploader = std::make_unique<clip::ClipUploader>(up, *stay_spool, *stay_sender);   // 같은 AuthGate
+            // 같은 AuthGate. 앞을 막는 조각 dead-letter 는 조각 업로더만 켠다(이벤트 클립 스풀은 새 것이 먼저라 막히지 않는다).
+            // 서버 도달 증거는 공유 AuthGate 의 accept — USE_GRPC 가 아니면 게이트가 따로라 증거가 없어 동작하지 않는다.
+            clip::ClipUploader::Params sup = up;
+            sup.stuck_max_transient = cs.stuck_max_transient;
+            stay_uploader = std::make_unique<clip::ClipUploader>(sup, *stay_spool, *stay_sender);
 
             clip::StayPackager::Params skp;
             skp.camera_id = camera_id;

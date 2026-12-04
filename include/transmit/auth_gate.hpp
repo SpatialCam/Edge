@@ -57,6 +57,10 @@ namespace edge::transmit {
         // 보류 중이고 아직 재시도 시각 전이면 그 시각, 아니면 nullopt.
         std::optional<Clock::time_point> holdUntil(Clock::time_point now) const;
         bool blocked() const;
+        // 마지막으로 서버가 요청을 받아 준 시각(accept 가 불린 시각). 한 번도 없으면 nullopt.
+        // 이 게이트를 공유하는 워커(이벤트 전송·이벤트 클립·녹화 조각)가 서로 "다른 RPC 는 지금 통한다"를 아는 유일한 통로다
+        // — 조각 업로더가 앞을 막는 조각을 dead-letter 할지 정할 때 쓴다(clip_uploader.hpp).
+        std::optional<Clock::time_point> lastAccept() const;
         const Params& params() const { return p_; }
 
     private:
@@ -67,6 +71,7 @@ namespace edge::transmit {
         Clock::time_point retry_at_{};
         Clock::time_point since_{};
         Clock::time_point last_report_{};
+        std::optional<Clock::time_point> last_accept_;
         std::uint64_t rejections_ = 0;
         std::uint64_t since_report_ = 0;
     };

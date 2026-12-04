@@ -39,6 +39,9 @@
 //      전체 deadline = stream_timeout + payload ÷ min_rate(크기 비례), min_rate 0 = 고정, 큰 값에서 넘치지 않음
 //  22) 녹화 조각 스풀(ClipSpool::Params::fifo): .ts 확장자로 저장·복구, 오래된 것부터 전송(재시도한 조각이 자리를 지킴),
 //      상한을 넘으면 오래된 조각부터 버림, dead 상한에서 .ts 도 지움. 기본(이벤트 클립) 스풀은 새 것 먼저 그대로
+//  23) 앞을 막는 조각(ClipUploader::Params::stuck_max_transient + 공유 AuthGate): 다른 RPC 가 통했다는 증거가 없으면
+//      (조용한 구간·옛 성공·오래된 증거) 몇 번을 실패해도 보관, 증거가 있으면 N 번째 실패에 dead-letter 하고 다음 조각 진행,
+//      성공으로 끊긴 연속은 새로 셈(자기 성공은 증거가 아님), Permanent 는 그대로, 0 = 끔
 //  15) 클립 스풀 권한(가족 영상): umask 022 에서도 디렉터리 0700 · 파일 0600, 열린 기존 디렉터리·0644 파일은 좁혀서
 //      그대로 복구, 하위 디렉터리가 심볼릭 링크면 디스크를 쓰지 않음
 //
@@ -1907,6 +1910,158 @@ namespace {
         }
     }
 
+    void testStuckSegment() {
+        std::printf("[23] stuck head segment (dead-letter only while the server is known reachable)\n");
+        using Clock = transmit::AuthGate::Clock;
+        const int N = 4;
+        const auto name = [](int i) { return "cam-r1-s" + std::to_string(i); };
+        const auto mk = [&](const std::string& sub, bool fifo) {
+            clip::ClipSpool::Params sp;
+            sp.root = g_dir + "/" + sub;
+            sp.fsync = false;
+            sp.fifo = fifo;
+            return sp;
+        };
+        const auto params = [&](transmit::AuthGate& gate) {
+            clip::ClipUploader::Params up;
+            up.backoff_base = std::chrono::milliseconds(1);
+            up.backoff_max = std::chrono::milliseconds(2);
+            up.auth_gate = &gate;
+            up.stuck_max_transient = N;
+            return up;
+        };
+        const auto fill = [&](clip::ClipSpool& spool, int n) {
+            for (int i = 0; i < n; ++i) spool.put(name(i), 1000 + 10 * i, ".ts", name(i), std::string(100, 'x'));
+        };
+        const auto ull = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+        {   // a) 조용한 구간: 다른 RPC 가 없다 → 증거 없음 → 몇 번이든 보관
+            LogCapture cap;
+            transmit::AuthGate gate;
+            gate.accept(Clock::now());   // 연속 실패가 시작되기 전의 성공은 증거가 아니다
+            clip::ClipSpool spool(mk("spool23a", true));
+            PerClipSender s;
+            s.bad = name(0);
+            clip::ClipUploader u(params(gate), spool, s);
+            fill(spool, 3);
+            for (int i = 0; i < 3 * N; ++i) u.step();
+            const auto st = u.stats();
+            CHECK(st.transient == 3u * N && st.dead == 0 && st.stuck_dead == 0 && st.sent == 0 && spool.stats().pending == 3 &&
+                      spool.stats().dead == 0,
+                  "23a: no other request succeeded -> the head segment is kept after %d failures (transient %llu, dead %llu, sent %llu)",
+                  3 * N, ull(st.transient), ull(st.dead), ull(st.sent));
+            CHECK(cap.count("-> dead-letter") == 0, "23a: no dead-letter log");
+            // 오래된 증거: 연속 실패 중에 성공이 있었지만 유효 시간이 지났다 → 여전히 보관
+            auto old = params(gate);
+            old.stuck_evidence_max_age = std::chrono::milliseconds(30);
+            clip::ClipSpool spool2(mk("spool23a2", true));
+            clip::ClipUploader u2(old, spool2, s);
+            fill(spool2, 2);
+            u2.step();
+            gate.accept(Clock::now());
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            for (int i = 0; i < 2 * N; ++i) u2.step();
+            CHECK(u2.stats().dead == 0 && u2.stats().sent == 0 && spool2.stats().pending == 2,
+                  "23a: evidence older than its lifetime does not count (dead %llu)", ull(u2.stats().dead));
+            gate.accept(Clock::now());   // 새 증거 → 이미 N 번을 넘었으므로 다음 실패에 바로
+            u2.step();
+            CHECK(u2.stats().dead == 1 && u2.stats().stuck_dead == 1, "23a: fresh evidence after the count is reached -> dead-letter at the next failure");
+        }
+        {   // b) 서버 도달 확인 + N 번 실패 → dead-letter, 다음 조각 진행
+            LogCapture cap;
+            transmit::AuthGate gate;
+            clip::ClipSpool::Params sp = mk("spool23b", true);
+            clip::ClipSpool spool(sp);
+            PerClipSender s;
+            s.bad = name(0);
+            clip::ClipUploader u(params(gate), spool, s);
+            fill(spool, 3);
+            u.step();                    // 첫 실패
+            gate.accept(Clock::now());   // 그 뒤 다른 RPC(이벤트 전송·이벤트 클립)가 성공
+            for (int i = 1; i < N - 1; ++i) u.step();
+            const auto before = u.stats();
+            const bool kept = before.transient == static_cast<std::uint64_t>(N - 1) && before.dead == 0 && spool.stats().pending == 3;
+            u.step();                    // N 번째 실패
+            const auto at = u.stats();
+            struct stat d0{};
+            CHECK(kept && at.transient == static_cast<std::uint64_t>(N) && at.dead == 1 && at.stuck_dead == 1 && at.sent == 0 &&
+                      spool.stats().pending == 2 && spool.stats().dead == 1 &&
+                      ::stat((sp.root + "/dead/0000000001000_cam-r1-s0.ts").c_str(), &d0) == 0,
+                  "23b: kept for %d failures, dead-lettered at failure %d into dead/ (transient %llu, dead %llu, pending %zu)",
+                  N - 1, N, ull(at.transient), ull(at.dead), spool.stats().pending);
+            while (u.step()) {}
+            CHECK(u.stats().sent == 2 && u.stats().dead == 1 && spool.stats().pending == 0 && s.calls.load() == N + 2,
+                  "23b: the segments behind it go out (sent %llu, calls %d)", ull(u.stats().sent), s.calls.load());
+            CHECK(cap.count("warning clip upload: 0000000001000_cam-r1-s0 failed 4 times in a row") == 1 &&
+                      cap.count("-> dead-letter, moving on") == 1,
+                  "23b: one warn names the segment and the count");
+        }
+        {   // c) 성공으로 끊긴 연속은 새로 센다
+            transmit::AuthGate gate;
+            clip::ClipSpool spool(mk("spool23c", true));
+            PerClipSender s;
+            s.bad = name(0);
+            clip::ClipUploader u(params(gate), spool, s);
+            fill(spool, 2);
+            u.step();
+            gate.accept(Clock::now());
+            for (int i = 1; i < N - 1; ++i) u.step();   // s0: N-1 번 실패
+            s.bad = name(1);
+            u.step();                                    // s0 성공 → 연속 끝
+            const bool sent0 = u.stats().sent == 1 && u.stats().dead == 0;
+            gate.accept(Clock::now());
+            for (int i = 0; i < N - 1; ++i) u.step();   // s1: N-1 번 실패(앞 조각의 횟수를 이어받지 않는다)
+            CHECK(sent0 && u.stats().dead == 0 && spool.stats().pending == 1,
+                  "23c: a success ends the streak, the next segment starts from zero (dead %llu)", ull(u.stats().dead));
+            // 같은 클립: 실패 N-1 → 다른 클립 성공 → 다시 실패. 횟수는 새로 세고, 이 업로더 자신의 성공은 증거가 아니다
+            transmit::AuthGate gate2;
+            clip::ClipSpool evs(mk("spool23c2", false));
+            PerClipSender s2;
+            s2.bad = "ev-bad";
+            clip::ClipUploader u2(params(gate2), evs, s2);
+            evs.put("ev-bad", 1000, ".mp4", "ev-bad", std::string(100, 'x'));
+            u2.step();
+            gate2.accept(Clock::now());
+            for (int i = 1; i < N - 1; ++i) u2.step();
+            evs.put("ev-ok", 2000, ".mp4", "ev-ok", std::string(100, 'y'));
+            u2.step();                                    // 새 클립이 먼저 나가 성공(자기 accept)
+            const bool ok1 = u2.stats().sent == 1;
+            for (int i = 0; i < 2 * N; ++i) u2.step();   // ev-bad 가 다시 N 번 넘게 실패 — 연속 시작 뒤의 증거가 없다
+            const bool held = u2.stats().dead == 0 && evs.stats().pending == 1;
+            gate2.accept(Clock::now());
+            u2.step();
+            CHECK(ok1 && held && u2.stats().dead == 1 && u2.stats().stuck_dead == 1,
+                  "23c: the count restarts after another clip's success and the uploader's own success is not evidence "
+                  "(sent %d, held %d, dead %llu)", ok1, held, ull(u2.stats().dead));
+        }
+        {   // d) Permanent 는 그대로(첫 거부에 dead, stuck 으로 세지 않음) / 0 = 끔
+            transmit::AuthGate gate;
+            clip::ClipSpool spool(mk("spool23d", true));
+            PerClipSender s;
+            s.forced.push_back(clip::ClipOutcome::Permanent);
+            clip::ClipUploader u(params(gate), spool, s);
+            fill(spool, 2);
+            u.step();
+            const auto st1 = u.stats();
+            while (u.step()) {}
+            CHECK(st1.dead == 1 && st1.stuck_dead == 0 && st1.transient == 0 && u.stats().sent == 1 && spool.stats().dead == 1,
+                  "23d: a permanent rejection is dead-lettered at once as before (dead %llu, stuck %llu)", ull(st1.dead),
+                  ull(st1.stuck_dead));
+            auto off = params(gate);
+            off.stuck_max_transient = 0;
+            clip::ClipSpool spool2(mk("spool23d2", true));
+            PerClipSender s2;
+            s2.bad = name(0);
+            clip::ClipUploader u2(off, spool2, s2);
+            fill(spool2, 2);
+            for (int i = 0; i < 3 * N; ++i) {
+                u2.step();
+                gate.accept(Clock::now());
+            }
+            CHECK(u2.stats().dead == 0 && u2.stats().sent == 0 && spool2.stats().pending == 2,
+                  "23d: 0 = off (the event clip uploader's default): kept however often it fails");
+        }
+    }
+
     void testSpoolPermissions() {
         std::printf("[15] clip spool permissions (dirs 0700, files 0600, safe parent, refusal logged once)\n");
         const mode_t old = ::umask(022);   // 흔한 기본값: 그냥 만들면 0755 / 0644 가 된다
@@ -2340,6 +2495,7 @@ int main() {
     testClipSenderDefaults();
     testSpoolPermissions();
     testSegmentSpool();
+    testStuckSegment();
     testProgressWatchdog();
     testShutdownGrace();
 

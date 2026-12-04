@@ -95,6 +95,13 @@ struct PipelineConfig
         // 조각 스풀(<CLIP_SPOOL_DIR>/stay)의 pending 상한. 넘으면 가장 오래된 조각부터 버린다(서버는 빠진 index 를
         // "그 구간 없음"으로 본다). 이벤트 클립 스풀(CLIP_SPOOL_MAX_GB)과 따로 센다. 2 GiB ≈ 1200 kbps 로 약 3.7 h [계산].
         float spool_max_gb = 2.0f;
+        // 앞을 막는 조각: 같은 조각이 연속 이 횟수만큼 Transient 이고 그 사이 다른 RPC(이벤트 전송·이벤트 클립)가 통했으면
+        // dead-letter 하고 다음 조각으로 간다(스풀이 오래된 것부터라 한 조각이 뒤 전체를 막는다). 0 = 끔.
+        // 20 의 근거: 업로더 backoff 는 0.2 s 에서 2 배씩 10 s 상한 → 20 번째 시도까지 대기 합 12.6 + 13×10 ≈ 143 s [계산],
+        // 시도 자체의 시간(멈춘 연결은 CLIP_STALL_TIMEOUT_MS 15 s 까지)을 더하면 약 2.5–7 분. 그동안 밀리는 조각은
+        // 10 s 에 하나 = 15–45 개 ≈ 24–70 MB(1200 kbps) → 2 GiB 스풀의 4 % 이하라 버려지는 조각 없이 풀린다.
+        // 더 작으면 서버 재시작·프록시 reload(수십 초) 중에 멀쩡한 조각을 버릴 수 있다.
+        int stuck_max_transient = 20;
     };
     ClipStay clip_stay;
     // 클립을 만들 이벤트 종류. config 는 graph 헤더를 모르므로 소문자 이름(fall/loitering/transit/unknown).

@@ -544,12 +544,15 @@ PipelineConfig PipelineConfig::from_env() {
 
     // ---- 체류 전체 영상: 카메라 연속 녹화 조각 ----
     // 범위 밖·모르는 형식은 warn 후 기본값. 조각 길이 하한 2 s = GOP(1 s) 두 개(그보다 짧으면 조각마다 GOP 하나라
-    // 요청 수만 는다), 상한 600 s. 체류 상한은 조각 길이보다 길어야 뜻이 있다(아래에서 맞춘다).
+    // 요청 수만 는다), 상한 60 s(조각은 다 잘린 뒤에야 올라간다 → 전송 지연 ≈ 조각 길이. 분 단위 조각은
+    // 서버에 그만큼 늦게 보이고, 조각 하나가 커져 재시도·dead-letter 한 번에 잃는 구간도 길어진다). 체류 상한은 조각 길이보다 길어야 뜻이 있다(아래에서 맞춘다).
     auto& cs = cfg.clip_stay;
     if (const auto en = get_env_opt_int("CLIP_STAY_ENABLED", 0, 1)) cs.enabled = (*en == 1);
-    cs.segment_sec  = get_env_opt_float("CLIP_STAY_SEGMENT_SEC",  2.0f, 600.0f).value_or(cs.segment_sec);
+    cs.segment_sec  = get_env_opt_float("CLIP_STAY_SEGMENT_SEC",  2.0f, 60.0f).value_or(cs.segment_sec);
     cs.max_sec      = get_env_opt_float("CLIP_STAY_MAX_SEC",      10.0f, 86400.0f).value_or(cs.max_sec);
     cs.spool_max_gb = get_env_opt_float("CLIP_STAY_SPOOL_MAX_GB", 0.01f, 10000.0f).value_or(cs.spool_max_gb);
+    // 앞을 막는 조각 dead-letter 기준(연속 Transient 횟수, 0 = 끔). 근거는 pipeline_config.hpp.
+    cs.stuck_max_transient = get_env_opt_int("CLIP_STAY_STUCK_MAX_TRANSIENT", 0, 10000).value_or(cs.stuck_max_transient);
     if (const char* f = std::getenv("CLIP_STAY_FORMAT"); f && *f) {
         std::string name = f;
         for (auto& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -563,8 +566,13 @@ PipelineConfig PipelineConfig::from_env() {
                      cs.max_sec, cs.segment_sec);
         cs.max_sec = cs.segment_sec;
     }
-    spdlog::info("clip stay: enabled={}, format={}, segment={:.0f}s, per-stay max={:.0f}s, spool={}/stay max={:.2f} GB",
-                 cs.enabled, cs.format, cs.segment_sec, cs.max_sec, cfg.clip_spool_dir, cs.spool_max_gb);
+    spdlog::info("clip stay: enabled={}, format={}, segment={:.0f}s, per-stay max={:.0f}s, spool={}/stay max={:.2f} GB, "
+                 "stuck segment dead-letter={}",
+                 cs.enabled, cs.format, cs.segment_sec, cs.max_sec, cfg.clip_spool_dir, cs.spool_max_gb,
+                 cs.stuck_max_transient > 0
+                     ? fmt::format("after {} transient failures in a row while other requests reach the server",
+                                   cs.stuck_max_transient)
+                     : std::string("off"));
     // 조각 하나의 어림 크기 = 클립 bitrate × 조각 길이. 스풀 상한이 그보다 작으면 조각 하나도 못 담는다.
     // 가장 큰 조각으로 잰다: 자를 키프레임이 없으면 조각은 3 × 조각 길이에서 Interrupted 로 닫힌다(StayRecorder).
     // 단위는 실제 상한과 같다: main 이 쓰는 스풀 상한과 같은 값(ClipStay::spool_max_bytes — GiB, 2^30)으로 비교한다.
