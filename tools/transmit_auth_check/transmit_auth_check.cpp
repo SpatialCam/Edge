@@ -20,8 +20,11 @@
 //      재시도, 간격 base→×2→max, 성공 후 순서대로 배출, 로그(첫 거부 error 1회 / 복구 info) / Permanent 는 그 레코드만
 //      버리고 진행 / Ok RPC 소요시간 분위수 / 장기 Transient 진단 로그(after 이후 1회, every 주기) /
 //      Redis 모드(가짜 저장소) deadLetter 미호출 / Unauthorized↔Transient 교차 / Permanent 의 인증 해제 조건
-//  16) EventForwarder dead-letter 필터: 저장소 dead-letter 에는 필터를 거친 bytes 가 들어가고(꺼내는 비교는 원본),
+//  18) EventForwarder dead-letter 필터: 저장소 dead-letter 에는 필터를 거친 bytes 가 들어가고(꺼내는 비교는 원본),
 //      필터 없음·필터 예외·빈 반환이면 원본 그대로, 메모리 모드는 예전처럼 폐기
+//  19) 큰 레코드 안전망: 1 MiB 넘는 같은 레코드가 RESOURCE_EXHAUSTED 5 번 → dead-letter(필터 적용) + 다음 레코드 진행 +
+//      warn 에 크기, 작은 레코드는 몇 번이든 재시도, 4 번 뒤 Ok·중간에 다른 Transient 가 끼면 dead-letter 아님,
+//      메모리 모드는 폐기, 0 = 끔
 //   9) ClipUploader + 가짜 sender (메모리 스풀): Unauthorized 면 보관, 보류 시각 전 step 은 전송 안 함, 간격 ×2,
 //      성공 후 배출, dead 0 / 종료 중 도착한 Unauthorized = cancelled / 스레드 모드 + notify
 //  13) ClipUploader Transient 로그: 한 클립만 계속 실패하고 다른 클립은 나가면 keeping/reachable 이 번갈아
@@ -692,13 +695,15 @@ namespace {
     };
 
     // 스크립트대로 결과를 돌려주는 가짜 sender. 스크립트가 끝나면 Ok.
-    struct Step { transmit::SendOutcome outcome; bool authed; };
+    struct Step { transmit::SendOutcome outcome; bool authed; bool exhausted = false; };
     struct FakeSender : transmit::IEventSender {
         std::deque<Step> script;
         std::vector<std::string> calls;
         std::vector<std::chrono::steady_clock::time_point> at;
         std::chrono::milliseconds ok_delay{0};
-        void push(transmit::SendOutcome o, bool authed = false) { script.push_back({o, authed}); }
+        void push(transmit::SendOutcome o, bool authed = false) { script.push_back({o, authed, false}); }
+        // RESOURCE_EXHAUSTED: 분류는 Transient 그대로, 표시만 붙는다
+        void pushExhausted(int n = 1) { for (int i = 0; i < n; ++i) script.push_back({transmit::SendOutcome::Transient, false, true}); }
         transmit::SendResult sendOnce(const std::string& record) override {
             calls.push_back(record);
             at.push_back(std::chrono::steady_clock::now());
@@ -711,8 +716,10 @@ namespace {
             } else {
                 r.outcome = script.front().outcome;
                 r.server_authenticated = script.front().authed;
+                r.resource_exhausted = script.front().exhausted;
                 script.pop_front();
-                r.detail = r.outcome == transmit::SendOutcome::Unauthorized ? "grpc 16: invalid device credentials"
+                r.detail = r.resource_exhausted ? "grpc 8: received message larger than max"
+                         : r.outcome == transmit::SendOutcome::Unauthorized ? "grpc 16: invalid device credentials"
                          : r.outcome == transmit::SendOutcome::Transient   ? "grpc 14: failed to connect to all addresses"
                                                                             : "grpc 7: camera_id mismatch";
             }
@@ -1003,9 +1010,9 @@ namespace {
         return p();
     }
 
-    // [16] dead-letter 필터 (post-freeze F 후속: 거부된 레코드에서 장면 사진을 뺀다 — 여기서는 proto 없이 가짜 필터)
+    // [18] dead-letter 필터 (post-freeze F 후속: 거부된 레코드에서 장면 사진을 뺀다 — 여기서는 proto 없이 가짜 필터)
     void testForwarderDeadLetterFilter() {
-        std::printf("[16] EventForwarder: dead-letter stores the filtered record\n");
+        std::printf("[18] EventForwarder: dead-letter stores the filtered record\n");
         using O = transmit::SendOutcome;
         const auto lvl = spdlog::default_logger()->level();
         spdlog::default_logger()->set_level(spdlog::level::off);
@@ -1053,6 +1060,118 @@ namespace {
             run([&](const std::string& r) { ++called; return r; }, false, unused, st, sent);
             CHECK(st.rejected_dropped == 1 && st.dead_lettered == 0 && called == 0 && st.sent == 1,
                   "memory mode: rejected record dropped as before, filter not called");
+        }
+        spdlog::default_logger()->set_level(lvl);
+    }
+
+    // [19] 큰 레코드 안전망 (post-freeze F 후속, scene_jpeg 크기 상한을 없앤 대신)
+    void testForwarderBigRecord() {
+        std::printf("[19] EventForwarder: a big record that keeps getting RESOURCE_EXHAUSTED is dead-lettered\n");
+        using O = transmit::SendOutcome;
+        constexpr std::size_t kBig = 1024 * 1024 + 4096;
+        // 이벤트 1 은 큰 레코드(1 MiB + 4 KB), 나머지는 작다
+        auto enc = [](const graph::Event& ev, const transmit::EventStamp&) {
+            std::string r = "rec" + std::to_string(ev.timestamp_ns);
+            if (ev.timestamp_ns == 1) r.resize(kBig, 'x');
+            return r;
+        };
+        auto strip = [](const std::string& r) { return r.substr(0, 4) + "-stripped"; };
+        CHECK(transmit::EventForwarder::Params{}.big_record_bytes == 1048576 &&
+                  transmit::EventForwarder::Params{}.big_record_max_exhausted == 5,
+              "defaults: 1 MiB, 5 times in a row");
+        {   // 큰 레코드 5 번 → dead-letter(장면 뺀 사본), 다음 레코드 진행
+            LogCapture cap;
+            common::BoundedQueue<graph::Event> q(16);
+            FakeSender s;
+            s.pushExhausted(5);
+            FakeStore store;
+            transmit::EventForwarder f(fastParams(), q, s, &store, enc);
+            f.setDeadLetterFilter(strip);
+            pushEvents(q, 2);
+            const bool ok = runUntil(f, [&] { return f.stats().sent == 1; }, std::chrono::milliseconds(5000));
+            const auto st = f.stats();
+            CHECK(ok && s.calls.size() == 6 && s.calls[4].size() == kBig && s.calls[5] == "rec2",
+                  "big record sent 5 times, then the next record (calls %zu)", s.calls.size());
+            CHECK(store.dead == std::vector<std::string>{"rec1-stripped"} && st.dead_lettered == 1 &&
+                      st.big_record_discarded == 1 && st.rejected_dropped == 0 && store.q.empty(),
+                  "dead-lettered through the filter (dead=%llu big=%llu)", (unsigned long long)st.dead_lettered,
+                  (unsigned long long)st.big_record_discarded);
+            CHECK(cap.count("warning transmit: id=") == 1 && cap.count(std::to_string(kBig) + " bytes") == 1 &&
+                      cap.count("RESOURCE_EXHAUSTED 5 times in a row") == 1,
+                  "one warn with the record size");
+            CHECK(st.transient_failures == 5, "all five count as transient failures (%llu)",
+                  (unsigned long long)st.transient_failures);
+            drain(f, q);
+        }
+        const auto lvl = spdlog::default_logger()->level();
+        spdlog::default_logger()->set_level(spdlog::level::off);
+        {   // 작은 레코드는 몇 번을 받아도 계속 재시도
+            common::BoundedQueue<graph::Event> q(16);
+            FakeSender s;
+            s.pushExhausted(12);
+            FakeStore store;
+            transmit::EventForwarder f(fastParams(), q, s, &store, encodeTs);
+            pushEvents(q, 1);
+            const bool ok = runUntil(f, [&] { return f.stats().sent == 1; }, std::chrono::milliseconds(5000));
+            const auto st = f.stats();
+            CHECK(ok && s.calls.size() == 13 && st.dead_lettered == 0 && st.big_record_discarded == 0 &&
+                      st.transient_failures == 12 && store.removed == 1,
+                  "small record: 12 x RESOURCE_EXHAUSTED -> still retried, then sent (calls %zu, dead %llu)",
+                  s.calls.size(), (unsigned long long)st.dead_lettered);
+            drain(f, q);
+        }
+        {   // 4 번 뒤 Ok → dead-letter 아님
+            common::BoundedQueue<graph::Event> q(16);
+            FakeSender s;
+            s.pushExhausted(4);
+            FakeStore store;
+            transmit::EventForwarder f(fastParams(), q, s, &store, enc);
+            pushEvents(q, 1);
+            const bool ok = runUntil(f, [&] { return f.stats().sent == 1; }, std::chrono::milliseconds(5000));
+            CHECK(ok && s.calls.size() == 5 && f.stats().dead_lettered == 0 && store.removed == 1 && store.dead.empty(),
+                  "4 x exhausted then ok: sent, not dead-lettered (calls %zu)", s.calls.size());
+            drain(f, q);
+        }
+        {   // 중간에 다른 Transient(UNAVAILABLE)가 끼면 다시 0 부터: 4 + 단절 1 + 4 → 그대로, 그 뒤 5 번째에서 dead-letter
+            common::BoundedQueue<graph::Event> q(16);
+            FakeSender s;
+            s.pushExhausted(4);
+            s.push(O::Transient);
+            s.pushExhausted(5);
+            FakeStore store;
+            transmit::EventForwarder f(fastParams(), q, s, &store, enc);
+            pushEvents(q, 1);
+            runUntil(f, [&] { return s.calls.size() >= 9; }, std::chrono::milliseconds(5000));
+            const bool kept = f.stats().dead_lettered == 0 && store.q.size() == 1;
+            runUntil(f, [&] { return f.stats().dead_lettered == 1; }, std::chrono::milliseconds(5000));
+            CHECK(kept && f.stats().dead_lettered == 1 && s.calls.size() == 10,
+                  "another result in between resets the count (kept after 4+1+4 %d, dead-lettered on the 5th in a row, calls %zu)",
+                  kept, s.calls.size());
+            drain(f, q);
+        }
+        {   // 메모리 모드: 폐기하고 다음으로. 끔(0): 큰 레코드도 계속 재시도
+            common::BoundedQueue<graph::Event> q(16);
+            FakeSender s;
+            s.pushExhausted(5);
+            transmit::EventForwarder f(fastParams(), q, s, nullptr, enc);
+            pushEvents(q, 2);
+            const bool ok = runUntil(f, [&] { return f.stats().sent == 1; }, std::chrono::milliseconds(5000));
+            const auto st = f.stats();
+            common::BoundedQueue<graph::Event> q2(16);
+            FakeSender s2;
+            s2.pushExhausted(8);
+            auto p = fastParams();
+            p.big_record_bytes = 0;
+            FakeStore store2;
+            transmit::EventForwarder f2(p, q2, s2, &store2, enc);
+            pushEvents(q2, 1);
+            const bool ok2 = runUntil(f2, [&] { return f2.stats().sent == 1; }, std::chrono::milliseconds(5000));
+            CHECK(ok && st.rejected_dropped == 1 && st.big_record_discarded == 1 && s.calls.back() == "rec2",
+                  "memory mode: big record dropped after 5, next record sent");
+            CHECK(ok2 && s2.calls.size() == 9 && f2.stats().dead_lettered == 0, "off (0 bytes): big record retried until ok (calls %zu)",
+                  s2.calls.size());
+            drain(f, q);
+            drain(f2, q2);
         }
         spdlog::default_logger()->set_level(lvl);
     }
@@ -1840,6 +1959,7 @@ int main() {
     testForwarderJudgedStamp();
     testForwarderUnauthorized();
     testForwarderDeadLetterFilter();
+    testForwarderBigRecord();
     testUploaderUnauthorized();
     testSharedGate();
     testUploaderTransientLogs();

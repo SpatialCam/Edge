@@ -28,6 +28,10 @@ namespace edge::transmit {
         // 서버 인증(interceptor)을 통과한 뒤에만 나오는 응답인가 (OK, PERMISSION_DENIED, INVALID_ARGUMENT).
         // Permanent 중 이것만 인증 보류 해제 신호로 쓴다 — nginx 가 만든 UNKNOWN/INTERNAL 은 인증 전일 수 있다.
         bool server_authenticated = false;
+        // 이 결과가 RESOURCE_EXHAUSTED 였는가(outcome 은 그대로 Transient). 서버 과부하·쿼터일 수도, 메시지가 수신
+        // 상한보다 커서일 수도 있다 — 뒤의 경우 같은 레코드는 몇 번을 보내도 같다. EventForwarder 가 큰 레코드에
+        // 한해 연속 횟수를 세는 데만 쓴다(분류표 grpc_status_policy 는 바꾸지 않는다).
+        bool resource_exhausted = false;
     };
 
     class IEventSender {

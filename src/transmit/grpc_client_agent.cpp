@@ -59,6 +59,7 @@ namespace edge::transmit {
         const int code = static_cast<int>(status.error_code());
         res.outcome = classifySendStatus(code, ack.accepted());
         res.server_authenticated = statusImpliesAuthenticated(code);
+        res.resource_exhausted = static_cast<GrpcStatusCode>(code) == GrpcStatusCode::ResourceExhausted;
         if (!status.ok())
             res.detail = "grpc " + std::to_string(code) + ": " + sanitizeServerMessage(status.error_message());
         else if (!ack.accepted())

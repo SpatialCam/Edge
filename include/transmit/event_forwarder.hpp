@@ -41,6 +41,10 @@ namespace edge::transmit {
      *   Transient → 보관 유지, backoff(base→×2→max) 후 같은 레코드부터 재시도
      *   Permanent → 저장소면 dead-letter 로, 메모리면 로그 후 폐기. 다음 레코드로 진행.
      *               dead-letter 에는 DeadLetterFilter 를 거친 사본을 넣는다(다시 보내지 않을 레코드에서 장면 사진을 뺌).
+     *               큰 레코드 안전망: 같은 레코드가 big_record_bytes 보다 크고 RESOURCE_EXHAUSTED 를
+     *               big_record_max_exhausted 번 잇달아 받으면 그 레코드만 dead-letter 로 옮기고 다음으로 진행한다
+     *               (서버·프록시 수신 상한보다 큰 메시지는 재시도해도 같고, 맨 앞을 막으면 뒤가 전부 멈춘다).
+     *               그보다 작은 레코드의 RESOURCE_EXHAUSTED 는 과부하로 보고 지금처럼 계속 재시도한다.
      *   Unauthorized → 보관 유지, auth backoff(30 s → ×2 → 10 min) 후 같은 레코드부터 재시도.
      *               기기 자격 증명 문제라 모든 레코드가 같은 결과 — 레코드를 버리면 backlog 전체가 사라진다.
      *               간격이 긴 이유: 실패마다 TLS 연결 + 서버 bcrypt 검증 비용이 든다(즉시 실패 경로 없음).
@@ -89,6 +93,12 @@ namespace edge::transmit {
             std::chrono::milliseconds unavailable_hint_after{300000};
             std::chrono::milliseconds unavailable_hint_every{1800000};
             std::size_t rpc_latency_window = 512;          // p50/p95 계산용 최근 Ok RPC 수
+            // 큰 레코드 안전망(사용자 결정 12-04, scene_jpeg 크기 상한을 없앤 대신). 직렬화 크기가 big_record_bytes 를
+            // 넘는 같은 레코드가 RESOURCE_EXHAUSTED 를 big_record_max_exhausted 번 잇달아 받으면 dead-letter.
+            // 횟수는 맨 앞 레코드가 바뀌거나 다른 결과(Ok·다른 Transient·Unauthorized·Permanent)가 오면 0 으로.
+            // big_record_bytes 0 = 끔. 1 MiB = nginx client_max_body_size 기본값.
+            std::size_t big_record_bytes = 1024 * 1024;
+            int big_record_max_exhausted = 5;
         };
 
         // 이 프로세스 기준 계측. 다른 스레드에서 읽어도 안전(atomic).
@@ -98,6 +108,8 @@ namespace edge::transmit {
             std::uint64_t transient_failures = 0;
             std::uint64_t dead_lettered = 0;    // Permanent → 저장소 dead-letter
             std::uint64_t rejected_dropped = 0; // Permanent → 메모리라 폐기
+            // 큰 레코드 안전망으로 내보낸 수 (dead_lettered 또는 rejected_dropped 에도 포함)
+            std::uint64_t big_record_discarded = 0;
             std::uint64_t memory_dropped = 0;   // 메모리 상한 초과로 폐기
             std::uint64_t encode_failed = 0;
             std::uint64_t memory_pending = 0;   // 현재 메모리 보관 수
@@ -157,7 +169,10 @@ namespace edge::transmit {
         void migrateMemoryToStore();
         void sendOne();
         // 맨 앞 레코드를 내보낸다: 저장소면 dead-letter(필터 적용), 메모리면 폐기. id 는 로그용.
-        void discardHead(const std::string& rec, bool from_store, const std::string& id);
+        // 반환: 내보냈는가(저장소 Error 면 false — 레코드는 그대로 맨 앞에 있다).
+        bool discardHead(const std::string& rec, bool from_store, const std::string& id);
+        // 큰 레코드 안전망: 이 결과로 맨 앞 레코드를 내보냈으면 true (호출자는 backoff 를 걸지 않는다).
+        bool checkBigRecord(const std::string& rec, bool from_store, const SendResult& r);
         void onSent();
         void onTransient(const SendResult& r);
         void onUnauthorized(const SendResult& r);
@@ -180,6 +195,11 @@ namespace edge::transmit {
         // 시작 시 true: 이전 실행이 남긴 backlog 가 있을 수 있으므로 한 번은 확인.
         bool store_maybe_nonempty_ = true;
 
+        // 큰 레코드 안전망: 지금 세고 있는 레코드(크기 + 해시)와 연속 RESOURCE_EXHAUSTED 수
+        std::size_t exhausted_size_ = 0;
+        std::size_t exhausted_hash_ = 0;
+        int exhausted_streak_ = 0;
+
         Clock::time_point next_attempt_{};
         std::chrono::milliseconds delay_;
         bool server_down_ = false;     // 상태 전이 로그용(끊김/복구 때 1번씩만)
@@ -197,7 +217,7 @@ namespace edge::transmit {
         std::thread thread_;
 
         std::atomic<std::uint64_t> accepted_{0}, sent_{0}, transient_{0}, dead_{0},
-            rejected_{0}, mem_dropped_{0}, encode_failed_{0}, mem_pending_{0}, auth_failures_{0},
+            rejected_{0}, mem_dropped_{0}, encode_failed_{0}, mem_pending_{0}, auth_failures_{0}, big_discarded_{0},
             rpc_ok_{0}, rpc_ok_total_us_{0}, rpc_ok_max_us_{0};
     };
 

@@ -447,6 +447,9 @@ PipelineConfig PipelineConfig::from_env() {
     x.rpc_timeout_ms        = get_env_opt_int("GRPC_RPC_TIMEOUT_MS",         100, 60000);
     x.backoff_base_ms       = get_env_opt_int("TRANSMIT_BACKOFF_BASE_MS",     10, 60000);
     x.backoff_max_ms        = get_env_opt_int("TRANSMIT_BACKOFF_MAX_MS",     100, 600000);
+    // 0 = 끔. 상한 1 GiB 는 오입력 차단용(레코드는 보통 수 KB–수백 KB).
+    x.big_record_bytes         = get_env_opt_int("EVENT_BIG_RECORD_BYTES",         0, 1 << 30);
+    x.big_record_max_exhausted = get_env_opt_int("EVENT_BIG_RECORD_MAX_EXHAUSTED", 1, 1000);
     x.auth_retry_base_ms    = get_env_opt_int("TRANSMIT_AUTH_RETRY_BASE_MS", 1000, 3600000);
     x.auth_retry_max_ms     = get_env_opt_int("TRANSMIT_AUTH_RETRY_MAX_MS",  1000, 86400000);
     if (const auto en = get_env_opt_int("EVENT_STORE_ENABLED", 0, 1))

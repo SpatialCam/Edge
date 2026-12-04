@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -201,6 +202,9 @@ namespace edge::transmit {
         const SendResult r = sender_.sendOnce(rec);
         const auto rpc_time = Clock::now() - t0;
 
+        // 큰 레코드 안전망: 조건을 채우면 이 레코드만 내보내고 다음으로(backoff 없음 — 서버는 응답하고 있다).
+        if (checkBigRecord(rec, from_store, r)) return;
+
         switch (r.outcome) {
         case SendOutcome::Ok: {
             if (from_store) {
@@ -246,12 +250,42 @@ namespace edge::transmit {
         }
     }
 
-    void EventForwarder::discardHead(const std::string& rec, bool from_store, const std::string& id) {
+    bool EventForwarder::checkBigRecord(const std::string& rec, bool from_store, const SendResult& r) {
+        const bool counts = r.outcome == SendOutcome::Transient && r.resource_exhausted &&
+                            params_.big_record_bytes > 0 && rec.size() > params_.big_record_bytes;
+        if (!counts) {
+            exhausted_streak_ = 0;   // 다른 결과, 또는 작은 레코드(= 과부하로 보고 계속 재시도)
+            return false;
+        }
+        // 같은 레코드인가: bytes 를 들고 있지 않고 크기 + 해시로 본다(레코드가 수 MB 일 수 있다)
+        const std::size_t h = std::hash<std::string>{}(rec);
+        if (exhausted_streak_ > 0 && exhausted_size_ == rec.size() && exhausted_hash_ == h) {
+            ++exhausted_streak_;
+        } else {
+            exhausted_size_ = rec.size();
+            exhausted_hash_ = h;
+            exhausted_streak_ = 1;
+        }
+        if (exhausted_streak_ < std::max(1, params_.big_record_max_exhausted)) return false;
+
+        spdlog::warn("transmit: id={} is {} bytes (> {}) and got RESOURCE_EXHAUSTED {} times in a row ({}) -> {} "
+                     "(larger than the server or proxy accepts?), continuing with the next event",
+                     r.event_id, rec.size(), params_.big_record_bytes, exhausted_streak_, r.detail,
+                     from_store ? "moving it to dead-letter" : "dropping it (memory mode)");
+        // 저장소 Error 면 레코드가 그대로 맨 앞에 있다 → 횟수를 유지하고 보통 Transient 처럼 backoff 뒤 다시 본다
+        if (!discardHead(rec, from_store, r.event_id)) return false;
+        ++transient_;   // 이 결과도 일시 실패로 센다(backoff 는 걸지 않는다)
+        ++big_discarded_;
+        exhausted_streak_ = 0;
+        return true;
+    }
+
+    bool EventForwarder::discardHead(const std::string& rec, bool from_store, const std::string& id) {
         if (!from_store) {
             memory_.pop_front();
             mem_pending_ = memory_.size();
             ++rejected_;
-            return;
+            return true;
         }
         // dead-letter 에는 필터를 거친 사본을 넣는다. 필터가 실패하면 원본 그대로(잃지 않는 쪽).
         std::string stored;
@@ -267,6 +301,8 @@ namespace edge::transmit {
         if (st == StoreStatus::Ok) ++dead_;
         else if (st == StoreStatus::Error)
             spdlog::warn("transmit: could not dead-letter {} -> will retry", id);
+        // Mismatch = 맨 앞이 이미 바뀌었다(용량 초과로 밀려남) → 더 할 일 없음
+        return st != StoreStatus::Error;
     }
 
     void EventForwarder::onSent() {
@@ -380,9 +416,9 @@ namespace edge::transmit {
         const Stats s = stats();
         spdlog::info("transmit: totals accepted={}, sent={}, transient_failures={}, "
                      "auth_failures={}, dead_lettered={}, rejected_dropped={}, memory_dropped={}, "
-                     "encode_failed={}, store_pending={}",
+                     "encode_failed={}, big_record_discarded={}, store_pending={}",
                      s.accepted, s.sent, s.transient_failures, s.auth_failures, s.dead_lettered,
-                     s.rejected_dropped, s.memory_dropped, s.encode_failed,
+                     s.rejected_dropped, s.memory_dropped, s.encode_failed, s.big_record_discarded,
                      store_ ? store_->pendingCount() : 0);
         if (s.rpc_ok > 0) {
             const LatencySummary l = rpcLatency();
@@ -400,6 +436,7 @@ namespace edge::transmit {
         s.transient_failures = transient_.load();
         s.dead_lettered = dead_.load();
         s.rejected_dropped = rejected_.load();
+        s.big_record_discarded = big_discarded_.load();
         s.memory_dropped = mem_dropped_.load();
         s.encode_failed = encode_failed_.load();
         s.memory_pending = mem_pending_.load();

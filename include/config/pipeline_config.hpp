@@ -183,6 +183,10 @@ struct PipelineConfig
         std::optional<int> rpc_timeout_ms;      // GrpcClientAgent
         std::optional<int> backoff_base_ms;     // EventForwarder
         std::optional<int> backoff_max_ms;      // EventForwarder (= 복구 후 재개까지 최대 지연)
+        // 큰 레코드 안전망(EventForwarder): 이 크기를 넘는 같은 레코드가 RESOURCE_EXHAUSTED 를 잇달아 N 번 받으면
+        // dead-letter. EVENT_BIG_RECORD_BYTES(0 = 끔) / EVENT_BIG_RECORD_MAX_EXHAUSTED
+        std::optional<int> big_record_bytes;
+        std::optional<int> big_record_max_exhausted;
         // UNAUTHENTICATED 재시도 간격 — EventForwarder / ClipUploader 공용
         std::optional<int> auth_retry_base_ms;
         std::optional<int> auth_retry_max_ms;

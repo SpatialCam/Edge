@@ -1098,6 +1098,10 @@ int main() {
     fp.memory_capacity = event_queue.capacity();
     if (xt.backoff_base_ms) fp.backoff_base = std::chrono::milliseconds(*xt.backoff_base_ms);
     if (xt.backoff_max_ms)  fp.backoff_max  = std::chrono::milliseconds(*xt.backoff_max_ms);
+    if (xt.big_record_bytes) fp.big_record_bytes = static_cast<std::size_t>(*xt.big_record_bytes);
+    if (xt.big_record_max_exhausted) fp.big_record_max_exhausted = *xt.big_record_max_exhausted;
+    spdlog::info("transmit: big-record safety net: > {} bytes and RESOURCE_EXHAUSTED {} times in a row -> dead-letter "
+                 "(0 bytes = off)", fp.big_record_bytes, fp.big_record_max_exhausted);
     fp.auth_gate = &auth_gate;
     // TLS 에서는 인증서 오류도 단절과 같은 UNAVAILABLE → 오래 이어지면 점검 항목을 남긴다.
     if (cfg.grpc_tls)
