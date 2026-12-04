@@ -279,6 +279,9 @@ add_executable(scene_check
     src/graph/place.cpp
     src/spatial/depth_sampler.cpp
     src/spatial/depth_map_query.cpp
+    src/identity/in_memory_profile_gallery.cpp
+    src/identity/profile_sync_apply.cpp
+    src/identity/unknown_id.cpp
 )
 target_include_directories(scene_check PRIVATE include ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(scene_check PRIVATE ${OpenCV_LIBS} spdlog::spdlog)

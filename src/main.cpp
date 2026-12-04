@@ -546,8 +546,7 @@ int main() {
                 profile_sync->requestResync();
                 break;
             }
-            for (const auto& rm : r.remaps) stgraph.remapProfile(rm.first, rm.second, true);   // remaps 먼저
-            for (const auto& id : r.removed) stgraph.forgetProfile(id);                       // removed 나중
+            identity::applyGraphOps(stgraph, r);   // 적용된 순서대로(다시 만들기 쌍: forget(p) 뒤 remap(u → p))
             changed = changed || r.changed;
             upserts += r.upserts;
             unmatched += r.unmatched;

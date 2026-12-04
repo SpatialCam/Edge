@@ -29,6 +29,15 @@ namespace edge::identity {
             return p && !p->known && !p->from_server;
         }
 
+        void noteRemap(SyncApplyResult& r, const std::string& from, const std::string& to) {
+            r.remaps.emplace_back(from, to);
+            r.graph_ops.push_back({false, from, to});
+        }
+        void noteRemoved(SyncApplyResult& r, const std::string& id) {
+            r.removed.push_back(id);
+            r.graph_ops.push_back({true, id, {}});
+        }
+
         void applyUpsert(InMemoryProfileGallery& g, const SyncUpsert& u, std::size_t expected_dim, SyncApplyResult& r) {
             if (u.profile_id.empty()) return;
             ++r.upserts;
@@ -96,7 +105,7 @@ namespace edge::identity {
                     r.changed = true;
                 } else if (!local.empty()) {   // 서버 벡터 없음 → 로컬 첫 것을 그 id 로(관측 누적 유지)
                     g.adopt(local[0], u.profile_id, u.display_name);
-                    r.remaps.emplace_back(local[0], u.profile_id);
+                    noteRemap(r, local[0], u.profile_id);
                     next = 1;
                     r.changed = true;
                 } else {
@@ -109,7 +118,7 @@ namespace edge::identity {
             }
             for (; next < local.size(); ++next) {
                 if (g.absorb(u.profile_id, local[next])) {
-                    r.remaps.emplace_back(local[next], u.profile_id);
+                    noteRemap(r, local[next], u.profile_id);
                     r.changed = true;
                 }
             }
@@ -138,7 +147,7 @@ namespace edge::identity {
             if (p.from_server) server_ids.push_back(p.id);
         if (camera_moved) {   // 다른 카메라의 서버 프로필은 이 카메라와 무관 → 바로 지움
             for (const auto& id : server_ids)
-                if (g.remove(id)) r.removed.push_back(id);
+                if (g.remove(id)) noteRemoved(r, id);
             spdlog::info("profile sync: gallery from camera {} -> removed {} server profile(s), local unknowns kept",
                          g.syncCamera(), server_ids.size());
             st = {};
@@ -154,7 +163,7 @@ namespace edge::identity {
                 st.unseen.erase(std::remove(st.unseen.begin(), st.unseen.end(), c.upsert.profile_id), st.unseen.end());
             if (c.remove) {
                 if (g.remove(c.upsert.profile_id)) {
-                    r.removed.push_back(c.upsert.profile_id);
+                    noteRemoved(r, c.upsert.profile_id);
                     r.changed = true;
                 }
             } else {
@@ -164,7 +173,7 @@ namespace edge::identity {
         if (st.in_reset && !batch.has_more) {   // sweep: reset 응답에 끝내 없던 서버 프로필 = 서버에서 사라짐
             for (const auto& id : st.unseen)
                 if (g.remove(id)) {
-                    r.removed.push_back(id);
+                    noteRemoved(r, id);
                     r.changed = true;
                 }
             st = {};

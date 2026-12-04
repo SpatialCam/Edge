@@ -26,7 +26,8 @@ namespace edge::identity {
      *    제곱합이 (0.81, 1.21) 안(= L2 norm 0.9–1.1, 경계 제외). 아니면 그 벡터만 버리고 센다(bad_vectors).
      *  - 다시 만들기(사용자가 합쳐진 후보를 뺌) = 한 응답 안의 Remove(p) 다음 Upsert(p): Remove 가 p 를 지우므로 Upsert 는 B 로
      *    새로 만든다. p 가 없으면 Remove 는 무시된다. reset·since=0 응답 안에서도 같다(쌍에 나온 p 는 sweep 대상이 아니다).
-     *    호출자는 removed 의 p 를 graph.forgetProfile 로 넘긴다 → 화면 안 트랙은 새 p 와 다시 맞춰 본다(뺀 후보였던 사람은 새 unknown).
+     *    graph 에는 forget(p) 가 먼저, 그 Upsert 의 remap(u → p) 이 나중에 간다(graph_ops 순서) → p 였던 화면 안 트랙은 새 p 와
+     *    다시 맞춰 보고(뺀 후보였던 사람은 새 unknown), 함께 흡수된 로컬 u 의 트랙·머묾 상태는 p 로 남는다.
      *  - Remove: 프로필과 하위 벡터 삭제(없으면 무시).
      *  - reset(첫 페이지에만 옴): 표시만 하고(mark) 받은 것을 적용한 뒤, 마지막 페이지(has_more=false)에서 다시 오지 않은
      *    서버 출처 프로필만 지운다(sweep). 다시 온 프로필은 쌓아 둔 하위 벡터를 그대로 유지하고, 화면 안 트랙도 그대로다
@@ -37,8 +38,10 @@ namespace edge::identity {
      *  - 거부(아무것도 안 바꿈): camera_id 빈 batch, reset 진행 중이 아닌데 version 이 저장값보다 작음(resync=true →
      *    호출자가 agent.requestResync()).
      *  - merged_from 은 로컬 unknown(Known 아님, 서버 출처 아님)만 채택·흡수한다(proto: "엣지 로컬 Unknown id").
-     * 호출 순서 계약: 결과의 remaps 를 먼저(graph.remapProfile), removed 를 나중에(graph.forgetProfile) 적용.
-     * 결과의 remaps/removed 는 호출자가 graph 에 그대로 넘긴다(remapProfile / forgetProfile). changed 면 바로 저장
+     * graph 반영: 결과의 graph_ops 를 그 순서대로(= 변경이 적용된 순서) 넘긴다 — applyGraphOps. 순서가 뜻을 가진다:
+     *   Upsert(p ← u) 다음 Remove(p) 는 remap 뒤 forget(그 사람은 지워짐), 다시 만들기 쌍 Remove(p) 다음 Upsert(p ← u) 는
+     *   forget 뒤 remap(u 의 트랙은 p 로 남음). remaps·removed 는 같은 내용을 종류별로 모은 것(집계·로그용)이다.
+     * changed 면 바로 저장
      * (삭제된 생체 벡터가 파일에서도 사라져야 "얼굴 데이터 삭제"가 끝난다).
      */
     struct SyncUpsert {
@@ -65,9 +68,16 @@ namespace edge::identity {
         bool in_reset = false;
         std::vector<std::string> unseen;   // reset 시작 때 서버 출처였고 아직 다시 오지 않은 id
     };
+    // graph 에 넘길 일 하나. forget: id 를 잊는다(graph.forgetProfile). 아니면 id → to 로 바꾼다(graph.remapProfile(…, known)).
+    struct SyncGraphOp {
+        bool forget = false;
+        std::string id;
+        std::string to;
+    };
     struct SyncApplyResult {
-        std::vector<std::pair<std::string, std::string>> remaps;   // (옛 로컬 id, 서버 id) → graph.remapProfile(…, known)
-        std::vector<std::string> removed;                          // 지운 id → graph.forgetProfile
+        std::vector<SyncGraphOp> graph_ops;                        // 적용 순서 그대로 — applyGraphOps 로 넘긴다
+        std::vector<std::pair<std::string, std::string>> remaps;   // (옛 로컬 id, 서버 id) — graph_ops 의 remap 들
+        std::vector<std::string> removed;                          // 지운 id — graph_ops 의 forget 들
         int upserts = 0, created_from_embedding = 0, unmatched = 0, ignored_merged = 0;
         int created_from_subs = 0;   // sub_embeddings 로 만든 프로필 수 (created_from_embedding 과 겹치지 않음)
         int bad_vectors = 0;         // 적용 B 에서 버린 서버 벡터 수 (차원·유한·norm)
@@ -80,4 +90,14 @@ namespace edge::identity {
     // 있으면 갤러리 차원이 우선(재설치 직후 빈 갤러리에서도 서버 임베딩으로 복구되게 — 리뷰 G2-1).
     SyncApplyResult applyProfileChanges(InMemoryProfileGallery& gallery, const SyncBatch& batch, SyncApplyState& state,
                                         std::size_t expected_dim);
+
+    // graph_ops 를 순서대로 graph 에 반영한다(orchestrator 스레드, 프레임 사이). Graph = SpatioTemporalGraph
+    // (forgetProfile(id) / remapProfile(old, new, known) 만 쓴다 — 이 헤더가 graph 를 모르게 template).
+    template <class Graph>
+    void applyGraphOps(Graph& graph, const SyncApplyResult& r) {
+        for (const auto& op : r.graph_ops) {
+            if (op.forget) graph.forgetProfile(op.id);
+            else graph.remapProfile(op.id, op.to, true);
+        }
+    }
 }

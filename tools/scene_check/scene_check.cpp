@@ -66,6 +66,8 @@
 // 실행: ./scene_check   (실패 시 exit 1)
 
 #include "graph/spatio_temporal_graph.hpp"
+#include "identity/in_memory_profile_gallery.hpp"
+#include "identity/profile_sync_apply.hpp"
 #include "spatial/depth_map_query.hpp"
 #include "transmit/event_frames.hpp"
 
@@ -3072,7 +3074,7 @@ namespace {
 
     // ---- [24] 서버 프로필 동기화: remapProfile / forgetProfile (post-freeze G) ----
     void testProfileSyncGraph() {
-        std::printf("[24] profile sync in graph (remap to a registered id, forget -> re-identify, drop waiting photo)\n");
+        std::printf("[24] profile sync in graph (remap to a registered id, forget -> re-identify, drop waiting photo, rebuild pair order)\n");
         constexpr std::uint64_t kMs = 1'000'000ULL;
         auto frameAt = [](int i) { return cv::Mat(480, 640, CV_8UC3, cv::Scalar(i % 256, 0, 0)); };
         {   // a) remap: 해석된 트랙 → 등록 id·known, 그 뒤 Loitering STARTED 가 등록 이름으로
@@ -3154,6 +3156,90 @@ namespace {
             int sent = 0;
             for (const auto& e : g.endObservation()) sent += e.type == EventType::UnknownDetected;
             CHECK(g.pendingUnknowns() == 0 && sent == 0, "d: remap then delete still drops the waiting photo");
+        }
+        // e) 다시 만들기 쌍 Remove(p) → Upsert(p, merged_from=[u]) 를 실제 갤러리·적용 코드로: graph 에는 forget(p) 가 먼저,
+        //    remap(u → p) 이 나중 → u 로 보이던 트랙은 p 로 남고(지워지지 않음), 보류 중인 Ended 도 p 로 나간다.
+        //    순서가 반대(remap 뒤 forget)면 트랙 정체성이 지워지고 Ended 가 빈 id 로 나간다(리뷰 S1).
+        auto runRebuild = [&](bool keep_order, std::string& track_pid, bool& track_known, std::string& ended_pid,
+                              bool& ended_known, std::string& local_id, std::vector<identity::SyncGraphOp>& ops) {
+            auto p = baseParams();
+            p.loiter_dwell_sec = 1.0f;
+            FakeExtractor x;
+            identity::InMemoryProfileGallery gal;
+            graph::SpatioTemporalGraph g(1280, 720, p, &x, &gal);
+            auto unit = [](int i) {
+                std::vector<float> v(16, 0.0f);
+                v[static_cast<std::size_t>(i)] = 1.0f;
+                return v;
+            };
+            identity::SyncApplyState st;
+            identity::SyncBatch b;
+            b.camera_id = "cam-1";
+            b.version = 1;
+            identity::SyncChange reg;   // 등록 프로필 p-dad: 후보 2개(화면의 사람과 다른 방향)
+            reg.upsert.profile_id = "p-dad";
+            reg.upsert.display_name = "아빠";
+            reg.upsert.sub_embeddings = {unit(14), unit(15)};
+            b.changes = {reg};
+            identity::applyGraphOps(g, identity::applyProfileChanges(gal, b, st, 16));
+            // 3 s 머묾(Loitering STARTED) → 걸어 나감: 떠남 확정 뒤 Ended 가 보류된다(12e 와 같은 움직임)
+            for (int i = 0; i < 45; ++i) {
+                const int xx = i < 30 ? 100 : std::min(1000, 100 + 20 * (i - 29));
+                std::vector<inference::Detection> d{det(xx, 100, 100, 250)};
+                const cv::Mat frame(720, 1280, CV_8UC3, cv::Scalar(i % 256, 0, 0));
+                for (const auto& e : g.update(d, static_cast<std::uint64_t>(i + 1) * 100 * kMs, frame))
+                    if (e.type == EventType::UnknownDetected) local_id = e.profile_id;
+            }
+            identity::SyncChange rem, re;
+            rem.remove = true;
+            rem.upsert.profile_id = "p-dad";
+            re.upsert.profile_id = "p-dad";
+            re.upsert.display_name = "아빠";
+            re.upsert.sub_embeddings = {unit(14)};
+            re.upsert.merged_from = {local_id};
+            b.version = 2;
+            b.changes = {rem, re};
+            const auto r = identity::applyProfileChanges(gal, b, st, 16);
+            ops = r.graph_ops;
+            if (keep_order) identity::applyGraphOps(g, r);
+            else {   // 예전 순서(대조군): remaps 먼저, removed 나중
+                for (const auto& rm : r.remaps) g.remapProfile(rm.first, rm.second, true);
+                for (const auto& id : r.removed) g.forgetProfile(id);
+            }
+            const auto& tr = g.tracker().tracks();
+            if (!tr.empty()) {
+                track_pid = tr.begin()->second.profile_id;
+                track_known = tr.begin()->second.state == graph::TrackState::ResolvedKnown;
+            }
+            int n = 0;
+            for (const auto& e : g.endObservation())
+                if (e.type == EventType::Loitering &&
+                    std::get<graph::LoiteringData>(e.payload).phase == graph::LoiterPhase::Ended) {
+                    ended_pid = e.profile_id;
+                    ended_known = e.profile_known;
+                    ++n;
+                }
+            return n;
+        };
+        {
+            std::string track_pid, ended_pid = "?", local;
+            bool track_known = false, ended_known = false;
+            std::vector<identity::SyncGraphOp> ops;
+            const int n = runRebuild(true, track_pid, track_known, ended_pid, ended_known, local, ops);
+            CHECK(!local.empty() && ops.size() == 2 && ops[0].forget && ops[0].id == "p-dad" && !ops[1].forget &&
+                      ops[1].id == local && ops[1].to == "p-dad",
+                  "e: rebuild pair gives forget(p-dad) then remap(%s -> p-dad) (%zu ops)", local.c_str(), ops.size());
+            CHECK(track_pid == "p-dad" && track_known, "e: the absorbed unknown's live track stays bound to p-dad ('%s', known %d)",
+                  track_pid.c_str(), track_known);
+            CHECK(n == 1 && ended_pid == "p-dad" && ended_known, "e: the pending Ended keeps p-dad (n %d, '%s', known %d)", n,
+                  ended_pid.c_str(), ended_known);
+            std::string c_track = "?", c_ended = "?", c_local;
+            bool c_tk = true, c_ek = true;
+            std::vector<identity::SyncGraphOp> c_ops;
+            runRebuild(false, c_track, c_tk, c_ended, c_ek, c_local, c_ops);
+            CHECK(c_track.empty() && c_ended.empty(),
+                  "e control: remaps-then-removed would clear the track and the pending Ended ('%s', '%s')", c_track.c_str(),
+                  c_ended.c_str());
         }
     }
 

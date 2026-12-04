@@ -990,6 +990,32 @@ namespace {
                   "over the cap: wire elements past max_subs are not taken, then the oldest server copy goes first and the "
                   "local sub stays (subs %zu)", pc ? pc->subs.size() : 0);
         }
+        {   // graph_ops 는 적용 순서 그대로: Upsert(p ← u) 뒤 Remove(p) = remap, forget / 쌍 Remove(p) 뒤 Upsert(p ← u) = forget, remap
+            InMemoryProfileGallery o;
+            identity::SyncApplyState os;
+            const auto u1 = o.addUnknown(vec(0), 1);
+            SyncBatch ob;
+            ob.camera_id = "cam-1";
+            ob.version = 1;
+            ob.changes = {up("p-o", "o", {u1}), rm("p-o"), rm("p-none")};
+            const auto r1 = identity::applyProfileChanges(o, ob, os, 8);
+            CHECK(r1.graph_ops.size() == 2 && !r1.graph_ops[0].forget && r1.graph_ops[0].id == u1 &&
+                      r1.graph_ops[0].to == "p-o" && r1.graph_ops[1].forget && r1.graph_ops[1].id == "p-o" && !o.has("p-o") &&
+                      r1.remaps.size() == 1 && r1.removed.size() == 1,
+                  "graph ops: upsert then remove = remap, forget (%zu ops)", r1.graph_ops.size());
+            const auto u2 = o.addUnknown(vec(1), 2), u3 = o.addUnknown(vec(2), 3);
+            ob.version = 2;
+            ob.changes = {ups("p-q", "q", {vec(5)})};
+            identity::applyProfileChanges(o, ob, os, 8);
+            ob.version = 3;
+            ob.changes = {rm("p-q"), ups("p-q", "q", {vec(5)}, vec(5), {u2, u3})};
+            const auto r2 = identity::applyProfileChanges(o, ob, os, 8);
+            CHECK(r2.graph_ops.size() == 3 && r2.graph_ops[0].forget && r2.graph_ops[0].id == "p-q" &&
+                      !r2.graph_ops[1].forget && r2.graph_ops[1].id == u2 && r2.graph_ops[1].to == "p-q" &&
+                      !r2.graph_ops[2].forget && r2.graph_ops[2].id == u3 && o.has("p-q"),
+                  "graph ops: rebuild pair = forget(p) first, then the remaps of its absorbed unknowns (%zu ops)",
+                  r2.graph_ops.size());
+        }
         {   // reset·since=0 응답 안의 다시 만들기 쌍: p 는 새로 만들어지고 sweep 대상이 아니다. 안 온 서버 프로필만 지운다
             InMemoryProfileGallery x;
             identity::SyncApplyState xs;
