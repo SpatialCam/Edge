@@ -69,6 +69,9 @@ namespace edge::clip {
      *   늦게 온다) 열려 있던 조각의 첫 GOP 만 RunEnd 로 보낸다 — 앞 조각이 Continues 로 나갔으므로 다음 index 가 있어야 한다.
      * 체류당 상한(max_stay_ns, 체류 시작부터): 넘은 체류는 "capped" — episode_ids 와 열린 수에서 빠진다. capped 만 남으면
      *   run 이 그 시각에서 끝난다. capped 체류의 ENDED 는 onStayEnded 가 false 를 돌려준다(호출자가 원래의 ENDED 클립을 요청).
+     * 키프레임 없음: 열린 조각이 3 × segment_ns 가 되도록 자를 키프레임이 없으면 그 조각을 Interrupted + truncated 로 닫고
+     *   run 을 끝낸다. 체류는 열린 채로 남고, 다음 키프레임에서 새 run(index 0)이 시작한다(그 사이 패킷은 버린다).
+     * run 보다 앞에서 끝난 체류(끝 + POST <= run 첫 패킷): 그 run 에 한 프레임도 없다 → onStayEnded 는 false.
      * 중단(flush·입력 재시작·끝을 기다리다 stall): 열린 조각을 Interrupted + truncated 로 닫는다. 그때 열려 있던 체류의
      *   ENDED 는 여전히 "조각으로 덮임"(true)이다 — 끊기기 전까지는 조각에 있다.
      *
@@ -139,6 +142,8 @@ namespace edge::clip {
         };
         struct Run {
             std::string id;
+            std::string instance_id;          // run id 의 접두어 — 키프레임 없이 닫힌 뒤 새 run id 를 만들 때
+            bool restart = false;             // 키프레임 없이 닫힘 → 다음 키프레임에서 새 run(base_ns 를 다시 잡는다)
             std::uint64_t base_ns = 0;        // 첫 패킷 PTS
             std::uint64_t stamp_ts_ns = 0;    // 시각 기준 (run 을 연 STARTED)
             std::int64_t stamp_wall_ms = 0;

@@ -65,7 +65,7 @@ namespace edge::clip {
         Run& r = *run_;
         const std::uint64_t pts = pkt->pts_steady_ns;
         // 같은 패킷이 링 조각과 onPacket 양쪽으로 올 수 있다(run 을 여는 순간과 겹침) → PTS 가 늘 때만 받는다
-        if (!r.seg.empty() || r.next_index > 0) {
+        if (!r.seg.empty() || r.next_index > 0 || r.restart) {
             if (pts <= r.last_pts) return;
         }
         // 체류당 상한: 이 패킷이 상한을 넘긴 체류는 여기서부터 조각에 적지 않는다
@@ -84,8 +84,28 @@ namespace edge::clip {
         }
         if (pkt->keyframe && !r.seg.empty() && pts - r.seg.front()->pts_steady_ns >= p_.segment_ns)
             emit(SegmentEnd::Continues, pts, false);   // 이 키프레임이 다음 조각의 첫 패킷 → end(k) == start(k+1)
+        // 키프레임이 오지 않아 자를 곳이 없다(인코더 이상): 조각이 끝없이 자라지 않게 3 × 조각 길이에서 Interrupted 로 닫는다.
+        // Interrupted 는 run 의 마지막 조각이다(계약: Continues 가 아닌 조각 뒤에 같은 run 의 index 는 없다) → run 을 여기서
+        // 끝내고, 체류는 열린 채로 둔다. 다음 키프레임에서 새 run(index 0)이 시작한다 — 그때까지의 패킷은 버린다.
+        if (!r.seg.empty() && pts - r.seg.front()->pts_steady_ns >= 3 * p_.segment_ns) {
+            spdlog::warn("clip stay: run {} had no keyframe for {:.0f}s -> segment closed as interrupted, a new run starts at "
+                         "the next keyframe", r.id, (pts - r.seg.front()->pts_steady_ns) / 1e9);
+            emit(SegmentEnd::Interrupted, pts, true);
+            r.id = r.instance_id + "-r" + std::to_string(next_run_seq_++);
+            r.next_index = 0;
+            r.restart = true;
+            r.last_pts = pts;
+            return;
+        }
         if (r.seg.empty()) {
-            if (!pkt->keyframe) return;   // 조각은 키프레임으로 시작한다(링 조각·자르기 모두 키프레임이라 생기지 않는다)
+            if (!pkt->keyframe) return;   // 조각은 키프레임으로 시작한다(링 조각·자르기는 키프레임. 키프레임 없이 닫힌 뒤에는 기다린다)
+            if (r.restart) {              // 키프레임 없이 닫힌 뒤의 새 run: 시간축 기준을 여기로 옮긴다
+                r.restart = false;
+                r.base_ns = pts;
+                r.seg_truncated = true;   // 체류의 앞부분은 앞 run 에 있다
+                ++st_.runs;
+                spdlog::info("clip stay: run {} started at the first keyframe after the gap", r.id);
+            }
             for (const auto& s : stays_)
                 if (!s.capped) r.seg_episodes.push_back(s.id);
             // 끝난 체류: 끝 + POST 가 이 조각에 걸치면 여기에도 적는다(체류는 ENDED + POST 까지 열린 것으로 본다)
@@ -173,6 +193,7 @@ namespace edge::clip {
                 return false;
             }
             Run r;
+            r.instance_id = s.instance_id;
             r.id = s.instance_id + "-r" + std::to_string(next_run_seq_++);
             r.base_ns = sl.packets.front()->pts_steady_ns;
             r.stamp_ts_ns = s.stamp_ts_ns;
@@ -220,7 +241,20 @@ namespace edge::clip {
             ++st_.ended_uncovered;
             return false;
         }
+        // 체류의 끝 + POST 가 run 의 첫 패킷보다 앞: 이 run 은 그 체류를 한 프레임도 담지 않았다(STARTED 가 링이 닿는
+        // 범위보다 늦게 수용됨) → 덮이지 않은 것이다. ENDED 가 자기 클립을 요청한다.
+        const bool before_run = run_ && end_ns + p_.post_ns <= run_->base_ns;
         stays_.erase(it);
+        if (before_run) {
+            ++st_.ended_uncovered;
+            spdlog::info("clip stay: {} ended before run {} begins -> not covered (its ENDED keeps its own clip)", episode_id,
+                         run_->id);
+            if (openCount() == 0) {
+                run_->closing = true;
+                if (run_->last_pts > run_->until_ns) finishRun();
+            }
+            return false;
+        }
         ++st_.ended_covered;
         if (run_) {
             Run& r = *run_;

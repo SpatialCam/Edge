@@ -54,6 +54,7 @@ namespace {
         clip::StayRecorder stay;
         std::uint64_t t = 0;   // 다음 패킷 PTS
         std::uint64_t dur = kFrame;   // 패킷의 duration (0 = 모름)
+        std::uint64_t no_key_from = 0, no_key_to = 0;   // 이 사이(양끝 제외)에는 키프레임이 없다
         static clip::ClipRecorder::Params ringParams() {
             clip::ClipRecorder::Params p;
             p.ring.window_ns = 28 * kSec;
@@ -68,7 +69,7 @@ namespace {
             pk->data.assign(100, 0x11);
             pk->pts_steady_ns = pts;
             pk->duration_ns = dur;
-            pk->keyframe = (pts % kSec) == 0;   // GOP 1 s
+            pk->keyframe = (pts % kSec) == 0 && !(pts > no_key_from && pts < no_key_to);   // GOP 1 s
             return pk;
         }
         void feedUntil(std::uint64_t until_ms) {   // 그 시각의 패킷까지(포함)
@@ -417,6 +418,60 @@ namespace {
         }
     }
 
+    void testNoKeyframe() {
+        std::printf("[l] no keyframe to cut at\n");
+        Rig r;
+        r.no_key_from = ms(12000);
+        r.no_key_to = ms(50000);
+        r.feedUntil(10000);
+        CHECK(r.start("ep1", 6500), "stay covered");
+        r.feedUntil(32960);
+        CHECK(r.segs.empty() && r.stay.stats().segment_packets > 0, "below 3 x segment length the segment stays open");
+        r.feedUntil(33000);   // 조각 시작 3.0 s + 30 s
+        CHECK(r.segs.size() == 1 && r.stay.stats().run_open && r.stay.stats().open_stays == 1 &&
+                  r.stay.stats().segment_packets == 0,
+              "at 3 x segment length without a keyframe the segment is closed, the stay stays open (%zu segments)", r.segs.size());
+        if (r.segs.size() == 1) {
+            const auto& s = r.segs[0];
+            CHECK(s.end == End::Interrupted && s.truncated && s.index == 0 && s.start_ns == ms(3000) && s.end_ns == ms(33000) &&
+                      episodes(s, {id("ep1")}),
+                  "it is INTERRUPTED + truncated, 3.0 s .. 33.0 s, lists the stay");
+        }
+        r.feedUntil(49960);
+        CHECK(r.segs.size() == 1 && r.stay.stats().segment_packets == 0, "packets before the next keyframe are not recorded");
+        r.feedUntil(62000);
+        CHECK(r.segs.size() == 2 && r.stay.stats().runs == 2, "the next keyframe starts a new run (%zu segments, %llu runs)",
+              r.segs.size(), static_cast<unsigned long long>(r.stay.stats().runs));
+        if (r.segs.size() == 2) {
+            const auto& s = r.segs[1];
+            CHECK(s.run_id != r.segs[0].run_id && s.index == 0 && s.end == End::Continues && s.start_ns == ms(50000) &&
+                      s.run_base_ns == ms(50000) && s.end_ns == ms(60000) && s.truncated && episodes(s, {id("ep1")}),
+                  "new run id, index 0, base at that keyframe, truncated, still lists the stay");
+        }
+        CHECK(r.end("ep1", 61000), "its ENDED is covered");
+        r.feedUntil(70000);
+        CHECK(r.segs.size() == 3 && r.segs.back().end == End::RunEnd && r.segs.back().index == 1 && !r.stay.stats().run_open,
+              "the new run ends normally (%zu segments)", r.segs.size());
+    }
+
+    void testEndedBeforeRun() {
+        std::printf("[m] stay that ended before the run begins\n");
+        Rig r;
+        r.t = ms(20000);   // 링의 첫 패킷이 20.0 s
+        r.feedUntil(25000);
+        CHECK(r.start("ep1", 6500) && r.stay.stats().run_open, "late STARTED: a run opens at the ring start (20.0 s)");
+        CHECK(!r.end("ep1", 18000), "end + POST (20.0 s) <= run start: not covered -> the ENDED requests its own clip");
+        CHECK(r.stay.stats().ended_uncovered == 1 && r.stay.stats().ended_covered == 0 && r.stay.stats().open_stays == 0,
+              "counted as uncovered");
+        r.feedUntil(30000);
+        CHECK(!r.stay.stats().run_open, "the run does not stay open");
+        Rig q;
+        q.t = ms(20000);
+        q.feedUntil(25000);
+        q.start("ep1", 6500);
+        CHECK(q.end("ep1", 18040), "end + POST one frame into the run: covered");
+    }
+
     void testNewRunAfterEnd() {
         std::printf("[i] a stay after the run ended starts a new run\n");
         Rig r;
@@ -576,6 +631,8 @@ int main() {
     testInterrupt();
     testNoEndedKeepsRunOpen();
     testRingLimits();
+    testNoKeyframe();
+    testEndedBeforeRun();
     testNewRunAfterEnd();
     testDuplicatesAndLimits();
     testContractDetails();
