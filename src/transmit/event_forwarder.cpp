@@ -241,18 +241,32 @@ namespace edge::transmit {
             // → 인증 보류 해제 신호. nginx 가 만들 수 있는 UNKNOWN/INTERNAL 은 해제하지 않는다.
             spdlog::error("transmit: rejected id={} ({})", r.event_id, r.detail);
             if (r.server_authenticated) onServerAccepted();
-            if (from_store) {
-                const StoreStatus st = store_->deadLetterOldest(rec);
-                if (st == StoreStatus::Ok) ++dead_;
-                else if (st == StoreStatus::Error)
-                    spdlog::warn("transmit: could not dead-letter {} -> will retry", r.event_id);
-            } else {
-                memory_.pop_front();
-                mem_pending_ = memory_.size();
-                ++rejected_;
-            }
+            discardHead(rec, from_store, r.event_id);
             break;
         }
+    }
+
+    void EventForwarder::discardHead(const std::string& rec, bool from_store, const std::string& id) {
+        if (!from_store) {
+            memory_.pop_front();
+            mem_pending_ = memory_.size();
+            ++rejected_;
+            return;
+        }
+        // dead-letter 에는 필터를 거친 사본을 넣는다. 필터가 실패하면 원본 그대로(잃지 않는 쪽).
+        std::string stored;
+        if (dead_filter_) {
+            try {
+                stored = dead_filter_(rec);
+            } catch (const std::exception& e) {
+                spdlog::warn("transmit: dead-letter filter failed ({}) -> {} stored unchanged", e.what(), id);
+                stored.clear();
+            }
+        }
+        const StoreStatus st = stored.empty() ? store_->deadLetterOldest(rec) : store_->deadLetterOldest(rec, stored);
+        if (st == StoreStatus::Ok) ++dead_;
+        else if (st == StoreStatus::Error)
+            spdlog::warn("transmit: could not dead-letter {} -> will retry", id);
     }
 
     void EventForwarder::onSent() {

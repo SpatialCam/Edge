@@ -20,6 +20,8 @@
 //      재시도, 간격 base→×2→max, 성공 후 순서대로 배출, 로그(첫 거부 error 1회 / 복구 info) / Permanent 는 그 레코드만
 //      버리고 진행 / Ok RPC 소요시간 분위수 / 장기 Transient 진단 로그(after 이후 1회, every 주기) /
 //      Redis 모드(가짜 저장소) deadLetter 미호출 / Unauthorized↔Transient 교차 / Permanent 의 인증 해제 조건
+//  16) EventForwarder dead-letter 필터: 저장소 dead-letter 에는 필터를 거친 bytes 가 들어가고(꺼내는 비교는 원본),
+//      필터 없음·필터 예외·빈 반환이면 원본 그대로, 메모리 모드는 예전처럼 폐기
 //   9) ClipUploader + 가짜 sender (메모리 스풀): Unauthorized 면 보관, 보류 시각 전 step 은 전송 안 함, 간격 ×2,
 //      성공 후 배출, dead 0 / 종료 중 도착한 Unauthorized = cancelled / 스레드 모드 + notify
 //  13) ClipUploader Transient 로그: 한 클립만 계속 실패하고 다른 클립은 나가면 keeping/reachable 이 번갈아
@@ -734,9 +736,11 @@ namespace {
             if (q.empty() || q.front() != e) return transmit::StoreStatus::Mismatch;
             q.pop_front(); ++removed; return transmit::StoreStatus::Ok;
         }
-        transmit::StoreStatus deadLetterOldest(const std::string& e) override {
+        std::vector<std::string> dead;   // dead-letter 에 실제로 들어간 bytes
+        using transmit::IEventStore::deadLetterOldest;
+        transmit::StoreStatus deadLetterOldest(const std::string& e, const std::string& stored) override {
             if (q.empty() || q.front() != e) return transmit::StoreStatus::Mismatch;
-            q.pop_front(); ++dead_lettered; return transmit::StoreStatus::Ok;
+            q.pop_front(); ++dead_lettered; dead.push_back(stored); return transmit::StoreStatus::Ok;
         }
         std::int64_t pendingCount() override { return static_cast<std::int64_t>(q.size()); }
         bool available() const override { return true; }
@@ -997,6 +1001,60 @@ namespace {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         return p();
+    }
+
+    // [16] dead-letter 필터 (post-freeze F 후속: 거부된 레코드에서 장면 사진을 뺀다 — 여기서는 proto 없이 가짜 필터)
+    void testForwarderDeadLetterFilter() {
+        std::printf("[16] EventForwarder: dead-letter stores the filtered record\n");
+        using O = transmit::SendOutcome;
+        const auto lvl = spdlog::default_logger()->level();
+        spdlog::default_logger()->set_level(spdlog::level::off);
+        auto run = [&](transmit::EventForwarder::DeadLetterFilter filter, bool with_store, FakeStore& store,
+                       transmit::EventForwarder::Stats& st, std::vector<std::string>& sent) {
+            common::BoundedQueue<graph::Event> q(16);
+            FakeSender s;
+            s.push(O::Permanent, true);   // rec1 거부, rec2 는 Ok
+            transmit::EventForwarder f(fastParams(), q, s, with_store ? &store : nullptr, encodeTs);
+            if (filter) f.setDeadLetterFilter(std::move(filter));
+            pushEvents(q, 2);
+            runUntil(f, [&] { return f.stats().sent == 1; }, std::chrono::milliseconds(3000));
+            st = f.stats();
+            sent = s.calls;
+            drain(f, q);
+        };
+        transmit::EventForwarder::Stats st;
+        std::vector<std::string> sent;
+        {
+            FakeStore store;
+            run([](const std::string& r) { return r + "-stripped"; }, true, store, st, sent);
+            CHECK(store.dead == std::vector<std::string>{"rec1-stripped"} && st.dead_lettered == 1 && store.q.empty() &&
+                      sent == (std::vector<std::string>{"rec1", "rec2"}),
+                  "filter applied: dead-letter holds '%s', the original was sent, next record proceeds",
+                  store.dead.empty() ? "-" : store.dead[0].c_str());
+        }
+        {
+            FakeStore store;
+            run(nullptr, true, store, st, sent);
+            CHECK(store.dead == std::vector<std::string>{"rec1"} && st.dead_lettered == 1, "no filter: stored unchanged");
+        }
+        {
+            FakeStore store;
+            run([](const std::string&) -> std::string { throw std::runtime_error("boom"); }, true, store, st, sent);
+            FakeStore store2;
+            transmit::EventForwarder::Stats st2;
+            run([](const std::string&) { return std::string(); }, true, store2, st2, sent);
+            CHECK(store.dead == std::vector<std::string>{"rec1"} && st.dead_lettered == 1 &&
+                      store2.dead == std::vector<std::string>{"rec1"} && st2.dead_lettered == 1,
+                  "filter throws / returns empty: the original is stored, nothing lost");
+        }
+        {
+            FakeStore unused;
+            int called = 0;
+            run([&](const std::string& r) { ++called; return r; }, false, unused, st, sent);
+            CHECK(st.rejected_dropped == 1 && st.dead_lettered == 0 && called == 0 && st.sent == 1,
+                  "memory mode: rejected record dropped as before, filter not called");
+        }
+        spdlog::default_logger()->set_level(lvl);
     }
 
     void testUploaderUnauthorized() {
@@ -1781,6 +1839,7 @@ int main() {
     testAuthGate();
     testForwarderJudgedStamp();
     testForwarderUnauthorized();
+    testForwarderDeadLetterFilter();
     testUploaderUnauthorized();
     testSharedGate();
     testUploaderTransientLogs();

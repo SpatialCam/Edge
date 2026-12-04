@@ -59,7 +59,8 @@ namespace edge::transmit {
         StoreStatus append(const std::string& record) override;
         PeekResult peekOldest() override;
         StoreStatus removeOldest(const std::string& expected) override;
-        StoreStatus deadLetterOldest(const std::string& expected) override;
+        using IEventStore::deadLetterOldest;
+        StoreStatus deadLetterOldest(const std::string& expected, const std::string& stored) override;
         std::int64_t pendingCount() override;
         bool available() const override;
         std::uint64_t droppedCount() const override;

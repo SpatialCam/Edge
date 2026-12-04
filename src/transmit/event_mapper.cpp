@@ -204,4 +204,24 @@ namespace edge::transmit {
         return out;
     }
 
+    std::string stripSceneForDeadLetter(const std::string& record) {
+        pb::EventDTO dto;
+        if (!dto.ParseFromString(record)) {
+            spdlog::debug("dead-letter: record does not parse ({} bytes) -> stored unchanged", record.size());
+            return record;
+        }
+        // 장면이 없으면 다시 직렬화하지 않는다 → 입력과 바이트 단위로 같다
+        if (!dto.has_unknown() || dto.unknown().scene_jpeg().empty()) return record;
+        const std::size_t scene_bytes = dto.unknown().scene_jpeg().size();
+        dto.mutable_unknown()->clear_scene_jpeg();
+        std::string out;
+        if (!dto.SerializeToString(&out) || out.empty()) {
+            spdlog::warn("dead-letter: could not re-serialize {} -> stored unchanged", dto.event_id());
+            return record;
+        }
+        spdlog::debug("dead-letter: {} stored without scene_jpeg ({} -> {} bytes, scene {} bytes)", dto.event_id(),
+                      record.size(), out.size(), scene_bytes);
+        return out;
+    }
+
 }

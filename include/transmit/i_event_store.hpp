@@ -55,9 +55,13 @@ namespace edge::transmit {
         // 레코드를 지우지 않고 Mismatch 를 돌려준다.
         virtual StoreStatus removeOldest(const std::string& expected) = 0;
 
-        // 결정적 실패(서버가 거부) 레코드를 dead-letter 로 옮긴다(버리지 않음 —
-        // 사후 분석/재전송용). compare 조건은 removeOldest 와 같다.
-        virtual StoreStatus deadLetterOldest(const std::string& expected) = 0;
+        // 결정적 실패(서버가 거부) 레코드를 dead-letter 로 옮긴다(버리지 않음 — 사후 분석용).
+        // compare 조건은 removeOldest 와 같다: 맨 앞이 `expected` 일 때만 꺼내고, dead-letter 에는 `stored` 를 넣는다.
+        // stored 가 expected 와 다른 경우: 호출자가 민감한 필드를 뺀 사본(UnknownData.scene_jpeg — 다른 사람 얼굴이
+        // 있는 장면)을 넘긴다. 저장소는 여전히 bytes 의 뜻을 모른다. 꺼내기와 넣기는 한 번에(반쪽 이동 없음).
+        virtual StoreStatus deadLetterOldest(const std::string& expected, const std::string& stored) = 0;
+        // 같은 bytes 를 그대로 옮긴다. 구현 클래스에서 이름이 가려지지 않게 `using IEventStore::deadLetterOldest;` 를 둘 것.
+        StoreStatus deadLetterOldest(const std::string& expected) { return deadLetterOldest(expected, expected); }
 
         // 대기 중인 레코드 수. 실패 시 -1.
         virtual std::int64_t pendingCount() = 0;

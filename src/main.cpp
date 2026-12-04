@@ -1114,6 +1114,8 @@ int main() {
             return transmit::encode(ev, camera_id, st, &scene_memo.jpeg);
         });
     transmit_worker.setAcceptHook(on_event_accepted);
+    // dead-letter(서버 거부 등 다시 보내지 않을 레코드)에는 장면 사진을 남기지 않는다
+    transmit_worker.setDeadLetterFilter(transmit::stripSceneForDeadLetter);
 #else
     // Worker<graph::Event>: event_queue.pop() 이 트리거(blocking). 핸들러는
     // transmitter->send(ev) 한 번.

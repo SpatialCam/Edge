@@ -39,7 +39,8 @@ namespace edge::transmit {
      * 결과 분류(IEventSender):
      *   Ok        → 제거, backoff 해제
      *   Transient → 보관 유지, backoff(base→×2→max) 후 같은 레코드부터 재시도
-     *   Permanent → 저장소면 dead-letter 로, 메모리면 로그 후 폐기. 다음 레코드로 진행
+     *   Permanent → 저장소면 dead-letter 로, 메모리면 로그 후 폐기. 다음 레코드로 진행.
+     *               dead-letter 에는 DeadLetterFilter 를 거친 사본을 넣는다(다시 보내지 않을 레코드에서 장면 사진을 뺌).
      *   Unauthorized → 보관 유지, auth backoff(30 s → ×2 → 10 min) 후 같은 레코드부터 재시도.
      *               기기 자격 증명 문제라 모든 레코드가 같은 결과 — 레코드를 버리면 backlog 전체가 사라진다.
      *               간격이 긴 이유: 실패마다 TLS 연결 + 서버 bcrypt 검증 비용이 든다(즉시 실패 경로 없음).
@@ -129,6 +130,12 @@ namespace edge::transmit {
         using AcceptHook = std::function<void(const graph::Event&, const EventStamp&)>;
         void setAcceptHook(AcceptHook hook) { on_accept_ = std::move(hook); }
 
+        // dead-letter 로 옮기기 직전 레코드를 바꾼다(저장소에는 반환값이 들어간다). 다시 보내지 않을 레코드에서
+        // 민감한 필드를 빼는 용도 — proto 를 아는 쪽(main: transmit::stripSceneForDeadLetter)이 넣는다.
+        // 예외·빈 반환이면 원본을 그대로 옮긴다(레코드를 잃지 않는 쪽). start() 전에만 설정.
+        using DeadLetterFilter = std::function<std::string(const std::string&)>;
+        void setDeadLetterFilter(DeadLetterFilter f) { dead_filter_ = std::move(f); }
+
         void start();
         // 입력 큐를 shutdown 하고 워커 종료를 기다린다. 남은 이벤트는 수용까지만.
         void stop();
@@ -149,6 +156,8 @@ namespace edge::transmit {
         void pushMemory(std::string record);
         void migrateMemoryToStore();
         void sendOne();
+        // 맨 앞 레코드를 내보낸다: 저장소면 dead-letter(필터 적용), 메모리면 폐기. id 는 로그용.
+        void discardHead(const std::string& rec, bool from_store, const std::string& id);
         void onSent();
         void onTransient(const SendResult& r);
         void onUnauthorized(const SendResult& r);
@@ -164,6 +173,7 @@ namespace edge::transmit {
         Encoder encoder_;
         EventStamper stamper_;
         AcceptHook on_accept_;
+        DeadLetterFilter dead_filter_;
 
         std::deque<std::string> memory_;
         // 저장소에 보낼 게 있을 수 있는가. append 성공 시 true, peek Empty 시 false.

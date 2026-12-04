@@ -43,6 +43,16 @@ namespace edge::transmit {
             "if n > max then redis.call('LTRIM', KEYS[2], n - max, -1) end "
             "return 1";
 
+        // 위와 같되 dead-letter 에는 ARGV[3](호출자가 민감한 필드를 뺀 사본)을 넣는다.
+        constexpr const char* kDeadLetterReplaceLua =
+            "local head = redis.call('LINDEX', KEYS[1], 0) "
+            "if head ~= ARGV[1] then return 0 end "
+            "redis.call('LPOP', KEYS[1]) "
+            "local n = redis.call('RPUSH', KEYS[2], ARGV[3]) "
+            "local max = tonumber(ARGV[2]) "
+            "if n > max then redis.call('LTRIM', KEYS[2], n - max, -1) end "
+            "return 1";
+
         struct ReplyDeleter {
             void operator()(redisReply* r) const { if (r) freeReplyObject(r); }
         };
@@ -233,12 +243,20 @@ namespace edge::transmit {
         return r->integer == 1 ? StoreStatus::Ok : StoreStatus::Mismatch;
     }
 
-    StoreStatus RedisEventStore::deadLetterOldest(const std::string& expected) {
-        Reply r = impl_->command("dead-letter", "EVAL %s 2 %s %s %b %lld",
-                                 kDeadLetterLua,
-                                 impl_->outbox_key.c_str(), impl_->dead_key.c_str(),
-                                 expected.data(), expected.size(),
-                                 static_cast<long long>(impl_->params.max_dead_letter));
+    StoreStatus RedisEventStore::deadLetterOldest(const std::string& expected, const std::string& stored) {
+        // 같은 bytes 면 한 번만 보낸다(레코드가 수백 KB 일 수 있다)
+        Reply r = stored == expected
+            ? impl_->command("dead-letter", "EVAL %s 2 %s %s %b %lld",
+                             kDeadLetterLua,
+                             impl_->outbox_key.c_str(), impl_->dead_key.c_str(),
+                             expected.data(), expected.size(),
+                             static_cast<long long>(impl_->params.max_dead_letter))
+            : impl_->command("dead-letter", "EVAL %s 2 %s %s %b %lld %b",
+                             kDeadLetterReplaceLua,
+                             impl_->outbox_key.c_str(), impl_->dead_key.c_str(),
+                             expected.data(), expected.size(),
+                             static_cast<long long>(impl_->params.max_dead_letter),
+                             stored.data(), stored.size());
         if (!r || r->type != REDIS_REPLY_INTEGER) return StoreStatus::Error;
         if (r->integer != 1) return StoreStatus::Mismatch;
         ++impl_->dead_lettered;

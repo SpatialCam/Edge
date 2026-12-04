@@ -51,6 +51,14 @@ namespace {
         return n;
     }
 
+    std::string rawLindex(redisContext* c, const std::string& key, int idx) {
+        auto* r = static_cast<redisReply*>(redisCommand(c, "LINDEX %s %d", key.c_str(), idx));
+        std::string out;
+        if (r && r->type == REDIS_REPLY_STRING) out.assign(r->str, r->len);
+        if (r) freeReplyObject(r);
+        return out;
+    }
+
     void rawDel(redisContext* c, const std::string& prefix) {
         for (const char* suf : {":outbox", ":deadletter"}) {
             auto* r = static_cast<redisReply*>(
@@ -140,6 +148,15 @@ int main(int argc, char** argv) {
         check(s.deadLetteredCount() == 3, "dead-lettered = 3");
         check(s.deadLetterOldest(rec(99)) == StoreStatus::Mismatch, "wrong expected -> Mismatch");
         check(s.pendingCount() == 1, "nothing moved on Mismatch");
+        // 바꿔 넣기(장면을 뺀 사본): 꺼내는 비교는 원본, dead-letter 에 들어가는 것은 사본
+        const std::string head = s.peekOldest().record;
+        check(s.deadLetterOldest(rec(99), "stripped") == StoreStatus::Mismatch && s.pendingCount() == 1,
+              "replacement: wrong expected -> Mismatch, nothing moved");
+        check(s.deadLetterOldest(head, "stripped") == StoreStatus::Ok && s.pendingCount() == 0,
+              "replacement: head removed from the outbox");
+        check(rawLindex(raw, prefix + ":deadletter", -1) == "stripped" && rawLlen(raw, prefix + ":deadletter") == 2,
+              "replacement: dead-letter holds the replacement bytes (cap still applies)");
+        check(s.deadLetteredCount() == 4, "dead-lettered = 4");
     }
     rawDel(raw, prefix);
 

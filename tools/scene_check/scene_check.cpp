@@ -58,6 +58,7 @@
 //      싣는다 — a) 즉시(해석 프레임) b) 얼굴 대기로 사진 프레임이 바뀌면 장면도 그 프레임(보낸 프레임 아님) c) 관측 단절
 //      d) 프레임 없음 → 빈 값 e) 다른 이벤트의 대표 이미지 규칙은 그대로 f) (USE_GRPC) 매퍼가 scene_jpeg 로 싣고,
 //      인코딩 실패·상한 초과면 비우되 이벤트는 나간다 g) 축소 + JPEG 비용 측정(출력만)
+//      h) dead-letter 용 사본(stripSceneForDeadLetter): 장면만 빠지고 snapshot 등은 그대로, 장면 없는 레코드는 바이트 동일
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -3293,8 +3294,29 @@ namespace {
 
                 Event l = Event::loitering(7, 0, cv::Rect(1, 2, 3, 4), tsAt(4), graph::LoiteringData{});
                 memo = "stale";
-                (void)transmit::encode(l, "cam-1", st, &memo);
+                const std::string l_bytes = transmit::encode(l, "cam-1", st, &memo);
                 CHECK(memo.empty(), "f: other event types hand back no scene");
+
+                // h) dead-letter 용 사본: 장면만 빠지고 나머지는 그대로. 장면이 없는 레코드·깨진 bytes 는 바이트 단위로 같다
+                const std::string with_scene = transmit::encode(e, "cam-1", st);
+                const std::string stripped = transmit::stripSceneForDeadLetter(with_scene);
+                edge::event::v1::EventDTO full, cut;
+                CHECK(full.ParseFromString(with_scene) && cut.ParseFromString(stripped) && !full.unknown().scene_jpeg().empty() &&
+                          cut.unknown().scene_jpeg().empty() && !cut.unknown().snapshot_jpeg().empty() &&
+                          cut.unknown().snapshot_jpeg() == full.unknown().snapshot_jpeg(),
+                      "h: dead-letter copy has no scene_jpeg and the same snapshot (%zu -> %zu bytes)", with_scene.size(),
+                      stripped.size());
+                full.mutable_unknown()->clear_scene_jpeg();
+                CHECK(cut.SerializeAsString() == full.SerializeAsString() && cut.event_id() == st.event_id &&
+                          cut.unknown().embedding_size() == full.unknown().embedding_size(),
+                      "h: every other field is unchanged");
+                const std::string no_scene = transmit::encode(none, "cam-1", st);
+                const std::string junk = "\xff\xff\xffnot a proto";
+                CHECK(transmit::stripSceneForDeadLetter(l_bytes) == l_bytes &&
+                          transmit::stripSceneForDeadLetter(no_scene) == no_scene &&
+                          transmit::stripSceneForDeadLetter(junk) == junk && transmit::stripSceneForDeadLetter("").empty(),
+                      "h: non-Unknown, scene-less Unknown and unparseable records pass through byte-identical");
+                CHECK(transmit::stripSceneForDeadLetter(stripped) == stripped, "h: stripping twice changes nothing");
             }
         }
 #endif

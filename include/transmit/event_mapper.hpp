@@ -52,4 +52,13 @@ namespace edge::transmit {
                        const EventStamp& stamp,
                        std::string* scene_jpeg_out = nullptr);
 
+    /**
+     * dead-letter 로 옮길 레코드에서 UnknownData.scene_jpeg 를 뺀 bytes (사용자 결정 12-04).
+     * 거부된 레코드는 다시 보내지 않는데, 장면에는 다른 사람 얼굴도 있다 → 남기지 않는다. snapshot_jpeg(그 사람의
+     * crop)와 나머지 필드는 그대로라 사후 분석에는 충분하다.
+     * 장면이 없는 레코드(다른 이벤트 종류·scene 없는 Unknown)와 파싱 못 하는 bytes 는 입력과 바이트 단위로 같은 값.
+     * 던지지 않는다. EventForwarder::setDeadLetterFilter 에 그대로 넣을 수 있는 모양.
+     */
+    std::string stripSceneForDeadLetter(const std::string& record);
+
 }
