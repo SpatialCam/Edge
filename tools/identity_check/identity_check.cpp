@@ -352,7 +352,9 @@ namespace {
         ::unsetenv("PIPELINE_STR");
         ::unsetenv("VIDEO_FILE_CONVERT");
         ::unsetenv("CLIP_ENABLED");   // 클립 분기 있는 문자열·fallback 둘 다 보려면 기본(켜짐)
-        const std::string nv = "decodebin ! nvvidconv ! video/x-raw,format=BGRx ! tee";
+        ::unsetenv("FRAME_WIDTH");
+        ::unsetenv("FRAME_HEIGHT");
+        const std::string nv = "decodebin ! nvvidconv ! video/x-raw,format=BGRx,width=1280,height=720 ! tee";
         config::PipelineConfig::set_element_probe(nullptr);
         {
             const auto c = config::PipelineConfig::from_env();
@@ -365,10 +367,24 @@ namespace {
             const auto c = config::PipelineConfig::from_env();
             CHECK(c.pipeline_str.find(nv) != std::string::npos &&
                       c.pipeline_str.find("! videoconvert ! videoscale ! video/x-raw,format=BGR,") != std::string::npos &&
-                      c.pipeline_str_fallback.find("decodebin ! nvvidconv ! video/x-raw,format=BGRx ! videoconvert") !=
+                      c.pipeline_str_fallback.find("decodebin ! nvvidconv ! video/x-raw,format=BGRx,width=1280,height=720 ! videoconvert") !=
                           std::string::npos,
                   "nvvidconv present (Jetson) -> system-memory BGRx then the CPU tail (with and without clip branch)");
         }
+        // nvvidconv 출력 크기는 설정된 입력 해상도(FRAME_WIDTH/HEIGHT)다. 크기가 없으면 tee 뒤 클립 분기의 640x360 으로
+        // 협상돼 추론 분기가 반해상도를 다시 키운 화면을 보게 된다.
+        ::setenv("FRAME_WIDTH", "960", 1);
+        ::setenv("FRAME_HEIGHT", "540", 1);
+        {
+            const auto c = config::PipelineConfig::from_env();
+            CHECK(c.pipeline_str.find("nvvidconv ! video/x-raw,format=BGRx,width=960,height=540 ! tee") !=
+                          std::string::npos &&
+                      c.pipeline_str_fallback.find("nvvidconv ! video/x-raw,format=BGRx,width=960,height=540 !") !=
+                          std::string::npos,
+                  "nvvidconv output is pinned to FRAME_WIDTH x FRAME_HEIGHT (not left to tee negotiation)");
+        }
+        ::unsetenv("FRAME_WIDTH");
+        ::unsetenv("FRAME_HEIGHT");
         ::setenv("VIDEO_FILE_CONVERT", "none", 1);
         {
             const auto c = config::PipelineConfig::from_env();

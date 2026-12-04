@@ -177,7 +177,9 @@ std::string source_for(const std::string& kind, int w, int h, int fps) {
                         (conv != "none" && g_element_probe != nullptr && g_element_probe("nvvidconv"));
         spdlog::info("file input: decodebin{}", nv ? " ! nvvidconv (NVMM -> system memory)" : " (CPU path)");
         return std::string("filesrc location=") + path + " ! decodebin" +
-               (nv ? " ! nvvidconv ! video/x-raw,format=BGRx" : "");
+               (nv ? " ! nvvidconv ! video/x-raw,format=BGRx,width=" + std::to_string(w) + ",height=" +
+                         std::to_string(h)
+                   : "");
     }
 
     spdlog::warn("unknown VIDEO_SOURCE='{}', falling back to videotestsrc", kind);
