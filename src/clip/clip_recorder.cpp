@@ -3,6 +3,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <utility>
 
 namespace edge::clip {
@@ -84,10 +85,18 @@ namespace edge::clip {
             }
             if (p_.merge && ring_.newest_ns() <= until + hold) {
                 auto diff = [](std::uint64_t a, std::uint64_t b) { return a > b ? a - b : b - a; };
-                // 이 요청이 붙을 수 있는 세션인가: extra 상한, 판정 차 ≤ tol, S3.
+                // 세션에 든 요청 중 이 요청과 판정 시각이 가장 가까운 것과의 차
+                const auto nearest = [&](const Session& s) {
+                    std::uint64_t best = UINT64_MAX;
+                    for (const std::uint64_t j : s.judged) best = std::min(best, diff(j, judged));
+                    return best;
+                };
+                // 이 요청이 붙을 수 있는 세션인가: extra 상한, 가장 가까운 판정과의 차 ≤ tol, 합친 뒤 판정 폭 ≤ 상한, S3.
                 const auto qualifies = [&](const Session& s) {
                     if (s.clip.extra_event_ids.size() >= p_.merge_max_extra) return false;
-                    if (diff(s.judged_ns, judged) > p_.merge_tol_ns) return false;
+                    if (s.judged.empty() || nearest(s) > p_.merge_tol_ns) return false;
+                    const auto mm = std::minmax_element(s.judged.begin(), s.judged.end());
+                    if (std::max(*mm.second, judged) - std::min(*mm.first, judged) > p_.merge_max_span_ns) return false;
                     // S3: 다른 트랙(둘 다 앎)이고 둘 다 keyframe 이 있으면 합치지 않는다 — 합치면 extra 가 되는 쪽의
                     // 사진(다른 사람)이 버려진다. 한쪽만 있으면 아래에서 있는 쪽이 대표가 된다.
                     // track_id < 0(모름)이면 이 규칙을 건너뛴다(옛 규칙 = 합침). 실제 요청에는 생기지 않는다:
@@ -153,9 +162,10 @@ namespace edge::clip {
                         }
                         s.target_ns = target;
                     }
-                    spdlog::debug("clip: {} merged into {} (judged diff {:.2f}s, start {:+.2f}s, end {:+.2f}s)",
-                                  req.event_id, s.clip.req.event_id, diff(s.judged_ns, judged) / 1e9, start_diff_s,
+                    spdlog::debug("clip: {} merged into {} (judged {:.2f}s from the nearest of {}, start {:+.2f}s, end {:+.2f}s)",
+                                  req.event_id, s.clip.req.event_id, nearest(s) / 1e9, s.judged.size(), start_diff_s,
                                   end_diff_s);
+                    s.judged.push_back(judged);
                     s.until_ns = std::max(s.until_ns, until);
                     // 대표: keyframe 있는 쪽 > priority 큰 쪽 > 먼저 연 쪽
                     const auto rank = [](const ClipRequest& r) {
@@ -186,7 +196,7 @@ namespace edge::clip {
             // 끝 = 판정 + POST. Fall·STARTED 는 발생(onset)이 판정보다 일러 클립이 넘어지는·머무는 과정 전체를 덮는다.
             s.until_ns = until;
             s.target_ns = target;
-            s.judged_ns = judged;
+            s.judged.push_back(judged);
             // 이벤트가 늦게 도착해(트랙 소멸 ENDED 는 max_missed_sec 만큼 늦음) 링이 이미 POST 를 넘었으면
             // until 이후 패킷을 잘라내고 즉시 마감 — 다음 패킷을 기다릴 필요가 없다.
             // 병합을 켜면 끝 + tol 까지는 열어 둔다(늦게 온 다른 요청이 붙을 수 있게, 마감 때 끝 뒤를 잘라냄)

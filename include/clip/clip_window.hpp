@@ -12,7 +12,7 @@ namespace edge::clip {
     enum class ClipKind {
         Other,           // Transit · Loitering ENDED · UnknownDetected — 공통 PRE/POST
         Fall,            // POST 가 길다(넘어진 뒤 상황)
-        LoiterStarted,   // PRE 가 짧다(머무는 장면 위주)
+        LoiterStarted,   // PRE 가 짧고(머무는 장면 위주) POST 가 길다(머무는 모습이 더 보이게)
     };
 
     struct ClipWindowConfig {
@@ -22,6 +22,10 @@ namespace edge::clip {
         // CLIP_POST_FALL_SEC (사용자 결정 12-04: Fall 클립 = PRE 8 / POST 5). 공통 POST 2 s 면 넘어진 직후에서 끊겨
         // 일어나는지·움직이는지가 보이지 않았다. Fall 클립 길이 = PRE 8 + (window 1 + lead 1) + POST 5 = 약 15 s.
         double post_fall_sec = 5.0;
+        // CLIP_POST_LOITER_STARTED_SEC (사용자 결정 12-04): STARTED 클립은 판정 + 4 s 에 끝난다. 공통 POST 2 s 면 클립
+        // (머물기 3.5 s 전 − PRE 3 ~ 판정 + 2 = 약 8.5 s) 중 머무는 장면이 5 s 뿐이고, 깊이 방향으로 다가와 멈춘 경우
+        // (12/3 재생 6번) 앞 3.5 s 가 아직 들어오는 장면이었다. 4 s → 약 10.5 s.
+        double post_loiter_started_sec = 4.0;
     };
 
     inline std::uint64_t clipSecToNs(double s) { return s > 0.0 ? static_cast<std::uint64_t>(s * 1e9) : 0; }
@@ -35,14 +39,19 @@ namespace edge::clip {
         ClipWindow w;
         switch (kind) {
         case ClipKind::Fall:          w.post_ns = clipSecToNs(c.post_fall_sec); break;
-        case ClipKind::LoiterStarted: w.pre_ns = clipSecToNs(c.pre_loiter_started_sec); break;
+        case ClipKind::LoiterStarted:
+            w.pre_ns = clipSecToNs(c.pre_loiter_started_sec);
+            w.post_ns = clipSecToNs(c.post_loiter_started_sec);
+            break;
         case ClipKind::Other:         break;
         }
         return w;
     }
     // 모든 종류 중 가장 긴 PRE / POST — 링은 이 값으로 잡는다(공통값만 보면 종류별 값이 더 길 때 클립 앞·뒤가 잘린다).
     inline double clipMaxPreSec(const ClipWindowConfig& c) { return std::max(c.pre_sec, c.pre_loiter_started_sec); }
-    inline double clipMaxPostSec(const ClipWindowConfig& c) { return std::max(c.post_sec, c.post_fall_sec); }
+    inline double clipMaxPostSec(const ClipWindowConfig& c) {
+        return std::max({c.post_sec, c.post_fall_sec, c.post_loiter_started_sec});
+    }
 
     // 링이 더 거슬러 올라가야 하는 양을 정하는 값들(초). main 이 graph·tracker 설정에서 채운다.
     struct ClipRingInputs {

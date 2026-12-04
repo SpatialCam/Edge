@@ -496,8 +496,12 @@ PipelineConfig PipelineConfig::from_env() {
     // 클립은 5 s 예산의 대상이 아니다(그 예산은 메타데이터 전송에만) — 클립 길이는 PRE + 발생~판정 + POST 로 정해지고,
     // 링 window 는 main 이 가장 긴 PRE·POST 로 잡는다(clip_window.hpp).
     ct.post_fall_sec     = get_env_opt_float("CLIP_POST_FALL_SEC",      0.0f, 30.0f);
+    ct.post_loiter_started_sec = get_env_opt_float("CLIP_POST_LOITER_STARTED_SEC", 0.0f, 30.0f);
     if (const auto mg = get_env_opt_int("CLIP_MERGE", 0, 1)) ct.merge = (*mg == 1);
     ct.merge_tol_ms      = get_env_opt_int  ("CLIP_MERGE_TOL_MS",       0, 3000);
+    // 한 클립(세션)에 든 이벤트들의 판정 시각 폭 상한. 연쇄 병합(가장 가까운 요청과 tol 안)이 끝없이 이어지지 않게.
+    // 범위 밖은 warn 후 기본값(5 s). TOL 보다 작으면 main 이 warn(이 값이 사실상 허용 차).
+    ct.merge_max_span_sec = get_env_opt_float("CLIP_MERGE_MAX_SPAN_SEC", 0.0f, 60.0f);
     ct.spool_max_gb      = get_env_opt_float("CLIP_SPOOL_MAX_GB",       0.01f, 10000.0f);
     ct.spool_min_free_gb = get_env_opt_float("CLIP_SPOOL_MIN_FREE_GB",  0.0f, 10000.0f);
     ct.dead_max          = get_env_opt_int  ("CLIP_DEAD_MAX",           0, 1000000);

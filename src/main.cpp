@@ -670,6 +670,7 @@ int main() {
     //    걸어오는 장면, 머무는 장면은 끝 약 5 s 뿐이었다(12/3 촬영본 재생, 사용자 지적 "체류와 이동이 섞임").
     //    3 s → 클립 = 머물기 약 3.5 s 전 ~ 판정 + POST. 어디서 왔는지는 같은 도착의 Transit SETTLED 클립이 보여 준다.
     //  - Fall 의 POST (사용자 결정 12-04): 5 s — 넘어진 뒤 상황까지. PRE 는 공통 8 s.
+    //  - Loitering STARTED 의 POST (사용자 결정 12-04): 4 s — 클립이 판정 + 4 s 에 끝난다.
     //  - Transit·Loitering ENDED 는 공통 PRE/POST 그대로.
     clip::ClipWindowConfig clip_windows;
     // 클립 분기가 실제로 떴는가(grabber.start 후 확정). x264enc 없음 → fallback 파이프라인이면 false
@@ -717,10 +718,15 @@ int main() {
         clip_windows.post_sec = ct.post_sec.value_or(static_cast<float>(rp.post_ns / 1e9));
         if (ct.pre_loiter_sec) clip_windows.pre_loiter_started_sec = *ct.pre_loiter_sec;
         if (ct.post_fall_sec) clip_windows.post_fall_sec = *ct.post_fall_sec;
+        if (ct.post_loiter_started_sec) clip_windows.post_loiter_started_sec = *ct.post_loiter_started_sec;
         if (ct.pre_sec)  rp.pre_ns  = secToNs(*ct.pre_sec);
         if (ct.post_sec) rp.post_ns = secToNs(*ct.post_sec);
         if (ct.merge) rp.merge = *ct.merge;
         if (ct.merge_tol_ms) rp.merge_tol_ns = static_cast<std::uint64_t>(*ct.merge_tol_ms) * 1'000'000ULL;
+        if (ct.merge_max_span_sec) rp.merge_max_span_ns = secToNs(*ct.merge_max_span_sec);
+        if (rp.merge && rp.merge_max_span_ns < rp.merge_tol_ns)
+            spdlog::warn("clip merge: CLIP_MERGE_MAX_SPAN_SEC ({:.1f}s) is below CLIP_MERGE_TOL_MS ({:.1f}s) -> the span "
+                         "is the effective tolerance", rp.merge_max_span_ns / 1e9, rp.merge_tol_ns / 1e9);
         // 링 window = 가장 긴 PRE + 가장 긴 POST(종류별 값 포함) + GOP 1 s + 늦은 이벤트 여유 (clip_window.hpp).
         clip::ClipRingInputs ri;
         ri.max_missed_sec = graph_params.tracker.max_missed_sec;
@@ -749,12 +755,13 @@ int main() {
                          rp.ring.window_ns / 1e9, ring_bytes / (1024.0 * 1024.0));
         rp.ring.max_bytes = std::max<std::size_t>(16u << 20,
                                                   static_cast<std::size_t>(std::min(ring_bytes, kRingCapBytes)));
-        spdlog::info("clip upload: pre={:.1f}s (loitering started {:.1f}s) post={:.1f}s (fall {:.1f}s) ring={:.1f}s/{} MB, "
-                     "spool max={:.1f} GB min_free={:.1f} GB, merge={}, shutdown grace={:.1f}s",
+        spdlog::info("clip upload: pre={:.1f}s (loitering started {:.1f}s) post={:.1f}s (fall {:.1f}s, loitering started "
+                     "{:.1f}s) ring={:.1f}s/{} MB, spool max={:.1f} GB min_free={:.1f} GB, merge={}, shutdown grace={:.1f}s",
                      rp.pre_ns / 1e9, clip_windows.pre_loiter_started_sec, rp.post_ns / 1e9, clip_windows.post_fall_sec,
-                     rp.ring.window_ns / 1e9, rp.ring.max_bytes >> 20,
+                     clip_windows.post_loiter_started_sec, rp.ring.window_ns / 1e9, rp.ring.max_bytes >> 20,
                      spool_max / kGiB, spool_free / kGiB,
-                     rp.merge ? fmt::format("on (tol {:.1f}s, max +{})", rp.merge_tol_ns / 1e9, rp.merge_max_extra)
+                     rp.merge ? fmt::format("on (tol {:.1f}s to the nearest, span <= {:.1f}s, max +{})",
+                                            rp.merge_tol_ns / 1e9, rp.merge_max_span_ns / 1e9, rp.merge_max_extra)
                               : std::string("off"),
                      cfg.clip_shutdown_grace_ms / 1000.0);
         clip_recorder = std::make_unique<clip::ClipRecorder>(
@@ -795,7 +802,7 @@ int main() {
             req.keyframe_jpeg = transmit::encodeFrameJpeg(ev.keyframe, "clip keyframe");
         const bool loiter_started = ev.type == graph::EventType::Loitering &&
                                     std::get<graph::LoiteringData>(ev.payload).phase == graph::LoiterPhase::Started;
-        // 종류별 창: Loitering STARTED 는 PRE 가 짧고, Fall 은 POST 가 길다 (그 밖은 공통값)
+        // 종류별 창: Loitering STARTED 는 PRE 가 짧고 POST 가 길다, Fall 은 POST 가 길다 (그 밖은 공통값)
         const clip::ClipWindow win = clip::clipWindowFor(
             clip_windows, ev.type == graph::EventType::Fall ? clip::ClipKind::Fall
                               : loiter_started ? clip::ClipKind::LoiterStarted : clip::ClipKind::Other);

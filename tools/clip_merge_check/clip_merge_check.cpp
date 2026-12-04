@@ -6,7 +6,7 @@
 //   d) 켬: 상한(merge_max_extra) 넘으면 새 세션
 //   e) 켬: 끝 + tol 도 이미 지난 늦은 요청(already_past)은 바로 혼자 마감
 //   f) 켬: 합쳐진 요청은 requested 에 세고 completed 에는 세지 않음, merged 카운터
-//   g) 켬(tol 1 s): 연쇄 요청도 첫 요청의 판정 기준 비교 → 끝은 최대 tol 만큼만 늘어남
+//   g) 켬(tol 1 s): 연쇄 요청은 세션에 든 요청 중 가장 가까운 판정과 비교 → 폭 상한(merge_max_span_ns) 안에서 이어 붙음
 //   h) 켬, tol 0: 같은 창만 합침, flush 마감에서도 extra 유지
 //   i) 요청별 PRE(ClipRequest.pre_ns, post-freeze V5 — Loitering STARTED 3 s, 병합 끔): 그 요청만 시작이 늦고, 없으면 Params.pre_ns
 //   j) post-freeze V5 D(판정 시각 기준·합집합 창·끝 + tol 대기, tol 2.5 s, C 켬): 같은 도착의 SETTLED+STARTED → 1 클립(시작 = SETTLED
@@ -19,7 +19,10 @@
 //      keyframe 없는 요청은 같은 트랙 세션 우선(없거나 tol 밖·상한이면 조건을 채우는 첫 세션)
 //   m) 리뷰 후속(N3–N6·N8): 대표가 바뀐 뒤 wall 환산이 새 대표 기준으로 일관, 연장된 세션은 첫 끝 + 2 × tol 안에 마감,
 //      대기 중 flush·tick·재시작 마감은 끝 뒤 패킷을 잘라냄, 링이 짧아 앞을 못 덧붙이면 truncated, 같은 id 재요청은
-//      extra·merged 로 세지 않음(상한이 찬 세션이어도 새 세션을 열지 않음), 대표가 바뀐 뒤 세 번째 요청(비교 기준 = 첫 요청의 판정)
+//      extra·merged 로 세지 않음(상한이 찬 세션이어도 새 세션을 열지 않음), 대표가 바뀐 뒤의 요청들(비교 기준 = 가장 가까운 판정)
+//   o) 병합 규칙(사용자 결정 12-04): 가장 가까운 판정과 tol 안 + 세션 판정 폭 ≤ merge_max_span_ns(기본 5 s).
+//      12/3 1번 01:24:46 재현(같은 트랙 SETTLED 48.0 → SETTLED 50.3 → STARTED 52.3: 1 클립, 끝 = STARTED 판정 + POST 4),
+//      폭 상한에서 끊김(가장 가까운 것과 0.4 s 여도), 더 이른 판정이 늦게 와도 가장 가까운 것 기준, 폭 < tol 이면 폭이 허용 차
 //   n) 요청별 POST(ClipRequest.post_ns — Fall 5 s, CLIP_POST_FALL_SEC): 그 요청만 끝이 늦고 없으면 Params.post_ns, 병합되면
 //      세션 끝 = 가장 늦은 (판정 + 자기 POST), 병합 대기는 그 끝 + tol 까지(그 사이 늦게 온 요청이 붙음), 이미 지난 요청은
 //      자기 끝에서 잘라 바로 마감. 종류별 창(clipWindowFor)과 링 window(clipRingWindowSec: 가장 긴 PRE·POST 기준)
@@ -158,23 +161,30 @@ int main() {
               "e: %zu clips, late one on its own %d, merged %llu", r.done.size(), late_alone,
               (unsigned long long)r.rec.stats().merged);
     }
-    std::printf("[g] merge on: chained requests compare with the primary window -> end grows at most tol\n");
-    {
+    std::printf("[g] merge on: chained requests compare with the nearest judged time, bounded by the span cap\n");
+    for (const double span : {5.0, 2.0}) {
         auto p = params(true);
         p.merge_tol_ns = kSec;
+        p.merge_max_span_ns = static_cast<std::uint64_t>(span * kSec);
         Rig r(p);
         r.feedUntil(20 * kSec);
-        // 끝 21.0, 21.8, 22.6, 23.4 (각각 앞 것과 0.8 s 차). 늘어난 끝과 비교하면 4건이 한 클립(23.4 까지)이 된다.
-        // 대표 창 기준: c0(21.0)+c1(21.8) / c2(22.6)+c3(23.4) → 2 클립, 첫 클립 끝은 21.8 (+ 마지막 패킷 길이)
+        // 판정 19.0, 19.8, 20.6, 21.4 (각각 앞 것과 0.8 s 차, tol 1 s) → 끝 21.0 … 23.4.
+        // 가장 가까운 요청 기준: 폭 상한 5 s 면 4건이 한 클립(끝 23.4). 상한 2 s 면 c3 은 폭 2.4 s 가 되어 새 세션
+        // → c0+c1+c2(끝 22.6) / c3. (45f0a05 까지는 첫 요청 기준이라 c0+c1 / c2+c3 이었다)
         for (int i = 0; i < 4; ++i) r.rec.request(req("c" + std::to_string(i), 17.0, 19.0 + 0.8 * i));
         r.feedUntil(27 * kSec);
         double max_end = 0;
         std::size_t c0_extra = 99;
         for (const auto& c : r.done)
             if (c.req.event_id == "c0") { max_end = endSec(c); c0_extra = c.extra_event_ids.size(); }
-        CHECK(r.done.size() == 2 && c0_extra == 1 && max_end <= 21.8 + 0.07,
-              "g: %zu clips (want 2: c0+c1, c2+c3), c0 extras %zu, c0 clip ends %.2f s (<= 21.8 + 1 frame)",
-              r.done.size(), c0_extra, max_end);
+        if (span > 2.0)
+            CHECK(r.done.size() == 1 && c0_extra == 3 && max_end >= 23.4 - 0.04 && max_end <= 23.4 + 0.07,
+                  "g: span cap 5 s -> %zu clip (want 1: c0..c3), c0 extras %zu, ends %.2f s (23.4)", r.done.size(), c0_extra,
+                  max_end);
+        else
+            CHECK(r.done.size() == 2 && c0_extra == 2 && max_end <= 22.6 + 0.07,
+                  "g: span cap 2 s -> %zu clips (want 2: c0+c1+c2, c3), c0 extras %zu, c0 clip ends %.2f s (<= 22.6 + 1 frame)",
+                  r.done.size(), c0_extra, max_end);
     }
     std::printf("[h] merge on, tol 0: only identical windows merge; flush keeps extra ids\n");
     {
@@ -526,7 +536,7 @@ int main() {
                   (unsigned long long)st.requested, (unsigned long long)st.merged, (unsigned long long)st.duplicate,
                   (unsigned long long)st.completed);
         }
-        {   // 대표가 바뀐 뒤의 요청들: 대표는 다시 바뀔 수 있고, extra 순서는 붙은 순서, 판정 비교는 계속 첫 요청(a 19.0) 기준
+        {   // 대표가 바뀐 뒤의 요청들: 대표는 다시 바뀔 수 있고, extra 순서는 붙은 순서, 판정 비교는 세션에 든 요청 중 가장 가까운 것
             Rig r(params(true));
             r.feedUntil(20 * kSec);
             r.rec.request(mk("a", 17.5, 19.0, 1, "", 1));        // 연 쪽, keyframe 없음
@@ -536,7 +546,7 @@ int main() {
             r.feedUntil(21.4 * kSec);
             r.rec.request(mk("e", 19.9, 21.4, 0, "", 9));        // a 와 2.4 s → 합침
             r.feedUntil(21.6 * kSec);
-            r.rec.request(mk("f", 20.1, 21.6, 0, "", 9));        // a 와 2.6 s(대표 c 와는 1.9 s) → 첫 세션에는 못 붙음
+            r.rec.request(mk("f", 20.1, 21.6, 0, "", 9));        // a 와 2.6 s 지만 e 와 0.2 s, 폭 2.6 s → 첫 세션에 붙음
             r.feedUntil(35 * kSec);
             const clip::RawClip* c = nullptr;
             const clip::RawClip* d = nullptr;
@@ -545,9 +555,8 @@ int main() {
                 if (x.req.event_id == "d") d = &x;
             }
             CHECK(r.done.size() == 2 && c && d && c->req.keyframe_jpeg == "jpegC" &&
-                      c->extra_event_ids == (std::vector<std::string>{"a", "b", "e"}) &&
-                      d->extra_event_ids == std::vector<std::string>{"f"},
-                  "m6 requests after a swap: %zu clips (want 2), primary c with extras a,b,e %d, d with extra f %d",
+                      c->extra_event_ids == (std::vector<std::string>{"a", "b", "e", "f"}) && d->extra_event_ids.empty(),
+                  "m6 requests after a swap: %zu clips (want 2), primary c with extras a,b,e,f %d, d alone %d",
                   r.done.size(), c ? (int)c->extra_event_ids.size() : -1, d ? (int)d->extra_event_ids.size() : -1);
         }
     }
@@ -657,6 +666,106 @@ int main() {
         CHECK(r.done.size() == 2, "i: %zu clips (want 2, merge off)", r.done.size());
         CHECK(!clip::ClipRequest{}.pre_ns, "i: ClipRequest.pre_ns defaults to none (= Params.pre_ns)");
     }
+    std::printf("[o] merge rule: nearest judged time within tol + session span cap\n");
+    {
+        auto find = [](const std::vector<clip::RawClip>& v, const std::string& id) -> const clip::RawClip* {
+            for (const auto& c : v) if (c.req.event_id == id) return &c;
+            return nullptr;
+        };
+        auto mk = [](const std::string& id, double back, double judged, int prio, bool kf, int trk) {
+            auto r = req(id, judged - back, judged);
+            r.priority = prio;
+            if (kf) r.keyframe_jpeg = "jpeg-" + id;
+            r.track_id = trk;
+            return r;
+        };
+        CHECK(clip::ClipRecorder::Params{}.merge_max_span_ns == 5 * kSec, "o: default span cap 5 s");
+        {   // o1 12/3 1번: 같은 트랙(19) SETTLED 48.0, SETTLED 50.3, STARTED 52.3(PRE 3, POST 4). 첫 요청 기준이면 STARTED 는
+            //    4.3 s 차라 따로였다. 가장 가까운 것(50.3)과 2.0 s, 폭 4.3 s → 1 클립, 대표 STARTED, 끝 56.3
+            Rig r(params(true));
+            r.feedUntil(48 * kSec);
+            r.rec.request(mk("settled1", 1.5, 48.0, 1, true, 19));
+            r.feedUntil(50.3 * kSec);
+            r.rec.request(mk("settled2", 1.5, 50.3, 1, true, 19));
+            r.feedUntil(52.3 * kSec);
+            auto st = mk("started", 3.5, 52.3, 2, true, 19);
+            st.pre_ns = 3 * kSec;
+            st.post_ns = 4 * kSec;
+            r.rec.request(st);
+            r.feedUntil(65 * kSec);
+            const auto* c = find(r.done, "started");
+            CHECK(r.done.size() == 1 && c && c->extra_event_ids == (std::vector<std::string>{"settled2", "settled1"}) &&   // 붙은 순서, 밀려난 대표는 뒤
+                      c->req.keyframe_jpeg == "jpeg-started",
+                  "o1 SETTLED 48.0 + SETTLED 50.3 + STARTED 52.3 (same track): %zu clip (want 1), primary STARTED %d",
+                  r.done.size(), c != nullptr);
+            CHECK(c && c->start_ns() / 1e9 <= 38.5 + 1e-6 && endSec(*c) >= 56.3 - 0.04 && endSec(*c) <= 56.3 + 0.07 &&
+                      !c->truncated,
+                  "o1: union window starts %.2f s (<= 38.5 = first SETTLED - 1.5 - PRE 8) ends %.2f s (56.3 = STARTED + 4)",
+                  c ? c->start_ns() / 1e9 : -1.0, c ? endSec(*c) : -1.0);
+        }
+        {   // o2 폭 상한: 판정 19.0, 21.4, 23.8 (2.4 s 씩) → 한 세션(폭 4.8). 24.2 는 23.8 과 0.4 s 지만 폭 5.2 s → 새 세션
+            Rig r(params(true));
+            const double js[] = {19.0, 21.4, 23.8, 24.2};
+            const char* names[] = {"a", "b", "c", "d"};
+            for (int i = 0; i < 4; ++i) {
+                r.feedUntil(static_cast<std::uint64_t>(js[i] * kSec));
+                r.rec.request(mk(names[i], 1.5, js[i], 1, false, 3));
+            }
+            r.feedUntil(40 * kSec);
+            const auto* a = find(r.done, "a");
+            const auto* d = find(r.done, "d");
+            CHECK(r.done.size() == 2 && a && d && a->extra_event_ids == (std::vector<std::string>{"b", "c"}) &&
+                      d->extra_event_ids.empty() && endSec(*a) >= 25.8 - 0.04 && endSec(*a) <= 25.8 + 0.07,
+                  "o2 span cap: %zu clips (want 2: a+b+c, d), first clip ends %.2f s (25.8)", r.done.size(),
+                  a ? endSec(*a) : -1.0);
+        }
+        {   // o3 더 이른 판정이 늦게 옴(트랙 소멸 이벤트): 세션 판정 {20.0, 22.0}, 새 요청 판정 17.6 을 22.0 에 요청
+            //    → 가장 가까운 것(20.0)과 2.4 s, 폭 4.4 s → 붙음. 시작은 그 요청 쪽으로 앞당겨진다
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            r.rec.request(mk("x", 1.5, 20.0, 1, true, 3));
+            r.feedUntil(22 * kSec);
+            r.rec.request(mk("y", 1.5, 22.0, 1, false, 3));
+            r.rec.request(mk("early", 1.5, 17.6, 0, false, 3));
+            r.feedUntil(35 * kSec);
+            const auto* c = find(r.done, "x");
+            CHECK(r.done.size() == 1 && c && c->extra_event_ids == (std::vector<std::string>{"y", "early"}) &&
+                      c->start_ns() / 1e9 <= 8.1 + 1e-6,
+                  "o3 earlier judged time arriving late: %zu clip (want 1), start %.2f s (<= 8.1 = 17.6 - 1.5 - 8)",
+                  r.done.size(), c ? c->start_ns() / 1e9 : -1.0);
+        }
+        {   // o4 폭 상한이 tol 보다 작으면(1 s < 2.5 s) 폭이 허용 차: 1.5 s 차 → 따로, 0.8 s 차 → 합침
+            auto p = params(true);
+            p.merge_max_span_ns = kSec;
+            Rig r(p), q(p);
+            r.feedUntil(20 * kSec);
+            r.rec.request(mk("a", 1.5, 19.0, 1, false, 3));
+            r.rec.request(mk("b", 1.5, 20.5, 1, false, 3));
+            r.feedUntil(30 * kSec);
+            q.feedUntil(20 * kSec);
+            q.rec.request(mk("a", 1.5, 19.0, 1, false, 3));
+            q.rec.request(mk("b", 1.5, 19.8, 1, false, 3));
+            q.feedUntil(30 * kSec);
+            CHECK(r.done.size() == 2 && q.done.size() == 1,
+                  "o4 span below tol acts as the tolerance: 1.5 s apart %zu clips (want 2), 0.8 s apart %zu (want 1)",
+                  r.done.size(), q.done.size());
+        }
+        {   // o5 S3 는 그대로: 다른 트랙 + 둘 다 keyframe 이면 가장 가까운 판정이 0.6 s 여도 따로 (12/3 4번 01:28:30 — 사람별 클립)
+            Rig r(params(true));
+            r.feedUntil(10.6 * kSec);
+            r.rec.request(mk("settledA", 1.5, 10.6, 1, true, 4));
+            r.feedUntil(11.9 * kSec);
+            r.rec.request(mk("startedB", 3.5, 11.9, 2, true, 9));
+            r.feedUntil(12.5 * kSec);
+            r.rec.request(mk("startedA", 3.5, 12.5, 2, true, 4));
+            r.feedUntil(25 * kSec);
+            const auto* a = find(r.done, "startedA");
+            const auto* b = find(r.done, "startedB");
+            CHECK(r.done.size() == 2 && a && b && a->extra_event_ids == std::vector<std::string>{"settledA"} &&
+                      b->extra_event_ids.empty(),
+                  "o5 two people (both with keyframes): %zu clips (want 2: A's SETTLED+STARTED, B's STARTED)", r.done.size());
+        }
+    }
     std::printf("[n] per-request POST (Fall 5 s) vs Params.post_ns 2 s\n");
     {
         auto find = [](const std::vector<clip::RawClip>& v, const std::string& id) -> const clip::RawClip* {
@@ -745,15 +854,17 @@ int main() {
             const auto wo = clip::clipWindowFor(c, clip::ClipKind::Other);
             CHECK(c.post_fall_sec == 5.0 && wf.post_ns && *wf.post_ns == 5 * kSec && !wf.pre_ns,
                   "n5: Fall -> POST 5 s (default), PRE = common");
-            CHECK(ws.pre_ns && *ws.pre_ns == 3 * kSec && !wo.pre_ns && !wo.post_ns,
-                  "n5: Loitering STARTED -> PRE 3 s; other kinds -> common PRE/POST");
+            CHECK(ws.pre_ns && *ws.pre_ns == 3 * kSec && c.post_loiter_started_sec == 4.0 && ws.post_ns &&
+                      *ws.post_ns == 4 * kSec && !wo.pre_ns && !wo.post_ns,
+                  "n5: Loitering STARTED -> PRE 3 s, POST 4 s (default); other kinds -> common PRE/POST");
             const clip::ClipRingInputs in;   // 기본 설정: max_missed 2, merge 10, leave 1 → 늦은 여유 14 s
             const double def = clip::clipRingWindowSec(c, in);
             clip::ClipWindowConfig old = c;
             old.post_fall_sec = 2.0;
+            old.post_loiter_started_sec = 2.0;
             const double before = clip::clipRingWindowSec(old, in);
             CHECK(std::fabs(def - 28.0) < 1e-9 && std::fabs(before - 25.0) < 1e-9,
-                  "n5: ring window uses the longest POST: %.1f s (want 28 = 8 + 5 + 1 + 14), with Fall POST 2 s %.1f s (25, as before)",
+                  "n5: ring window uses the longest POST: %.1f s (want 28 = 8 + 5 + 1 + 14), with every POST 2 s %.1f s (25, as before)",
                   def, before);
             clip::ClipWindowConfig longer = c;
             longer.pre_loiter_started_sec = 12.0;

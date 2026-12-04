@@ -53,6 +53,8 @@ struct PipelineConfig
         std::optional<float> post_fall_sec;      // CLIP_POST_FALL_SEC: Fall 클립만의 POST (기본 5 s, clip_window.hpp)
         std::optional<bool>  merge;              // CLIP_MERGE: 같은 창 클립 요청 병합 (기본 꺼짐 — 서버 연결 표 뒤에 켬)
         std::optional<int>   merge_tol_ms;       // CLIP_MERGE_TOL_MS: 판정 시각 허용 차(= 병합 대기, 기본 2500)
+        std::optional<float> merge_max_span_sec; // CLIP_MERGE_MAX_SPAN_SEC: 한 클립에 든 이벤트들의 판정 시각 폭 상한(기본 5)
+        std::optional<float> post_loiter_started_sec;   // CLIP_POST_LOITER_STARTED_SEC: Loitering STARTED 클립만의 POST (기본 4 s)
         std::optional<float> spool_max_gb;       // ClipSpool: pending 합 상한
         std::optional<float> spool_min_free_gb;  //            파일시스템 여유 하한
         std::optional<int>   dead_max;           //            dead-letter 개수 상한

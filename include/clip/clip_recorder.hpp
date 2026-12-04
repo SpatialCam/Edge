@@ -87,15 +87,20 @@ namespace edge::clip {
             // 이벤트 + POST 를 지나고도 이 시간 동안 패킷이 안 오면(입력 끊김/EOS) 있는 만큼 마감.
             std::uint64_t stall_timeout_ns = 3'000'000'000ULL;
             // 클립 병합(post-freeze D, 사용자 결정 12-03 — 기본 꺼짐: 서버가 ClipHeader.extra_event_ids 를 연결한 뒤 켠다).
-            // 판정 시각(max(발생, 판정))이 열린 세션의 첫 요청과 merge_tol_ns 안이면 새 세션을 열지 않고 그 세션에 이벤트를
-            // 더한다(post-freeze V5 D — 예전엔 창 시작·끝 둘 다 tol 안). 판정 시각으로 보는 이유: 종류별 PRE(C, STARTED 3 s)
+            // 판정 시각(max(발생, 판정))이 열린 세션에 이미 있는 요청 중 가장 가까운 것과 merge_tol_ns 안이고, 합친 뒤 세션의
+            // 판정 폭(가장 늦은 판정 − 가장 이른 판정)이 merge_max_span_ns 안이면 새 세션을 열지 않고 그 세션에 이벤트를 더한다
+            // (사용자 결정 12-04 — 예전엔 첫 요청의 판정하고만 비교, 그 전엔 창 시작·끝 둘 다 tol 안).
+            // 가장 가까운 요청과 비교하는 이유: 한 사람의 한 동작이 SETTLED → SETTLED → STARTED 처럼 2 s 남짓 간격으로 이어지면
+            // 첫 요청 기준으로는 세 번째가 tol 을 넘어 따로 클립이 됐다(12/3 재생 1번 01:24:46: 판정 48.0 / 50.3 / 52.3 s →
+            // 같은 트랙인데 클립 2개 + 옆 오검출 클립 = 3개). 연쇄가 끝없이 이어지지 않게 폭 상한을 둔다.
+            // 판정 시각으로 보는 이유: 종류별 PRE(C, STARTED 3 s)
             // 때문에 같은 도착의 Transit SETTLED(PRE 8 s)와 STARTED 는 창 시작이 5 s 다르다 — 창으로 비교하면 정작 합칠 쌍을
             // 놓친다. 판정 차: SETTLED+STARTED 2.0 s(settle 1 s vs dwell 3 s), 두 사람이 잇달아 나감 1.6–1.7 s(12/3 4번).
-            // 합친 창 = 합집합: 시작은 더 이른 쪽(링에서 앞부분을 덧붙임), 끝은 늦은 쪽. 비교 기준은 첫 요청의 판정이라
-            // 연쇄로 몇 건이 붙어도 끝은 (첫 요청의 판정 + tol + 가장 긴 POST)를 넘지 않는다(POST 는 요청별 — ClipRequest.post_ns).
+            // 합친 창 = 합집합: 시작은 더 이른 쪽(링에서 앞부분을 덧붙임), 끝은 늦은 쪽. 연쇄로 몇 건이 붙어도 끝은
+            // (가장 이른 판정 + merge_max_span_ns + 가장 긴 POST)를 넘지 않는다(POST 는 요청별 — ClipRequest.post_ns).
             // 세션은 끝 + tol 까지 열어 둔다(그 사이 들어온 패킷은 마감 때 끝 뒤로 잘라냄): 늦게 오는 요청(트랙 소멸로
             // 닫히는 Transit EXITED_FRAME 은 마지막 관측 ≈ +2 s 뒤 요청 = 자기 끝 무렵)도 합칠 수 있게. 대가: 병합을 켜면
-            // 클립 마감(= 업로드 시작)이 tol 만큼 늦고, 연장되면 최대 2 × tol.
+            // 클립 마감(= 업로드 시작)이 tol 만큼 늦고, 연장되면 첫 요청의 끝보다 최대 (폭 상한 + POST 차 + tol) 늦다.
             // 대표(ClipHeader.event_id·keyframe_jpeg)는 keyframe 있는 쪽 > priority > 먼저 연 쪽 — 나머지는 extra_event_ids.
             // 합쳐진 이벤트는 자기 keyframe_jpeg 를 보내지 않는다(대표 것만). 그래서 다른 트랙(다른 사람)끼리는 사진이
             // 한쪽에만 있을 때만 합친다(S3, 사용자 결정 12-04): 새 요청과 세션 대표의 track_id 를 둘 다 알고 서로 다르며
@@ -109,6 +114,10 @@ namespace edge::clip {
             // 마감되는 요청(already_past)은 합치지 않는다.
             bool merge = false;
             std::uint64_t merge_tol_ns = 2'500'000'000ULL;
+            // 한 세션에 든 요청들의 판정 시각 폭 상한(CLIP_MERGE_MAX_SPAN_SEC). tol 보다 작으면 사실상 이 값이 허용 차가 된다.
+            // 5 s: tol 2.5 s 의 연쇄 두 번(같은 사람의 도착 SETTLED·STARTED + 앞선 SETTLED, 12/3 최대 4.3 s [계산])을 덮고,
+            // 클립 길이를 PRE 8 + 발생~판정 3.5 + 폭 5 + POST 5 = 약 21.5 s 로 묶는다.
+            std::uint64_t merge_max_span_ns = 5'000'000'000ULL;
             std::size_t merge_max_extra = 7;   // 클립 하나에 더 붙는 이벤트 상한(헤더 크기·서버 연결 수 제한)
         };
         using Sink = std::function<void(RawClip&&)>;
@@ -146,9 +155,11 @@ namespace edge::clip {
             RawClip clip;
             std::uint64_t until_ns = 0;     // 끝 = 판정 + POST(요청별). 병합되면 합쳐진 요청 중 가장 늦은 끝
             // 요청한 시작(발생 − PRE). 병합되면 가장 이른 것(합집합 — 더 이른 요청이 오면 링에서 앞을 덧붙임).
-            // 실제 시작은 그 이전 키프레임. 병합 비교 기준이 아니다(비교는 judged_ns).
+            // 실제 시작은 그 이전 키프레임. 병합 비교 기준이 아니다(비교는 judged).
             std::uint64_t target_ns = 0;
-            std::uint64_t judged_ns = 0;      // 첫 요청의 판정 시각 — 병합 비교 기준(연쇄 병합으로 tol 이상 늘어나지 않음)
+            // 이 세션에 든 요청들의 판정 시각(첫 요청 + 합쳐진 요청, 많아야 1 + merge_max_extra 개) — 병합 비교 기준:
+            // 새 요청은 이 중 가장 가까운 것과 tol 안이고, 넣은 뒤의 폭(max − min)이 merge_max_span_ns 안이어야 붙는다.
+            std::vector<std::uint64_t> judged;
         };
         void complete(Session& s, bool truncated, std::vector<RawClip>& out);
         void emit(std::vector<RawClip>& out);
