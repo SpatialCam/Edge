@@ -147,6 +147,7 @@ struct PipelineConfig
         std::optional<float> lead_transit_sec;    // EVENT_LEAD_TRANSIT_SEC
         std::optional<float> fall_descent_min;
         std::optional<float> fall_z_consistency;
+        std::optional<float> fall_transit_suppress_sec;   // GRAPH_FALL_TRANSIT_SUPPRESS_SEC (0 = 끔)
         std::optional<int>   scene_max_objects;   // 0 = present 끔
         std::optional<int>   scene_min_hits;
         std::optional<float> min_seen_sec;        // GRAPH_MIN_SEEN_SEC: 동반·주체 자격의 관측 누적 시간 (0 = 끔)

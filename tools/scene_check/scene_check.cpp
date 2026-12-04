@@ -71,6 +71,11 @@
 //      되면 그 프레임에 STARTED(미룸), 뒤에 ENDED 짝 d) 해석된 트랙은 관측 시간이 짧아도 주체·동반 e) Transit SETTLED 도
 //      자격이 생기는 프레임으로 미룸, 그 전에 구간이 끝나면 없음 f) 0.5 s 짜리 트랙의 ExitedFrame 없음 g) Fall 은 면제
 //      (관측 0.7 s 에도 나감), Fall 의 present 는 같은 조건 h) 기본값 1.5
+//  29) Fall 직후 Transit 억제(GRAPH_FALL_TRANSIT_SUPPRESS_SEC, 기본 5): a) 넘어지며 220 px 옮겨 가 멈춤 → Fall 만(끔이면
+//      SETTLED 도) b) 누운 채 1.5 s 놓쳤다 같은 id 로 다시 잡혀 정착 → 억제 유지(끔이면 재관측 프레임에 SETTLED)
+//      c) 억제 시간(2 s)이 지난 뒤 누운 채 다시 옮겨 가 멈춤 → SETTLED, 출발점은 누운 자리(억제가 A 를 소비)
+//      d) 일어서서 걸어가 멈춤 → 5 s 안이어도 SETTLED e) 누운 채 왼쪽 변에서 소멸 → EXITED 없음(끔이면 있음)
+//      f) Fall·Loitering 은 그대로 g) 기본값 5
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -3922,6 +3927,133 @@ namespace {
         }
     }
 
+    // ================= 29: Fall 직후 Transit 억제 (GRAPH_FALL_TRANSIT_SUPPRESS_SEC) =================
+    // 직립(x0, 100, 100x250) 6 프레임 → 프레임 6 숙임 → 프레임 7 넘어짐(Fall 판정) → 누운 박스(220x110)가 프레임마다 dx 씩
+    // slide 프레임 동안 옮겨 감 → 멈춤. 누운 박스 중심은 직립 중심에서 아래로 90 px.
+    cv::Rect fallBox(int i, int x0, int dx, int slide) {
+        if (i < 6) return cv::Rect(x0, 100, 100, 250);
+        if (i == 6) return cv::Rect(x0 - 25, 180, 150, 180);
+        return cv::Rect(x0 - 60 + dx * std::min(std::max(0, i - 7), slide), 260, 220, 110);
+    }
+
+    void testFallTransitSuppress() {
+        std::printf("[29] no Transit right after a Fall (GRAPH_FALL_TRANSIT_SUPPRESS_SEC)\n");
+        constexpr int kSettledEnd = static_cast<int>(graph::TransitEnd::Settled);
+        constexpr int kExitedEnd = static_cast<int>(graph::TransitEnd::ExitedFrame);
+        CHECK(graph::SpatioTemporalGraph::Params{}.fall_transit_suppress_sec == 5.0f, "29g: default 5 s");
+
+        for (const float sup : {5.0f, 0.0f}) {   // a) 넘어지며 5 프레임 × 40 px 옮겨 감(중심 이동 219 px ≥ 192) → 프레임 12 부터 정지
+            auto p = baseParams();
+            p.fall_transit_suppress_sec = sup;
+            const SeenRun r = runSeen(p, 30, [](int i) {
+                const cv::Rect b = fallBox(i, 100, 40, 5);
+                return std::vector<inference::Detection>{det(b.x, b.y, b.width, b.height)};
+            });
+            const int falls = r.count(EventType::Fall), st = r.count(EventType::Transit, kSettledEnd);
+            if (sup > 0.0f)
+                CHECK(falls == 1 && st == 0 && r.frameOf(EventType::Fall) == 7,
+                      "29a: Fall only, the settle after sliding is not a Transit (falls %d, settled %d)", falls, st);
+            else
+                CHECK(falls == 1 && st == 1 && r.frameOf(EventType::Transit, kSettledEnd) > 7,
+                      "29a control: off -> Fall then SETTLED (falls %d, settled %d at frame %d)", falls, st,
+                      r.frameOf(EventType::Transit, kSettledEnd));
+        }
+        for (const float sup : {5.0f, 0.0f}) {   // b) 옮겨 간 직후(프레임 13–27, 1.5 s) 놓쳤다 프레임 28 에 같은 자리에서 다시 잡힘
+            auto p = baseParams();
+            p.fall_transit_suppress_sec = sup;
+            p.tracker.max_missed_sec = 2.0f;
+            int ids_seen = 0, last_id = -1;
+            graph::SpatioTemporalGraph g(kW, kH, p);
+            int settled = 0, settled_at = -1, falls = 0;
+            for (int i = 0; i < 40; ++i) {
+                std::vector<inference::Detection> d;
+                if (i <= 12 || i >= 28) {
+                    const cv::Rect b = fallBox(i, 100, 40, 5);
+                    d.push_back(det(b.x, b.y, b.width, b.height));
+                }
+                for (auto& e : g.update(d, (i + 1) * kStep)) {
+                    if (e.type == EventType::Fall) ++falls;
+                    if (e.type == EventType::Transit) { ++settled; settled_at = i; }
+                }
+                if (!d.empty() && d[0].track_id != last_id) { ++ids_seen; last_id = d[0].track_id; }
+            }
+            if (sup > 0.0f)
+                CHECK(ids_seen == 1 && falls == 1 && settled == 0,
+                      "29b: re-acquired on the floor with the same id -> still suppressed (ids %d, falls %d, transits %d)",
+                      ids_seen, falls, settled);
+            else
+                // 직립 구간은 정착 구간이라 떠남 대기(1 s)가 재관측 프레임 28 에 확정 → 새 구간 → settle 0.2 s 뒤 프레임 30
+                CHECK(ids_seen == 1 && falls == 1 && settled == 1 && settled_at >= 28 && settled_at <= 31,
+                      "29b control: off -> SETTLED right after it is re-acquired (ids %d, transits %d at frame %d want 28..31)",
+                      ids_seen, settled, settled_at);
+        }
+        {   // c) 억제 2 s: a 의 궤적(넘어지며 옮겨 가 프레임 12 부터 x 240 에 누움 — 정착 판정은 Fall 뒤 약 1.2 s, 억제됨)
+            //    → 누운 채 프레임 30–35 에 240 px 더 옮겨 가 멈춤 → Fall 뒤 2 s 를 넘겨 SETTLED 1건.
+            //    억제된 첫 정착이 출발점을 소비했으므로 from = 첫 누운 자리(중심 350, 315), 직립 자리(150, 225)가 아니다
+            auto p = baseParams();
+            p.fall_transit_suppress_sec = 2.0f;
+            const SeenRun r = runSeen(p, 60, [](int i) {
+                cv::Rect b = fallBox(i, 100, 40, 5);                 // 프레임 12 부터 x 240 에 누움(중심 x 350)
+                if (i >= 30) b.x += 40 * std::min(i - 29, 6);        // 프레임 35 부터 x 480 (중심 x 590)
+                return std::vector<inference::Detection>{det(b.x, b.y, b.width, b.height)};
+            });
+            const Event* tr = nullptr;
+            for (const auto& e : r.all) if (e.type == EventType::Transit) tr = &e;
+            CHECK(r.count(EventType::Fall) == 1 && r.count(EventType::Transit, kSettledEnd) == 1 &&
+                      r.frameOf(EventType::Transit, kSettledEnd) >= 30,
+                  "29c: after the suppress time a move while still down is a Transit again (settled %d at frame %d)",
+                  r.count(EventType::Transit, kSettledEnd), r.frameOf(EventType::Transit, kSettledEnd));
+            CHECK(tr && std::fabs(std::get<graph::TransitData>(tr->payload).from.x - 350.0f) < 45.0f &&
+                      std::fabs(std::get<graph::TransitData>(tr->payload).from.y - 315.0f) < 5.0f,
+                  "29c: the suppressed settle consumed the origin -> next Transit starts where the person lay "
+                  "(from %.0f,%.0f want ~350,315)",
+                  tr ? std::get<graph::TransitData>(tr->payload).from.x : -1.0f,
+                  tr ? std::get<graph::TransitData>(tr->payload).from.y : -1.0f);
+        }
+        {   // d) 넘어져 제자리(프레임 7–11) → 프레임 12 에 일어섬(h/w 2.5) → 40 px 씩 240 px 걸어가 멈춤 → Fall 뒤 약 2 s 에 SETTLED
+            auto p = baseParams();
+            p.tracker.iou_thresh = 0.1f;   // 누운 박스 → 선 박스 전환의 IoU 가 낮다
+            const SeenRun r = runSeen(p, 35, [](int i) {
+                cv::Rect b = fallBox(i, 100, 0, 0);
+                if (i >= 12) b = cv::Rect(100 + 40 * std::min(i - 12, 6), 100, 100, 250);
+                return std::vector<inference::Detection>{det(b.x, b.y, b.width, b.height)};
+            });
+            const int f = r.frameOf(EventType::Transit, kSettledEnd);
+            // 걷기 시작(프레임 13) + 떠남 대기 1 s + settle 0.2 s → 프레임 26 쯤 = Fall 뒤 약 1.9 s (< 5 s)
+            CHECK(r.count(EventType::Fall) == 1 && r.count(EventType::Transit, kSettledEnd) == 1 && f >= 18 && f <= 30,
+                  "29d: standing up ends the suppression before the 5 s (settled %d at frame %d, want 1 in [18, 30])",
+                  r.count(EventType::Transit, kSettledEnd), f);
+        }
+        for (const float sup : {5.0f, 0.0f}) {   // e) x 400 에서 넘어져 누운 채 40 px 씩 왼쪽 변까지(프레임 16, x 0) → 소멸
+            auto p = baseParams();
+            p.fall_transit_suppress_sec = sup;
+            const SeenRun r = runSeen(p, 30, [](int i) {
+                std::vector<inference::Detection> d;
+                if (i <= 16) {
+                    const cv::Rect b = fallBox(i, 400, -40, 9);
+                    d.push_back(det(std::max(0, b.x), b.y, b.width, b.height));
+                }
+                return d;
+            });
+            const int ex = r.count(EventType::Transit, kExitedEnd);
+            CHECK(r.count(EventType::Fall) == 1 && ex == (sup > 0.0f ? 0 : 1),
+                  "29e: suppress %.0f s -> lost at the left edge while down: ExitedFrame %d (want %d)", sup, ex,
+                  sup > 0.0f ? 0 : 1);
+        }
+        {   // f) 넘어진 자리에 그대로 → 누운 자리의 Loitering STARTED 는 억제하지 않는다
+            auto p = baseParams();
+            p.loiter_dwell_sec = 1.0f;
+            const SeenRun r = runSeen(p, 30, [](int i) {
+                const cv::Rect b = fallBox(i, 100, 0, 0);
+                return std::vector<inference::Detection>{det(b.x, b.y, b.width, b.height)};
+            });
+            const int st = r.count(EventType::Loitering, static_cast<int>(graph::LoiterPhase::Started));
+            CHECK(r.count(EventType::Fall) == 1 && st >= 1 && r.count(EventType::Transit) == 0,
+                  "29f: Loitering on the floor is kept (falls %d, started %d, transits %d)", r.count(EventType::Fall), st,
+                  r.count(EventType::Transit));
+        }
+    }
+
 }  // namespace
 
 int main() {
@@ -3954,6 +4086,7 @@ int main() {
     testUnknownScene();
     testExitEdges();
     testMinSeen();
+    testFallTransitSuppress();
 #ifdef USE_GRPC
     testMapper();
     testProfileChangeMapper();

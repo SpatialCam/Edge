@@ -418,6 +418,19 @@ namespace edge::graph {
             // depth_confirmed: 전·후 3D 의 |ΔZ|/Z ≤ 이 값 (같은 거리의 같은 물체).
             // MX450 실측 Z 지터(정지 ±20%, 이동 시 더 큼)를 감안해 0.5 로 완화.
             float fall_z_consistency = 0.5f;
+            // Fall 직후 Transit 억제 (GRAPH_FALL_TRANSIT_SUPPRESS_SEC, 사용자 결정 12-04). 넘어진 트랙은 다시 일어설 때까지
+            // (FallState::fired 해제 = h/w ≥ fall_aspect_standing) 또는 Fall 판정 뒤 이 시간이 지날 때까지 — 먼저 오는 쪽 —
+            // Transit Settled·ExitedFrame 을 내지 않는다. 0 = 끔(기존 동작).
+            // 이유: 넘어지며 몸이 옮겨 간 자리(박스 중심이 반경 밖)에 1 s 누워 있으면 "이동해 멈춤"이 따라 나갔다
+            // (12/3 재생 Fall 7건 중 4건에 SETTLED, 판정 차 1.5–3.3 s). 누운 박스는 가로로 길어 좌·우 변에 닿기도 쉽다.
+            //  - 억제된 판정도 출발점 A 는 소비한다(Settled 는 checkSettle 이 이미 지움) → 다음 Transit 은 누운 자리에서 시작.
+            //  - 기준 시각: Settled = 판정 프레임, ExitedFrame = 마지막 관측(둘 다 Fall 판정 프레임과의 차).
+            //  - 같은 트랙 id 에만 묶인다. 넘어진 뒤 잠깐 놓쳤다 다시 잡혀도 tracker 가 id 를 유지하면(미관측 <
+            //    max_missed_sec, IoU 매칭) Fall 상태가 그대로라 억제가 이어진다. id 가 바뀌면(새 트랙) Fall 과 연결되지 않는다:
+            //    새 트랙은 입장 구간부터 시작하므로 누운 채 그대로면 Transit 이 없고(출발점 = 그 자리), 누운 채 Transit
+            //    거리 이상 움직였다 멈추면 Transit 이 나간다(min_seen_sec 의 관측 1.5 s 조건은 적용됨).
+            //  - Loitering(누운 자리의 STARTED/ENDED)은 억제하지 않는다: 넘어진 뒤 움직이지 않는다는 정보다.
+            float fall_transit_suppress_sec = 5.0f;
 
             // ---- 장면 동반 대상 (Event.present) ----
             // 대상 클래스 = event_classes 재사용(가구 제외, 빈 집합 = 전체). 관측된(missed=0) 트랙만.
@@ -527,6 +540,7 @@ namespace edge::graph {
             long long far_2d_leaves = 0;       // F1 반대: 정착 구간이 2D 로 멀리 가서(연속 2 관측) 떠남 대기 없이 끝난 수
             long long far_2d_single = 0;       // 정착 구간의 첫 먼 프레임(아직 1 관측) — 이 규칙으로는 끝내지 않은 수
             long long transit_2d_rejected = 0; // F1: 3D 거리는 넘었지만 2D 거리 미달로 Transit 아님
+            long long transit_after_fall = 0;  // Fall 직후(일어서기 전, fall_transit_suppress_sec 안)라 내지 않은 Transit
         };
         const SettleStats& settleStats() const { return settle_stats_; }
 
@@ -654,6 +668,7 @@ namespace edge::graph {
         struct FallState {
             std::deque<FallSample> hist;          // window 내 관측 이력
             bool fired = false;                   // 일어설 때까지(aspect 회복) 재발생 금지
+            std::uint64_t fired_ns = 0;           // 그 Fall 의 판정 프레임 시각 (fired 일 때만 의미 — Transit 억제 기준)
         };
 
         // 트랙별 이벤트 상태. tracker 의 트랙 생애와 동기화(소멸 시 제거).
@@ -772,6 +787,9 @@ namespace edge::graph {
         float fall_aspect_standing_;
         float fall_aspect_fallen_;
         std::uint64_t fall_window_ns_;
+        std::uint64_t fall_transit_suppress_ns_;   // 0 = 끔
+        // 이 트랙이 at_ns 에 "넘어진 직후"인가: 아직 일어서지 않았고(fired) Fall 판정 뒤 억제 시간 안.
+        bool fallSuppressesTransit(const FallState& fs, std::uint64_t at_ns) const;
         std::uint64_t lead_loiter_ns_, lead_fall_ns_, lead_transit_ns_;
         static std::uint64_t backFrom(std::uint64_t ts_ns, std::uint64_t back_ns) { return ts_ns > back_ns ? ts_ns - back_ns : 0; }
         float fall_descent_min_;

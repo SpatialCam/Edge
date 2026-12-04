@@ -352,6 +352,7 @@ int main() {
         overridden += override_if_set(graph_params.lead_transit_sec,     g.lead_transit_sec);
         overridden += override_if_set(graph_params.fall_descent_min,     g.fall_descent_min);
         overridden += override_if_set(graph_params.fall_z_consistency,   g.fall_z_consistency);
+        overridden += override_if_set(graph_params.fall_transit_suppress_sec, g.fall_transit_suppress_sec);
         overridden += override_if_set(graph_params.scene_max_objects,    g.scene_max_objects);
         overridden += override_if_set(graph_params.scene_min_hits,       g.scene_min_hits);
         overridden += override_if_set(graph_params.min_seen_sec,         g.min_seen_sec);
@@ -402,10 +403,11 @@ int main() {
                  graph_params.exit_margin_px, graph_params.exit_edges_lr ? "lr" : "all", graph_params.radius_box_k,
                  graph_params.radius_max_ratio,
                  graph_params.radius_box_f1_only ? "f1" : "all");
-    spdlog::info("graph fall: standing>={}, fallen<={}, window={}s, descent>={}, z_cons<={}",
+    spdlog::info("graph fall: standing>={}, fallen<={}, window={}s, descent>={}, z_cons<={}, no Transit for {}s after "
+                 "a Fall (until up again; 0 = off)",
                  graph_params.fall_aspect_standing, graph_params.fall_aspect_fallen,
                  graph_params.fall_window_sec, graph_params.fall_descent_min,
-                 graph_params.fall_z_consistency);
+                 graph_params.fall_z_consistency, graph_params.fall_transit_suppress_sec);
     const float stamp_back_loiter = graph_params.loiter_dwell_sec + graph_params.lead_loiter_sec;
     const float stamp_back_fall = graph_params.fall_window_sec + graph_params.lead_fall_sec;
     spdlog::info("event time: Loitering STARTED = judged - {:.1f}s, Fall = judged - {:.1f}s, Transit = judged/last seen - "
@@ -1407,9 +1409,10 @@ int main() {
         const auto& ss = stgraph.settleStats();
         spdlog::info("graph settle summary: episodes merged={} ended(elsewhere={} expired={} lost={}) "
                      "z-only moves ignored={} far 2D moves={} far 2D leaves={} (single far frames ignored={}) "
-                     "transits rejected by 2D={}",
+                     "transits rejected by 2D={} suppressed after a Fall={}",
                      ss.merged, ss.ended_elsewhere, ss.ended_expired, ss.ended_lost, ss.z_only_moves,
-                     ss.far_2d_moves, ss.far_2d_leaves, ss.far_2d_single, ss.transit_2d_rejected);
+                     ss.far_2d_moves, ss.far_2d_leaves, ss.far_2d_single, ss.transit_2d_rejected,
+                     ss.transit_after_fall);
         const auto& ps = stgraph.placeStats();
         spdlog::info("graph place summary: judged={} pairs={} (on={} in_front={} behind={} screen={}) "
                      "judge time mean={:.1f}us max={:.1f}us",

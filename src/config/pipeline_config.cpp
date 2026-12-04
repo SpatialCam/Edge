@@ -390,6 +390,8 @@ PipelineConfig PipelineConfig::from_env() {
     g.lead_transit_sec     = get_env_opt_float("EVENT_LEAD_TRANSIT_SEC",     0.0f, 3.0f);
     g.fall_descent_min     = get_env_opt_float("GRAPH_FALL_DESCENT_MIN",     0.0f, 1.0f);
     g.fall_z_consistency   = get_env_opt_float("GRAPH_FALL_Z_CONSISTENCY",   0.0f, 10.0f);
+    // Fall 뒤 이 시간 안(그리고 일어서기 전)에는 그 트랙의 Transit 을 내지 않는다. 0 = 끔. 범위 밖은 warn 후 기본값.
+    g.fall_transit_suppress_sec = get_env_opt_float("GRAPH_FALL_TRANSIT_SUPPRESS_SEC", 0.0f, 60.0f);
     g.scene_max_objects    = get_env_opt_int  ("GRAPH_SCENE_MAX_OBJECTS",    0, 256);
     g.scene_min_hits       = get_env_opt_int  ("GRAPH_SCENE_MIN_HITS",       1, 1000);
     // 잠깐 보인 트랙 제외(동반·Loitering/Transit 주체): 관측 누적 시간 ≥ 값 또는 정체성 해석. 0 = 끔. 범위 밖은 warn 후 기본값.

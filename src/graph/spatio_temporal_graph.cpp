@@ -164,6 +164,7 @@ namespace edge::graph {
           fall_aspect_standing_(params.fall_aspect_standing),
           fall_aspect_fallen_(params.fall_aspect_fallen),
           fall_window_ns_(toNs(params.fall_window_sec)),
+          fall_transit_suppress_ns_(toNs(std::max(0.0f, params.fall_transit_suppress_sec))),
           lead_loiter_ns_(toNs(params.lead_loiter_sec)),
           lead_fall_ns_(toNs(params.lead_fall_sec)),
           lead_transit_ns_(toNs(params.lead_transit_sec)),
@@ -859,6 +860,10 @@ namespace edge::graph {
         return event_classes_.empty() || event_classes_.count(class_id) > 0;
     }
 
+    bool SpatioTemporalGraph::fallSuppressesTransit(const FallState& fs, std::uint64_t at_ns) const {
+        return fall_transit_suppress_ns_ > 0 && fs.fired && elapsed(at_ns, fs.fired_ns) < fall_transit_suppress_ns_;
+    }
+
     bool SpatioTemporalGraph::qualifiedTrack(const Track& t) const {
         return min_seen_ns_ == 0 || t.seen_ns >= min_seen_ns_ || !t.profile_id.empty();
     }
@@ -971,6 +976,14 @@ namespace edge::graph {
             }
             if (want_settle) {
                 SettleResult r = checkSettle(trk, ss, ts_ns, s3);
+                // Fall 직후(아직 누워 있음)의 Settled 는 넘어지며 옮겨 간 자리에 멈춘 것 → 내지 않는다.
+                // 출발점 A 는 checkSettle 이 이미 소비했다(다음 Transit 은 이 자리에서 시작).
+                if (r.transit && fallSuppressesTransit(st.fall, ts_ns)) {
+                    spdlog::debug("graph: trk={} Transit Settled suppressed: {:.1f}s after its Fall, not up yet", id,
+                                  elapsed(ts_ns, st.fall.fired_ns) / 1e9);
+                    ++settle_stats_.transit_after_fall;
+                    r.transit.reset();
+                }
                 if (r.transit && !chosen) chosen = std::move(r.transit);
                 if (r.loitering && !chosen) chosen = std::move(r.loitering);
                 loiter_end = std::move(r.loiter_end);
@@ -1058,8 +1071,16 @@ namespace edge::graph {
                     }
                 }
                 if (auto e = checkExit(it->first, it->second.settle)) {
-                    e->present = companions(it->second.settle.last_scene, it->first);
-                    out.push_back(std::move(*e));
+                    // Fall 직후 누운 채 사라진 트랙(가로로 긴 박스가 좌·우 변에 닿음)은 "나갔다"가 아니다. 기준 = 마지막 관측.
+                    if (fallSuppressesTransit(it->second.fall, it->second.settle.last_seen_ns)) {
+                        spdlog::debug("graph: trk={} Transit ExitedFrame suppressed: lost {:.1f}s after its Fall, not up yet",
+                                      it->first,
+                                      elapsed(it->second.settle.last_seen_ns, it->second.fall.fired_ns) / 1e9);
+                        ++settle_stats_.transit_after_fall;
+                    } else {
+                        e->present = companions(it->second.settle.last_scene, it->first);
+                        out.push_back(std::move(*e));
+                    }
                 }
                 it = state_.erase(it);
             }
@@ -1485,6 +1506,7 @@ namespace edge::graph {
                 ev = Event::fall(trk.track_id, trk.class_id, trk.box, backFrom(ts_ns, fall_window_ns_ + lead_fall_ns_), d);
                 ev->judged_ns = ts_ns;
                 fs.fired = true;
+                fs.fired_ns = ts_ns;
                 break;
             }
         }
