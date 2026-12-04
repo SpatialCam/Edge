@@ -492,6 +492,10 @@ PipelineConfig PipelineConfig::from_env() {
     ct.pre_sec           = get_env_opt_float("CLIP_PRE_SEC",            0.0f, 30.0f);
     ct.post_sec          = get_env_opt_float("CLIP_POST_SEC",           0.0f, 30.0f);
     ct.pre_loiter_sec    = get_env_opt_float("CLIP_PRE_LOITER_SEC",     0.0f, 30.0f);
+    // 종류별 POST. 범위는 CLIP_POST_SEC 와 같다(0–30 s, 명백한 오입력 차단용 — 밖이면 warn 후 기본값).
+    // 클립은 5 s 예산의 대상이 아니다(그 예산은 메타데이터 전송에만) — 클립 길이는 PRE + 발생~판정 + POST 로 정해지고,
+    // 링 window 는 main 이 가장 긴 PRE·POST 로 잡는다(clip_window.hpp).
+    ct.post_fall_sec     = get_env_opt_float("CLIP_POST_FALL_SEC",      0.0f, 30.0f);
     if (const auto mg = get_env_opt_int("CLIP_MERGE", 0, 1)) ct.merge = (*mg == 1);
     ct.merge_tol_ms      = get_env_opt_int  ("CLIP_MERGE_TOL_MS",       0, 3000);
     ct.spool_max_gb      = get_env_opt_float("CLIP_SPOOL_MAX_GB",       0.01f, 10000.0f);

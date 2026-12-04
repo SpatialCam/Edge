@@ -20,10 +20,15 @@
 //   m) 리뷰 후속(N3–N6·N8): 대표가 바뀐 뒤 wall 환산이 새 대표 기준으로 일관, 연장된 세션은 첫 끝 + 2 × tol 안에 마감,
 //      대기 중 flush·tick·재시작 마감은 끝 뒤 패킷을 잘라냄, 링이 짧아 앞을 못 덧붙이면 truncated, 같은 id 재요청은
 //      extra·merged 로 세지 않음(상한이 찬 세션이어도 새 세션을 열지 않음), 대표가 바뀐 뒤 세 번째 요청(비교 기준 = 첫 요청의 판정)
+//   n) 요청별 POST(ClipRequest.post_ns — Fall 5 s, CLIP_POST_FALL_SEC): 그 요청만 끝이 늦고 없으면 Params.post_ns, 병합되면
+//      세션 끝 = 가장 늦은 (판정 + 자기 POST), 병합 대기는 그 끝 + tol 까지(그 사이 늦게 온 요청이 붙음), 이미 지난 요청은
+//      자기 끝에서 잘라 바로 마감. 종류별 창(clipWindowFor)과 링 window(clipRingWindowSec: 가장 긴 PRE·POST 기준)
 #include "clip/clip_recorder.hpp"
+#include "clip/clip_window.hpp"
 
 #include <spdlog/spdlog.h>
 
+#include <cmath>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -651,6 +656,112 @@ int main() {
               f_start);
         CHECK(r.done.size() == 2, "i: %zu clips (want 2, merge off)", r.done.size());
         CHECK(!clip::ClipRequest{}.pre_ns, "i: ClipRequest.pre_ns defaults to none (= Params.pre_ns)");
+    }
+    std::printf("[n] per-request POST (Fall 5 s) vs Params.post_ns 2 s\n");
+    {
+        auto find = [](const std::vector<clip::RawClip>& v, const std::string& id) -> const clip::RawClip* {
+            for (const auto& c : v) if (c.req.event_id == id) return &c;
+            return nullptr;
+        };
+        auto fallReq = [](const std::string& id, double ev_s, double judged_s, int trk) {
+            clip::ClipRequest r = req(id, ev_s, judged_s);
+            r.post_ns = 5 * kSec;
+            r.priority = 3;
+            r.keyframe_jpeg = "jpegFall";
+            r.track_id = trk;
+            return r;
+        };
+        CHECK(!clip::ClipRequest{}.post_ns, "n: ClipRequest.post_ns defaults to none (= Params.post_ns)");
+        {   // n1 병합 끔: Fall(판정 19.0, POST 5) 끝 24.0, 다른 요청(판정 19.0) 끝 21.0
+            Rig r(params(false));
+            r.feedUntil(19 * kSec);
+            r.rec.request(fallReq("fall", 17.0, 19.0, 1));
+            r.rec.request(req("other", 17.5, 19.0));
+            r.feedUntil(30 * kSec);
+            const auto* f = find(r.done, "fall");
+            const auto* o = find(r.done, "other");
+            CHECK(r.done.size() == 2 && f && o && endSec(*f) >= 24.0 - 0.04 && endSec(*f) <= 24.0 + 0.07 &&
+                      endSec(*o) >= 21.0 - 0.04 && endSec(*o) <= 21.0 + 0.07 && !f->truncated,
+                  "n1 merge off: Fall ends %.2f s (24.0 = judged + 5), other ends %.2f s (21.0 = judged + 2)",
+                  f ? endSec(*f) : -1.0, o ? endSec(*o) : -1.0);
+            CHECK(f && f->start_ns() / 1e9 <= 9.0 + 1e-6 && f->start_ns() / 1e9 >= 8.0 - 1e-6,
+                  "n1: Fall keeps PRE 8 s, starts %.2f s (want [8.0, 9.0])", f ? f->start_ns() / 1e9 : -1.0);
+        }
+        {   // n2 병합 켬: Fall(판정 19.0 → 끝 24.0) + 같은 트랙 SETTLED(판정 21.0 → 끝 23.0) → 1 클립, 끝 = 24.0(Fall 쪽이 늦다),
+            //    세션은 24.0 + tol 2.5 = 26.5 까지 열려 있다
+            Rig r(params(true));
+            r.feedUntil(19 * kSec);
+            r.rec.request(fallReq("fall", 17.0, 19.0, 1));
+            r.feedUntil(21 * kSec);
+            auto st = req("settled", 19.5, 21.0);
+            st.priority = 1;
+            st.keyframe_jpeg = "jpegSettled";
+            st.track_id = 1;
+            r.rec.request(st);
+            r.feedUntil(26.4 * kSec);
+            const bool open_at_264 = r.done.empty() && r.rec.stats().open == 1;
+            r.feedUntil(32 * kSec);
+            const auto* c = find(r.done, "fall");
+            CHECK(open_at_264 && r.done.size() == 1 && c && c->extra_event_ids == std::vector<std::string>{"settled"} &&
+                      endSec(*c) >= 24.0 - 0.04 && endSec(*c) <= 24.0 + 0.07 && !c->truncated,
+                  "n2 merge on: Fall + SETTLED -> %zu clip, held until end + tol (open at 26.4 s: %d), ends %.2f s (24.0)",
+                  r.done.size(), open_at_264, c ? endSec(*c) : -1.0);
+        }
+        {   // n3 병합 켬: SETTLED 가 먼저(판정 19.0 → 끝 21.0), Fall(판정 20.0, POST 5 → 끝 25.0)이 붙음 → 끝이 25.0 으로 늘고 대표 = Fall.
+            //    그 뒤 트랙 소멸 EXITED(판정 21.0, 요청 23.0 = 2 s 늦음)도 같은 세션에 붙는다(끝은 그대로 25.0)
+            Rig r(params(true));
+            r.feedUntil(19 * kSec);
+            auto st = req("settled", 17.5, 19.0);
+            st.priority = 1;
+            st.track_id = 1;
+            r.rec.request(st);
+            r.feedUntil(20 * kSec);
+            r.rec.request(fallReq("fall", 18.0, 20.0, 1));
+            r.feedUntil(23 * kSec);
+            auto ex = req("exited", 19.5, 21.0);
+            ex.priority = 1;
+            ex.track_id = 1;
+            r.rec.request(ex);
+            r.feedUntil(34 * kSec);
+            const auto* c = find(r.done, "fall");
+            CHECK(r.done.size() == 1 && c && c->extra_event_ids == (std::vector<std::string>{"settled", "exited"}) &&
+                      endSec(*c) >= 25.0 - 0.04 && endSec(*c) <= 25.0 + 0.07,
+                  "n3 merge on: a later Fall extends the session to its own end: %zu clip, primary Fall %d, ends %.2f s (25.0)",
+                  r.done.size(), c != nullptr, c ? endSec(*c) : -1.0);
+        }
+        {   // n4 이미 지난 Fall 요청(판정 10.0 → 끝 15.0, 끝 + tol 17.5 < 지금 20.0): 끝에서 잘라 바로 마감
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            r.rec.request(fallReq("fall", 8.0, 10.0, 1));
+            const bool at_once = r.done.size() == 1;
+            CHECK(at_once && endSec(r.done[0]) >= 15.0 - 0.04 && endSec(r.done[0]) <= 15.0 + 0.07 && !r.done[0].truncated,
+                  "n4 already past: closed at once (%d) at its own end %.2f s (15.0 = judged + 5)", at_once,
+                  at_once ? endSec(r.done[0]) : -1.0);
+        }
+        {   // n5 종류별 창과 링 window
+            clip::ClipWindowConfig c;
+            const auto wf = clip::clipWindowFor(c, clip::ClipKind::Fall);
+            const auto ws = clip::clipWindowFor(c, clip::ClipKind::LoiterStarted);
+            const auto wo = clip::clipWindowFor(c, clip::ClipKind::Other);
+            CHECK(c.post_fall_sec == 5.0 && wf.post_ns && *wf.post_ns == 5 * kSec && !wf.pre_ns,
+                  "n5: Fall -> POST 5 s (default), PRE = common");
+            CHECK(ws.pre_ns && *ws.pre_ns == 3 * kSec && !wo.pre_ns && !wo.post_ns,
+                  "n5: Loitering STARTED -> PRE 3 s; other kinds -> common PRE/POST");
+            const clip::ClipRingInputs in;   // 기본 설정: max_missed 2, merge 10, leave 1 → 늦은 여유 14 s
+            const double def = clip::clipRingWindowSec(c, in);
+            clip::ClipWindowConfig old = c;
+            old.post_fall_sec = 2.0;
+            const double before = clip::clipRingWindowSec(old, in);
+            CHECK(std::fabs(def - 28.0) < 1e-9 && std::fabs(before - 25.0) < 1e-9,
+                  "n5: ring window uses the longest POST: %.1f s (want 28 = 8 + 5 + 1 + 14), with Fall POST 2 s %.1f s (25, as before)",
+                  def, before);
+            clip::ClipWindowConfig longer = c;
+            longer.pre_loiter_started_sec = 12.0;
+            longer.post_sec = 7.0;
+            CHECK(std::fabs(clip::clipRingWindowSec(longer, in) - 34.0) < 1e-9,
+                  "n5: longest PRE and POST over all kinds: %.1f s (want 34 = 12 + 7 + 1 + 14)",
+                  clip::clipRingWindowSec(longer, in));
+        }
     }
     std::printf("\nclip_merge_check: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

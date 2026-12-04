@@ -66,7 +66,7 @@ namespace edge::clip {
             const std::uint64_t pre = req.pre_ns ? *req.pre_ns : p_.pre_ns;
             const std::uint64_t target = req.event_ts_ns > pre ? req.event_ts_ns - pre : 0;
             const std::uint64_t judged = std::max(req.event_ts_ns, req.judged_ts_ns);
-            const std::uint64_t until = judged + p_.post_ns;
+            const std::uint64_t until = judged + (req.post_ns ? *req.post_ns : p_.post_ns);
             const std::uint64_t hold = p_.merge ? p_.merge_tol_ns : 0;
             if (p_.merge) {
                 // 같은 id 재요청: 이미 열린 클립(대표든 extra 든)에 있으면 아무것도 하지 않는다. 상한·판정 차·트랙 검사보다

@@ -17,6 +17,7 @@
 #include "identity/in_memory_profile_gallery.hpp"
 #include "clip/clip_packager.hpp"
 #include "clip/clip_recorder.hpp"
+#include "clip/clip_window.hpp"
 #include "clip/clip_spool.hpp"
 #include "clip/clip_uploader.hpp"
 
@@ -664,12 +665,13 @@ int main() {
     std::unique_ptr<clip::ClipUploader> clip_uploader;
     std::unique_ptr<clip::ClipPackager> clip_packager;
     std::unique_ptr<clip::ClipRecorder> clip_recorder;
-    // Loitering STARTED 클립의 PRE (post-freeze V5). STARTED 시각 = 머물기 시작 − 0.5 s 라 공통 PRE 8 s 면 클립 앞 약 8.5 s 가
-    // 걸어오는 장면, 머무는 장면은 끝 약 5 s 뿐이었다(12/3 촬영본 재생, 사용자 지적 "체류와 이동이 섞임").
-    // 3 s → 클립 = 머물기 약 3.5 s 전 ~ 판정 + POST. 어디서 왔는지는 같은 도착의 Transit SETTLED 클립이 보여 준다.
-    // Fall·Transit·Loitering ENDED 는 공통 PRE 그대로.
-    constexpr float kClipPreLoiterSec = 3.0f;
-    std::uint64_t clip_pre_loiter_ns = 0;
+    // 이벤트 종류별 클립 창(clip_window.hpp). 기본값은 ClipWindowConfig, .env 로 덮는다.
+    //  - Loitering STARTED 의 PRE (post-freeze V5): STARTED 시각 = 머물기 시작 − 0.5 s 라 공통 PRE 8 s 면 클립 앞 약 8.5 s 가
+    //    걸어오는 장면, 머무는 장면은 끝 약 5 s 뿐이었다(12/3 촬영본 재생, 사용자 지적 "체류와 이동이 섞임").
+    //    3 s → 클립 = 머물기 약 3.5 s 전 ~ 판정 + POST. 어디서 왔는지는 같은 도착의 Transit SETTLED 클립이 보여 준다.
+    //  - Fall 의 POST (사용자 결정 12-04): 5 s — 넘어진 뒤 상황까지. PRE 는 공통 8 s.
+    //  - Transit·Loitering ENDED 는 공통 PRE/POST 그대로.
+    clip::ClipWindowConfig clip_windows;
     // 클립 분기가 실제로 떴는가(grabber.start 후 확정). x264enc 없음 → fallback 파이프라인이면 false
     // → 새 클립 요청 안 함(스풀에 남은 이전 클립 업로드는 계속).
     std::atomic<bool> clip_live{false};
@@ -711,37 +713,30 @@ int main() {
             std::move(kp), *clip_spool, *clip_sender, [u = clip_uploader.get()] { u->notify(); });
 
         clip::ClipRecorder::Params rp;
+        clip_windows.pre_sec = ct.pre_sec.value_or(static_cast<float>(rp.pre_ns / 1e9));
+        clip_windows.post_sec = ct.post_sec.value_or(static_cast<float>(rp.post_ns / 1e9));
+        if (ct.pre_loiter_sec) clip_windows.pre_loiter_started_sec = *ct.pre_loiter_sec;
+        if (ct.post_fall_sec) clip_windows.post_fall_sec = *ct.post_fall_sec;
         if (ct.pre_sec)  rp.pre_ns  = secToNs(*ct.pre_sec);
         if (ct.post_sec) rp.post_ns = secToNs(*ct.post_sec);
-        clip_pre_loiter_ns = secToNs(ct.pre_loiter_sec.value_or(kClipPreLoiterSec));
         if (ct.merge) rp.merge = *ct.merge;
         if (ct.merge_tol_ms) rp.merge_tol_ns = static_cast<std::uint64_t>(*ct.merge_tol_ms) * 1'000'000ULL;
-        // 링 window = 클립(PRE + POST) + GOP 1 s + 늦은 이벤트 여유. 트랙 소멸로 닫히는 Loitering ENDED 는
-        // 마지막 관측 시각으로 찍혀 max_missed_sec(+ 다음 graph 갱신 간격) 만큼 늦게 도착한다 → +1 s 여유, 최소 6 s.
-        // F2: 떠남 Ended 는 보류(merge) + 떠남 확정(leave) 뒤에 마지막 반경 내 시각으로 나온다 → 그만큼(+1 s 여유)도 덮는다.
-        // 보류 중 트랙이 사라지면 소멸 판정(max_missed_sec)까지 더 늦을 수 있다 → 그것까지 더한다
-        const double merge_late_sec = graph_params.loiter_merge_sec > 0.0f
-            ? static_cast<double>(graph_params.loiter_merge_sec) + graph_params.loiter_leave_sec +
-                  graph_params.tracker.max_missed_sec + 1.0
-            : 0.0;
-        // onset: Fall·STARTED 는 발생 시각(넘어지기·머물기 시작)이 판정보다 window·dwell 만큼 이르다 → 그만큼 더 거슬러 올라간다
-        // 발생 시각 앞당김: STARTED·Fall·Settled 는 판정보다 dwell/window + lead 만큼, ExitedFrame 은 마지막 관측보다 lead_transit
-        // 만큼(그리고 max_missed_sec 늦게 판정) 이르다 → 그만큼 더 거슬러 올라간다
-        const double onset_late_sec = std::max({static_cast<double>(graph_params.loiter_dwell_sec + graph_params.lead_loiter_sec),
-                                                static_cast<double>(graph_params.fall_window_sec + graph_params.lead_fall_sec),
-                                                static_cast<double>(graph_params.lead_transit_sec)}) + 1.0;
-        const double exit_late_sec = static_cast<double>(graph_params.tracker.max_missed_sec) + graph_params.lead_transit_sec + 1.0;
+        // 링 window = 가장 긴 PRE + 가장 긴 POST(종류별 값 포함) + GOP 1 s + 늦은 이벤트 여유 (clip_window.hpp).
+        clip::ClipRingInputs ri;
+        ri.max_missed_sec = graph_params.tracker.max_missed_sec;
+        ri.loiter_merge_sec = graph_params.loiter_merge_sec;
+        ri.loiter_leave_sec = graph_params.loiter_leave_sec;
+        ri.loiter_back_sec = graph_params.loiter_dwell_sec + graph_params.lead_loiter_sec;
+        ri.fall_back_sec = graph_params.fall_window_sec + graph_params.lead_fall_sec;
+        ri.transit_back_sec = graph_params.lead_transit_sec;
         // 얼굴 사진 대기(F): UnknownDetected 가 클립 대상이면 해석 순간보다 최대 FACE_WAIT_SEC(+ 트랙 소멸 판정) 늦게
         // 수용된다 → 그만큼 더 거슬러 올라간다(안 하면 30 s 대기 뒤 "older than ring window -> no clip", 리뷰 F-1).
         const bool face_clip = !cfg.face_model.empty() && cfg.reid_enabled && clipWanted(cfg.clip_event_types,
                                                                                          graph::EventType::UnknownDetected);
-        const double face_late_sec = face_clip ? static_cast<double>(cfg.face_wait_sec.value_or(30.0f)) +
-                                                     graph_params.tracker.max_missed_sec + 1.0
-                                               : 0.0;
-        const double late_sec = std::max({6.0, static_cast<double>(graph_params.tracker.max_missed_sec) + 1.0,
-                                          merge_late_sec, onset_late_sec, exit_late_sec, face_late_sec});
-        rp.ring.window_ns = std::max(rp.pre_ns, clip_pre_loiter_ns) + rp.post_ns + 1'000'000'000ULL +
-                            secToNs(static_cast<float>(late_sec));
+        ri.face_late_sec = face_clip ? static_cast<double>(cfg.face_wait_sec.value_or(30.0f)) +
+                                           graph_params.tracker.max_missed_sec + 1.0
+                                     : 0.0;
+        rp.ring.window_ns = clip::clipSecToNs(clip::clipRingWindowSec(clip_windows, ri));
         // 바이트 상한 = 설정 비트레이트로 window 를 채우는 양의 2배(키프레임/장면 변화 여유), 최소 16 MiB.
         const double ring_bytes = cfg.clip.bitrate_kbps * 1000.0 / 8.0 * (rp.ring.window_ns / 1e9) * 2.0;
         // 상한 256 MiB: 극단 설정(머무름 병합·트랙 유지 시간을 수백 초로)에서 메모리를 GB 단위로 잡지 않게.
@@ -750,14 +745,14 @@ int main() {
         if (ring_bytes > kRingCapBytes)
             spdlog::warn("clip ring: {:.0f} s window would need {:.0f} MB -> capped at 256 MB (late clips may be "
                          "truncated; check GRAPH_LOITER_MERGE_SEC / TRACKER_MAX_MISSED_SEC / GRAPH_LOITER_DWELL_SEC / "
-                         "EVENT_LEAD_*_SEC)",
+                         "EVENT_LEAD_*_SEC / CLIP_PRE_*_SEC / CLIP_POST_*_SEC)",
                          rp.ring.window_ns / 1e9, ring_bytes / (1024.0 * 1024.0));
         rp.ring.max_bytes = std::max<std::size_t>(16u << 20,
                                                   static_cast<std::size_t>(std::min(ring_bytes, kRingCapBytes)));
-        spdlog::info("clip upload: pre={:.1f}s (loitering started {:.1f}s) post={:.1f}s ring={:.1f}s/{} MB, "
+        spdlog::info("clip upload: pre={:.1f}s (loitering started {:.1f}s) post={:.1f}s (fall {:.1f}s) ring={:.1f}s/{} MB, "
                      "spool max={:.1f} GB min_free={:.1f} GB, merge={}, shutdown grace={:.1f}s",
-                     rp.pre_ns / 1e9, clip_pre_loiter_ns / 1e9, rp.post_ns / 1e9, rp.ring.window_ns / 1e9,
-                     rp.ring.max_bytes >> 20,
+                     rp.pre_ns / 1e9, clip_windows.pre_loiter_started_sec, rp.post_ns / 1e9, clip_windows.post_fall_sec,
+                     rp.ring.window_ns / 1e9, rp.ring.max_bytes >> 20,
                      spool_max / kGiB, spool_free / kGiB,
                      rp.merge ? fmt::format("on (tol {:.1f}s, max +{})", rp.merge_tol_ns / 1e9, rp.merge_max_extra)
                               : std::string("off"),
@@ -800,7 +795,12 @@ int main() {
             req.keyframe_jpeg = transmit::encodeFrameJpeg(ev.keyframe, "clip keyframe");
         const bool loiter_started = ev.type == graph::EventType::Loitering &&
                                     std::get<graph::LoiteringData>(ev.payload).phase == graph::LoiterPhase::Started;
-        if (loiter_started) req.pre_ns = clip_pre_loiter_ns;
+        // 종류별 창: Loitering STARTED 는 PRE 가 짧고, Fall 은 POST 가 길다 (그 밖은 공통값)
+        const clip::ClipWindow win = clip::clipWindowFor(
+            clip_windows, ev.type == graph::EventType::Fall ? clip::ClipKind::Fall
+                              : loiter_started ? clip::ClipKind::LoiterStarted : clip::ClipKind::Other);
+        req.pre_ns = win.pre_ns;
+        req.post_ns = win.post_ns;
         // 병합 때 대표 고르기(keyframe 있는 쪽이 먼저): 넘어짐 > 체류 시작 > 이동 > 그 밖
         req.priority = ev.type == graph::EventType::Fall ? 3 : loiter_started ? 2
                      : ev.type == graph::EventType::Transit ? 1 : 0;

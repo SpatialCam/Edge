@@ -17,13 +17,17 @@ namespace edge::clip {
     struct ClipRequest {
         std::string event_id;
         std::uint64_t event_ts_ns = 0;     // graph::Event.timestamp_ns (steady) — 발생 시각, 클립 시작 = 이것 − PRE
-        std::uint64_t judged_ts_ns = 0;    // 판정 프레임 시각, 클립 끝 = 이것 + POST (0 = event_ts_ns)
+        std::uint64_t judged_ts_ns = 0;    // 판정 프레임 시각, 클립 끝 = 이것 + POST (0 = event_ts_ns). POST = post_ns 또는 Params.post_ns
         std::int64_t event_wall_ms = 0;    // = EventDTO.wall_time_unix_ms (같은 스탬프)
         std::string keyframe_jpeg;         // 이벤트 시점 대표 프레임 (비어도 됨)
         // 이 요청만의 PRE (nullopt = Params.pre_ns). 이벤트 종류별 앞 구간 — 예: Loitering STARTED 는 짧게
         // (CLIP_PRE_LOITER_SEC, post-freeze V5: 8 s 면 클립 앞 약 8.5 s 가 오는 장면이라 체류 클립이 이동으로 보였다).
         // 링 window 는 호출자가 이 값까지 덮게 잡는다(main: max(PRE, 종류별 PRE)).
         std::optional<std::uint64_t> pre_ns;
+        // 이 요청만의 POST (nullopt = Params.post_ns). 예: Fall 은 길게(CLIP_POST_FALL_SEC — 넘어진 뒤 상황까지).
+        // 서버는 바뀌는 것이 없다(클립 길이·시작/끝 시각은 클립마다 헤더로 간다). 링 window 는 호출자가 가장 긴 POST 까지
+        // 덮게 잡는다(clip_window.hpp: clipRingWindowSec). 병합되면 세션의 끝 = 합쳐진 요청들의 (판정 + 자기 POST) 중 가장 늦은 것.
+        std::optional<std::uint64_t> post_ns;
         // 병합(Params.merge) 때 대표 고르기: keyframe 이 있는 쪽 > priority 큰 쪽 > 먼저 연 쪽.
         // main: Fall 3, Loitering STARTED 2, Transit 1, 그 밖 0 (post-freeze V5 D).
         int priority = 0;
@@ -88,7 +92,7 @@ namespace edge::clip {
             // 때문에 같은 도착의 Transit SETTLED(PRE 8 s)와 STARTED 는 창 시작이 5 s 다르다 — 창으로 비교하면 정작 합칠 쌍을
             // 놓친다. 판정 차: SETTLED+STARTED 2.0 s(settle 1 s vs dwell 3 s), 두 사람이 잇달아 나감 1.6–1.7 s(12/3 4번).
             // 합친 창 = 합집합: 시작은 더 이른 쪽(링에서 앞부분을 덧붙임), 끝은 늦은 쪽. 비교 기준은 첫 요청의 판정이라
-            // 연쇄로 몇 건이 붙어도 끝은 첫 요청 끝 + tol 을 넘지 않는다.
+            // 연쇄로 몇 건이 붙어도 끝은 (첫 요청의 판정 + tol + 가장 긴 POST)를 넘지 않는다(POST 는 요청별 — ClipRequest.post_ns).
             // 세션은 끝 + tol 까지 열어 둔다(그 사이 들어온 패킷은 마감 때 끝 뒤로 잘라냄): 늦게 오는 요청(트랙 소멸로
             // 닫히는 Transit EXITED_FRAME 은 마지막 관측 ≈ +2 s 뒤 요청 = 자기 끝 무렵)도 합칠 수 있게. 대가: 병합을 켜면
             // 클립 마감(= 업로드 시작)이 tol 만큼 늦고, 연장되면 최대 2 × tol.
@@ -140,7 +144,7 @@ namespace edge::clip {
     private:
         struct Session {
             RawClip clip;
-            std::uint64_t until_ns = 0;     // 끝 = 판정 + POST. 병합되면 합쳐진 요청 중 가장 늦은 끝
+            std::uint64_t until_ns = 0;     // 끝 = 판정 + POST(요청별). 병합되면 합쳐진 요청 중 가장 늦은 끝
             // 요청한 시작(발생 − PRE). 병합되면 가장 이른 것(합집합 — 더 이른 요청이 오면 링에서 앞을 덧붙임).
             // 실제 시작은 그 이전 키프레임. 병합 비교 기준이 아니다(비교는 judged_ns).
             std::uint64_t target_ns = 0;
