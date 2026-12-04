@@ -85,6 +85,9 @@
 //      h) 출발점이 지금 구간인 채 소멸(떠남 확정 전: 정착 구간 / 입장 구간) → 그 구간의 마지막 반경 내 관측 기준
 //  31) 기본 Params 그대로(settle 1.0, dwell 3.0, min_seen 1.5, far_k 2, Fall 억제 5 s, max_missed 2 s): 들어옴 → 머묾 → 왼쪽으로 나감
 //      → SETTLED, STARTED, ENDED, EXITED_FRAME 각 1 건, 순서와 시각
+//  32) 늦게 내는 Loitering ENDED(트랙 소멸·F2 보류)의 동반 정체성: 스냅샷(마지막 반경 내 관측) 때 미해석이던 동반이 그 뒤
+//      해석되면 내보낼 때 채운다(박스·목록은 스냅샷 그대로, 주체는 그대로 빈 값). 동반 트랙이 소멸했으면 스냅샷 값 그대로.
+//      a) 체류 중 소멸 b) 보류 중 소멸 c) 보류 시간 초과 — b·c 는 동반이 남은 경우 / 해석 뒤 소멸한 대조군
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -4307,6 +4310,127 @@ namespace {
               eEn ? frameIndex(eEn->timestamp_ns) : -1, ms(eEx), jf(eEx));
     }
 
+    // ================= 32: 늦게 내는 Loitering ENDED 의 동반 정체성 =================
+    // 켜기 전에는 임베딩을 내지 않는 추출기 — 동반이 "스냅샷 뒤에" 해석되게 한다.
+    struct GatedExtractor : graph::IReIdExtractor {
+        bool on = false;
+        FakeExtractor inner;
+        std::optional<inference::ReIdEmbedding> extract(const cv::Mat& f, const cv::Rect& box) override {
+            if (!on) return std::nullopt;
+            return inner.extract(f, box);
+        }
+    };
+
+    void testCompanionIdentityRefresh() {
+        std::printf("[32] late Loitering ENDED: a companion resolved after the snapshot gets its identity\n");
+        const cv::Mat frame(kH, kW, CV_8UC3, cv::Scalar(0, 0, 0));
+        // 32a: 체류 중 소멸(6a 와 같은 장면). A 는 L 까지, B 는 계속. Re-ID 는 L 다음 프레임부터 → B 는 스냅샷(L) 때 미해석,
+        //      A 의 ENDED(소멸 판정 = L + 4 근처) 전에 등록 프로필로 해석된다.
+        {
+            auto p = baseParams();
+            p.loiter_dwell_sec = 0.5f;
+            GatedExtractor ex;
+            FakeGallery gal;
+            gal.by_bucket[6] = graph::ProfileMatch{"profile-mom", 0.99f, true};   // B 의 x = 600 + 2i
+            graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
+            std::vector<Event> all;
+            const int L = 9;
+            int a = -1, b = -1;
+            for (int i = 0; i < 16; ++i) {
+                ex.on = i > L;
+                std::vector<inference::Detection> d;
+                if (i <= L) d.push_back(det(100, 100, 100, 250));     // A
+                d.push_back(detB(i));                                  // B
+                for (auto& e : g.update(d, (i + 1) * kStep, frame)) all.push_back(std::move(e));
+                if (i <= L) a = d[0].track_id;
+                b = d[i <= L ? 1 : 0].track_id;
+            }
+            const Event* st = findLoiter(all, a, graph::LoiterPhase::Started);
+            CHECK(st && st->present.size() == 1 && st->present[0].profile_id.empty(),
+                  "32a: B is unresolved while A stays (STARTED companion '%s')",
+                  st && !st->present.empty() ? st->present[0].profile_id.c_str() : "-");
+            const Event* en = findLoiter(all, a, graph::LoiterPhase::Ended);
+            checkBAt(en, b, L, "32a Ended");   // 목록·박스는 스냅샷(L) 그대로
+            CHECK(en && en->present.size() == 1 && en->present[0].profile_id == "profile-mom" &&
+                      en->present[0].profile_known,
+                  "32a: companion identity filled at emit ('%s' known=%d, want profile-mom known)",
+                  en && !en->present.empty() ? en->present[0].profile_id.c_str() : "-",
+                  en && !en->present.empty() ? static_cast<int>(en->present[0].profile_known) : -1);
+            CHECK(en && en->profile_id.empty() && frameIndex(en->timestamp_ns) == L,
+                  "32a: the subject keeps its last in-radius identity (empty), got '%s'",
+                  en ? en->profile_id.c_str() : "-");
+        }
+        // 32b·c: F2 보류(13a 와 같은 장면: 마지막 반경 내 = 프레임 32, 보류는 그 뒤에 열림). Re-ID 는 프레임 33 부터.
+        //   동반 C 는 c_until 까지 보인다 — 끝까지 남으면 ENDED 에 지금 정체성, 해석 뒤 소멸했으면(프레임 40) 스냅샷의 빈 값.
+        //   a_until: A 가 보류 중 소멸(b) / 끝까지 돌아 시간 초과(c).
+        struct Held {
+            const char* name;
+            int a_until, c_until;
+            bool want_filled;
+            int at_lo, at_hi;
+        };
+        const Held cases[] = {
+            {"32b held, subject lost, companion alive", 60, 1000, true, 61, 66},
+            {"32b control: companion track gone", 60, 40, false, 61, 66},
+            {"32c held, expired, companion alive", 1000, 1000, true, 142, 144},
+            {"32c control: companion track gone", 1000, 40, false, 142, 144},
+        };
+        for (const Held& hc : cases) {
+            auto p = baseParams();
+            p.loiter_dwell_sec = 1.0f;
+            p.settle_sec = 0.5f;          // 원을 도는 동안 정착 못 함
+            GatedExtractor ex;
+            FakeGallery gal;              // 비어 있음 → 해석되면 unknown-N + UnknownDetected (해석 시점의 증거)
+            graph::SpatioTemporalGraph g(kW, kH, p, &ex, &gal);
+            std::vector<std::pair<int, Event>> all;
+            int a = -1, c = -1;
+            for (int i = 0; i < 160; ++i) {
+                ex.on = i > 32;
+                std::vector<inference::Detection> d;
+                if (i <= hc.a_until) {
+                    const cv::Rect r = circleBox(i, 30);
+                    d.push_back(det(r.x, r.y, r.width, r.height));
+                }
+                if (i <= hc.c_until) d.push_back(det(50, 550, 100, 150));
+                for (auto& e : g.update(d, (i + 1) * kStep, frame)) all.emplace_back(i, std::move(e));
+                if (i <= hc.a_until) a = d[0].track_id;
+                if (i <= hc.c_until) c = d.back().track_id;
+            }
+            int at = -1, c_resolved_at = -1;
+            const Event* en = nullptr;
+            std::string c_pid;
+            for (const auto& [i, e] : all) {
+                if (e.type == EventType::Loitering && e.track_id == a && !en &&
+                    std::get<graph::LoiteringData>(e.payload).phase == graph::LoiterPhase::Ended) {
+                    en = &e;
+                    at = i;
+                }
+                if (e.type == EventType::UnknownDetected && e.track_id == c && c_resolved_at < 0) {
+                    c_resolved_at = i;
+                    c_pid = e.profile_id;
+                }
+            }
+            CHECK(en && at >= hc.at_lo && at <= hc.at_hi && frameIndex(en->timestamp_ns) == 32,
+                  "%s: ENDED emitted at frame %d (want %d..%d), stamped at the last in-radius frame", hc.name, at,
+                  hc.at_lo, hc.at_hi);
+            CHECK(c_resolved_at > 32 && c_resolved_at < at && !c_pid.empty(),
+                  "%s: C resolved after the snapshot and before the ENDED (frame %d)", hc.name, c_resolved_at);
+            if (!en) continue;
+            CHECK(ids(en->present) == std::vector<int>{c} && en->present[0].box == cv::Rect(50, 550, 100, 150),
+                  "%s: present is still the snapshot list %s (want [%d])", hc.name, str(ids(en->present)).c_str(), c);
+            if (en->present.size() != 1) continue;
+            const auto& o = en->present[0];
+            if (hc.want_filled)
+                CHECK(o.profile_id == c_pid && !o.profile_known, "%s: companion identity filled ('%s', want '%s')",
+                      hc.name, o.profile_id.c_str(), c_pid.c_str());
+            else
+                CHECK(o.profile_id.empty() && !o.profile_known,
+                      "%s: companion keeps the snapshot identity (empty), got '%s'", hc.name, o.profile_id.c_str());
+            CHECK(en->profile_id.empty(), "%s: the subject keeps its last in-radius identity (empty), got '%s'", hc.name,
+                  en->profile_id.c_str());
+        }
+    }
+
 }  // namespace
 
 int main() {
@@ -4342,6 +4466,7 @@ int main() {
     testFallTransitSuppress();
     testTransitDepartureTime();
     testDefaultParamsScenario();
+    testCompanionIdentityRefresh();
 #ifdef USE_GRPC
     testMapper();
     testProfileChangeMapper();

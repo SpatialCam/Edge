@@ -364,6 +364,7 @@ namespace edge::graph {
             SettleState& ss = kv.second.settle;
             // F2 보류 Ended: 떠남은 실제로 확정됐던 것 → observation_cut 아님. 재정착을 더 기다릴 수 없어 지금 낸다.
             if (ss.pending) {
+                refreshCompanionIdentity(ss.pending->ended.present);
                 out.push_back(std::move(ss.pending->ended));
                 ss.pending.reset();
                 ++settle_stats_.ended_lost;
@@ -918,6 +919,20 @@ namespace edge::graph {
         return out;
     }
 
+    void SpatioTemporalGraph::refreshCompanionIdentity(std::vector<SceneObject>& present) const {
+        const auto& tracks = tracker_.tracks();
+        for (auto& o : present) {
+            // 스냅샷의 클래스가 Re-ID 비대상이면 그대로 (사람 프로필을 개 박스에 붙이지 않는다 — exportedIdentity 와 같은 규칙)
+            if (reid_policy_.classes.count(o.class_id) == 0) continue;
+            const auto it = tracks.find(o.track_id);
+            if (it == tracks.end()) continue;                     // 트랙 소멸 → 스냅샷 값 유지
+            ExportedIdentity now = exportedIdentity(it->second);
+            if (now.profile_id.empty()) continue;                 // 아직 미해석(또는 지금 비대상 클래스) → 스냅샷 값 유지
+            o.profile_id = std::move(now.profile_id);
+            o.profile_known = now.known;
+        }
+    }
+
     void SpatioTemporalGraph::checkAnomalies(std::uint64_t ts_ns,
                                              std::vector<Event>& out) {
         const auto& tracks = tracker_.tracks();
@@ -931,6 +946,7 @@ namespace edge::graph {
             for (auto& kv : state_) {
                 auto& pend = kv.second.settle.pending;
                 if (pend && elapsed(ts_ns, pend->opened_ns) >= loiter_merge_ns_) {
+                    refreshCompanionIdentity(pend->ended.present);
                     expired.push_back(std::move(pend->ended));
                     pend.reset();
                     ++settle_stats_.ended_expired;
@@ -1007,7 +1023,10 @@ namespace edge::graph {
             // 내보내는 정체성: 동반(SceneObject)과 같은 규칙 — 이번 프레임 클래스가 Re-ID 대상일 때만
             const ExportedIdentity ident = exportedIdentity(trk);
             // Ended 를 먼저: 같은 프레임 이벤트가 있으면 "체류 종료 → 다음 일" 순서가 시간과 맞다.
-            if (flushed_end) out.push_back(std::move(*flushed_end));
+            if (flushed_end) {
+                refreshCompanionIdentity(flushed_end->present);
+                out.push_back(std::move(*flushed_end));
+            }
             if (loiter_end) {
                 loiter_end->profile_id = ident.profile_id;
                 loiter_end->profile_known = ident.known;
@@ -1058,6 +1077,7 @@ namespace edge::graph {
                 SettleState& ss = it->second.settle;
                 // F2 보류 Ended 먼저 (더 이른 일). 트랙이 사라져 같은 트랙 재정착은 더 없다.
                 if (ss.pending) {
+                    refreshCompanionIdentity(ss.pending->ended.present);
                     out.push_back(std::move(ss.pending->ended));
                     ss.pending.reset();
                     ++settle_stats_.ended_lost;
@@ -1074,6 +1094,8 @@ namespace edge::graph {
                         e->profile_known = have_inside ? ss.inside_profile_known : ss.profile_known;
                         if (have_inside && ss.inside_class_id >= 0) e->class_id = ss.inside_class_id;
                         e->present = companions(have_inside ? ss.inside_scene : ss.last_scene, it->first);
+                        // 동반의 정체성만 지금 값으로 (박스·클래스·목록은 스냅샷 그대로). 주체는 위의 그 시점 값 유지.
+                        refreshCompanionIdentity(e->present);
                         out.push_back(std::move(*e));
                     }
                 }

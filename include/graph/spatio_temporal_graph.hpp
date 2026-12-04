@@ -762,6 +762,13 @@ namespace edge::graph {
         ScenePtr snapshotScene() const;
         // scene 에서 exclude_track_id 를 빼고 scene_max_objects 까지. scene 이 null 이면 빈 벡터.
         std::vector<SceneObject> companions(const ScenePtr& scene, int exclude_track_id) const;
+        // 늦게 내는 Loitering ENDED(트랙 소멸·F2 보류)의 동반은 지난 장면(마지막 반경 내 관측)의 스냅샷이다. 내보낼 때 그 동반의
+        // 정체성만 같은 track_id 의 지금 값으로 채운다: 스냅샷 때 미해석이던 동반이 그 직후 Re-ID 해석되어도 익명으로 나가던 것
+        // (재생 실측: 스냅샷 0.4 s 뒤 등록 프로필로 해석된 동반이 2 s 뒤 ENDED 에 빈 값). 같은 트랙 = 같은 사람이라 늦게 안
+        // 이름을 붙여도 틀리지 않는다. 박스·클래스·목록(누가 실리는가)·순서는 스냅샷 그대로.
+        // 그대로 두는 경우: 트랙이 이미 소멸, 지금도 미해석, 스냅샷 또는 지금의 클래스가 Re-ID 비대상.
+        // 주체의 정체성은 건드리지 않는다(마지막 반경 내 관측 시점 값 — inside_profile_id).
+        void refreshCompanionIdentity(std::vector<SceneObject>& present) const;
 
         ObjectTracker tracker_;
         int frame_width_;
