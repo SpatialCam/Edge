@@ -14,6 +14,8 @@
 //      나감(EXITED, 소멸 2 s 뒤 요청) → 1 클립, 판정 차 2.6 s → 따로, 혼자인 클립의 마감은 끝 + tol(내용은 끝까지), 기본 tol 2.5 s
 //   k) S1: 병합 대기 중 flush·입력 재시작·stall(tick) 마감 — 패킷이 끝까지 있으면 truncated 아님(끝 뒤는 잘라냄),
 //      끝 전에 닫히면 truncated, 병합 끔에서 끝 전 flush 도 truncated(그대로)
+//   l) S3(ClipRequest.track_id): 다른 트랙 + 둘 다 keyframe → 따로(각자 자기 keyframe), 다른 트랙 + 한쪽만 keyframe → 1 클립
+//      (있는 쪽이 대표, 누가 먼저 왔든), 같은 트랙·트랙 모름 → 예전 규칙 그대로, 막힌 세션을 건너뛰고 같은 트랙 세션에 합침
 #include "clip/clip_recorder.hpp"
 
 #include <spdlog/spdlog.h>
@@ -184,11 +186,13 @@ int main() {
     std::printf("[j] D: judged-time merge, union window, hold until end + tol (tol 2.5 s, C on)\n");
     {
         CHECK(clip::ClipRecorder::Params{}.merge_tol_ns == 2500 * kSec / 1000, "j: default merge tol 2.5 s");
-        auto mk = [](const std::string& id, double ev, double judged, double pre, int prio, bool kf) {
+        // trk: 주체 트랙(S3). 기본 -1(모름) = 트랙을 보지 않는 예전 규칙
+        auto mk = [](const std::string& id, double ev, double judged, double pre, int prio, bool kf, int trk = -1) {
             auto r = req(id, ev, judged);
             if (pre > 0) r.pre_ns = static_cast<std::uint64_t>(pre * kSec);
             r.priority = prio;
             if (kf) r.keyframe_jpeg = "jpeg";
+            r.track_id = trk;
             return r;
         };
         auto find = [](const std::vector<clip::RawClip>& v, const std::string& id) -> const clip::RawClip* {
@@ -198,9 +202,9 @@ int main() {
         {   // 같은 도착: 구간 시작 17.0 → SETTLED 판정 18.0(발생 16.5, PRE 8), STARTED 판정 20.0(발생 16.5, PRE 3)
             Rig r(params(true));
             r.feedUntil(18 * kSec);
-            r.rec.request(mk("settled", 16.5, 18.0, 0, 1, true));
+            r.rec.request(mk("settled", 16.5, 18.0, 0, 1, true, 5));   // 같은 사람(트랙 5): 둘 다 keyframe 이어도 합침
             r.feedUntil(20 * kSec);   // SETTLED 의 끝(20.0) — 예전 규칙이면 여기서 마감
-            r.rec.request(mk("started", 16.5, 20.0, 3.0, 2, true));
+            r.rec.request(mk("started", 16.5, 20.0, 3.0, 2, true, 5));
             r.feedUntil(30 * kSec);
             const auto* c = find(r.done, "started");
             CHECK(r.done.size() == 1 && c && c->extra_event_ids == std::vector<std::string>{"settled"},
@@ -225,11 +229,13 @@ int main() {
                   r.done.size(), c != nullptr, c ? c->start_ns() / 1e9 : -1.0, c ? endSec(*c) : -1.0);
         }
         {   // 두 사람이 잇달아 나감(12/3 4번 50 s): 마지막 관측 51.1 / 52.8 s, EXITED 는 발생 = 관측 − 1.5, 소멸(관측 + 2 s)에 요청
+            // 트랙은 다르지만(4, 7) 트랙 소멸로 닫힌 EXITED 는 keyframe 이 없다(판정 프레임이 지금 프레임이 아님,
+            // attachEventFrames) → S3 에서도 한 클립. keyframe 에 기대지 않는 시험이라 트랙만 명시했다.
             Rig r(params(true));
             r.feedUntil(53.1 * kSec);
-            r.rec.request(mk("exitA", 49.6, 51.1, 0, 1, false));   // 끝 53.1 = 지금 → 예전엔 바로 마감
+            r.rec.request(mk("exitA", 49.6, 51.1, 0, 1, false, 4));   // 끝 53.1 = 지금 → 예전엔 바로 마감
             r.feedUntil(54.8 * kSec);
-            r.rec.request(mk("exitB", 51.3, 52.8, 0, 1, false));   // 판정 차 1.7 s
+            r.rec.request(mk("exitB", 51.3, 52.8, 0, 1, false, 7));   // 판정 차 1.7 s
             r.feedUntil(62 * kSec);
             const auto* c = find(r.done, "exitA");
             CHECK(r.done.size() == 1 && c && c->extra_event_ids == std::vector<std::string>{"exitB"} &&
@@ -260,12 +266,109 @@ int main() {
         {   // 대표: keyframe 없는 EXITED 가 먼저 열어도 keyframe 있는 쪽이 대표
             Rig r(params(true));
             r.feedUntil(20 * kSec);
-            r.rec.request(mk("exit", 17.5, 19.0, 0, 1, false));
-            r.rec.request(mk("settled", 17.5, 19.5, 0, 1, true));
+            r.rec.request(mk("exit", 17.5, 19.0, 0, 1, false, 4));     // 다른 트랙이어도 사진은 한쪽뿐 → 합침
+            r.rec.request(mk("settled", 17.5, 19.5, 0, 1, true, 7));
             r.feedUntil(30 * kSec);
             CHECK(r.done.size() == 1 && r.done[0].req.event_id == "settled" &&
                       r.done[0].extra_event_ids == std::vector<std::string>{"exit"} && r.done[0].req.keyframe_jpeg == "jpeg",
                   "j6 primary = the request with a keyframe: '%s'", r.done.empty() ? "-" : r.done[0].req.event_id.c_str());
+        }
+    }
+    std::printf("[l] S3: different tracks merge only when one side has no keyframe\n");
+    {
+        auto mk = [](const std::string& id, double judged, int prio, const char* kf, int trk) {
+            auto r = req(id, judged - 1.5, judged);
+            r.priority = prio;
+            r.keyframe_jpeg = kf;
+            r.track_id = trk;
+            return r;
+        };
+        auto find = [](const std::vector<clip::RawClip>& v, const std::string& id) -> const clip::RawClip* {
+            for (const auto& c : v) if (c.req.event_id == id) return &c;
+            return nullptr;
+        };
+        {   // 다른 트랙, 둘 다 keyframe → 따로, 각자 자기 keyframe
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            r.rec.request(mk("a", 19.0, 1, "jpegA", 1));
+            r.rec.request(mk("b", 19.5, 1, "jpegB", 2));
+            r.feedUntil(30 * kSec);
+            const auto* a = find(r.done, "a");
+            const auto* b = find(r.done, "b");
+            CHECK(r.done.size() == 2 && a && b && a->extra_event_ids.empty() && b->extra_event_ids.empty() &&
+                      a->req.keyframe_jpeg == "jpegA" && b->req.keyframe_jpeg == "jpegB" && r.rec.stats().merged == 0,
+                  "l1 different tracks, both keyframes: %zu clips (want 2), each keeps its own keyframe, merged %llu",
+                  r.done.size(), (unsigned long long)r.rec.stats().merged);
+        }
+        {   // 다른 트랙, 붙는 쪽(새 요청)에 keyframe 없음 → 1 클립
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            r.rec.request(mk("a", 19.0, 1, "jpegA", 1));
+            r.rec.request(mk("b", 19.5, 3, "", 2));       // priority 가 높아도 keyframe 이 없으면 대표가 못 됨
+            r.feedUntil(30 * kSec);
+            CHECK(r.done.size() == 1 && r.done[0].req.event_id == "a" && r.done[0].req.keyframe_jpeg == "jpegA" &&
+                      r.done[0].extra_event_ids == std::vector<std::string>{"b"},
+                  "l2 different tracks, joiner without a keyframe: %zu clip (want 1), primary '%s'", r.done.size(),
+                  r.done.empty() ? "-" : r.done[0].req.event_id.c_str());
+        }
+        {   // 다른 트랙, 세션 쪽에 keyframe 없음 → 1 클립, 새 요청이 대표가 되고 세션의 옛 대표가 붙는 쪽
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            r.rec.request(mk("a", 19.0, 1, "", 1));
+            r.rec.request(mk("b", 19.5, 1, "jpegB", 2));
+            r.feedUntil(30 * kSec);
+            CHECK(r.done.size() == 1 && r.done[0].req.event_id == "b" && r.done[0].req.track_id == 2 &&
+                      r.done[0].req.keyframe_jpeg == "jpegB" && r.done[0].extra_event_ids == std::vector<std::string>{"a"},
+                  "l3 different tracks, session without a keyframe: %zu clip (want 1), primary '%s' (want b)",
+                  r.done.size(), r.done.empty() ? "-" : r.done[0].req.event_id.c_str());
+        }
+        {   // 다른 트랙, 둘 다 keyframe 없음 → 1 클립
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            r.rec.request(mk("a", 19.0, 1, "", 1));
+            r.rec.request(mk("b", 19.5, 1, "", 2));
+            r.feedUntil(30 * kSec);
+            CHECK(r.done.size() == 1 && r.done[0].extra_event_ids.size() == 1,
+                  "l4 different tracks, no keyframes: %zu clip (want 1)", r.done.size());
+        }
+        {   // 같은 트랙, 둘 다 keyframe → 예전 그대로 1 클립(대표 = priority)
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            r.rec.request(mk("a", 19.0, 1, "jpegA", 3));
+            r.rec.request(mk("b", 19.5, 2, "jpegB", 3));
+            r.feedUntil(30 * kSec);
+            CHECK(r.done.size() == 1 && r.done[0].req.event_id == "b" && r.done[0].extra_event_ids == std::vector<std::string>{"a"},
+                  "l5 same track, both keyframes: %zu clip (want 1), primary '%s' (want b, priority)", r.done.size(),
+                  r.done.empty() ? "-" : r.done[0].req.event_id.c_str());
+        }
+        {   // 트랙 모름(한쪽·양쪽) → 예전 규칙 그대로 합침
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            r.rec.request(mk("a", 19.0, 1, "jpegA", 1));
+            r.rec.request(mk("b", 19.5, 1, "jpegB", -1));
+            Rig q(params(true));
+            q.feedUntil(20 * kSec);
+            q.rec.request(mk("a", 19.0, 1, "jpegA", -1));
+            q.rec.request(mk("b", 19.5, 1, "jpegB", -1));
+            r.feedUntil(30 * kSec);
+            q.feedUntil(30 * kSec);
+            CHECK(r.done.size() == 1 && q.done.size() == 1 && clip::ClipRequest{}.track_id < 0,
+                  "l6 unknown track (one side / both): %zu / %zu clip (want 1 / 1), default track_id unknown",
+                  r.done.size(), q.done.size());
+        }
+        {   // 막힌 세션은 건너뛰고 같은 트랙 세션에 합친다; keyframe 없는 다른 트랙 요청은 먼저 연 세션에 붙는다
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            r.rec.request(mk("a1", 19.0, 1, "jpegA", 1));
+            r.rec.request(mk("b1", 19.2, 1, "jpegB", 2));   // 따로
+            r.rec.request(mk("b2", 19.4, 2, "jpegB2", 2));  // a1 세션은 막힘 → b1 세션에 합침, 대표 b2(priority)
+            r.rec.request(mk("c", 19.6, 1, "", 3));         // keyframe 없음 → 첫 세션(a1)
+            r.feedUntil(30 * kSec);
+            const auto* a = find(r.done, "a1");
+            const auto* b = find(r.done, "b2");
+            CHECK(r.done.size() == 2 && a && b && a->extra_event_ids == std::vector<std::string>{"c"} &&
+                      b->extra_event_ids == std::vector<std::string>{"b1"} && b->req.keyframe_jpeg == "jpegB2",
+                  "l7 skip the blocked session: %zu clips (want 2: a1+c, b2+b1)", r.done.size());
         }
     }
     std::printf("[k] S1: closing during the merge hold -> truncated only if the packets stop before the end\n");

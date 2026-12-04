@@ -79,6 +79,14 @@ namespace edge::clip {
                         ++st_.merged;   // 같은 id 재요청: 이미 이 클립에 있음
                         return true;
                     }
+                    // S3: 다른 트랙(둘 다 앎)이고 둘 다 keyframe 이 있으면 합치지 않는다 — 합치면 extra 가 되는 쪽의
+                    // 사진(다른 사람)이 버려진다. 한쪽만 있으면 아래에서 있는 쪽이 대표가 된다.
+                    if (req.track_id >= 0 && s.clip.req.track_id >= 0 && req.track_id != s.clip.req.track_id &&
+                        !req.keyframe_jpeg.empty() && !s.clip.req.keyframe_jpeg.empty()) {
+                        spdlog::debug("clip: {} (trk {}) not merged into {} (trk {}): different tracks, both have a keyframe",
+                                      req.event_id, req.track_id, s.clip.req.event_id, s.clip.req.track_id);
+                        continue;
+                    }
                     // 합집합 시작: 더 이른 시작이면 링에서 세션 첫 패킷 앞까지 덧붙인다(키프레임부터 연속)
                     if (target < s.target_ns && !s.clip.packets.empty()) {
                         const std::uint64_t first = s.clip.packets.front()->pts_steady_ns;

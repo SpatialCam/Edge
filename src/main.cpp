@@ -768,6 +768,7 @@ int main() {
         req.event_ts_ns = ev.timestamp_ns;
         req.judged_ts_ns = ev.judgedNs();   // 클립 = [발생 − PRE, 판정 + POST]
         req.event_wall_ms = st.wall_time_unix_ms;
+        req.track_id = ev.track_id;   // 병합: 다른 트랙끼리는 사진(keyframe)이 한쪽에만 있을 때만 합친다
         // UnknownDetected: 대표 이미지와 장면이 같은 축소본이다 → 방금 매퍼가 만든 scene JPEG 을 다시 쓴다(인코딩 1회).
         if (!ev.keyframe.empty() && ev.keyframe.data == memo.pixels && !memo.jpeg.empty())
             req.keyframe_jpeg = std::move(memo.jpeg);

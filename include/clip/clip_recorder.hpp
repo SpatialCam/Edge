@@ -27,6 +27,10 @@ namespace edge::clip {
         // 병합(Params.merge) 때 대표 고르기: keyframe 이 있는 쪽 > priority 큰 쪽 > 먼저 연 쪽.
         // main: Fall 3, Loitering STARTED 2, Transit 1, 그 밖 0 (post-freeze V5 D).
         int priority = 0;
+        // 이벤트 주체의 트랙(graph::Event.track_id). 음수 = 모름. 병합 때 다른 사람의 사진을 지키는 데 쓴다(S3):
+        // 두 요청의 트랙을 모두 알고 서로 다르면, 합쳐서 extra 가 될 쪽에 자기 keyframe 이 없을 때만 합친다
+        // (extra 는 keyframe 을 보내지 못한다 → 둘 다 사진이 있으면 따로 클립). 한쪽이라도 모르면 예전 규칙 그대로.
+        int track_id = -1;
     };
 
     // 완성된 세션 — 아직 mux 전(패킷 목록). mux/저장은 받는 쪽(별도 워커)에서.
@@ -89,7 +93,12 @@ namespace edge::clip {
             // 닫히는 Transit EXITED_FRAME 은 마지막 관측 ≈ +2 s 뒤 요청 = 자기 끝 무렵)도 합칠 수 있게. 대가: 병합을 켜면
             // 클립 마감(= 업로드 시작)이 tol 만큼 늦고, 연장되면 최대 2 × tol.
             // 대표(ClipHeader.event_id·keyframe_jpeg)는 keyframe 있는 쪽 > priority > 먼저 연 쪽 — 나머지는 extra_event_ids.
-            // 합쳐진 이벤트는 자기 keyframe_jpeg 를 보내지 않는다(대표 것만). 클립의 운명(재시도·dead-letter·축출)은 대표
+            // 합쳐진 이벤트는 자기 keyframe_jpeg 를 보내지 않는다(대표 것만). 그래서 다른 트랙(다른 사람)끼리는 사진이
+            // 한쪽에만 있을 때만 합친다(S3, 사용자 결정 12-04): 새 요청과 세션 대표의 track_id 를 둘 다 알고 서로 다르며
+            // 둘 다 keyframe 이 있으면 합치지 않고 따로 연다. 한쪽에만 있으면 있는 쪽이 대표가 되고 없는 쪽이 붙는다
+            // (누가 먼저 왔든). 같은 트랙·트랙 모름(< 0)은 위 규칙 그대로 — 같은 사람의 사진은 대표 것 하나면 된다.
+            // 세션 안에서 keyframe 을 가진 이벤트는 모두 대표와 같은 트랙이다(대표는 keyframe 있는 쪽이 먼저라, 다른
+            // 트랙의 keyframe 이 들어오려면 이 검사를 지나야 한다) → 대표 하나와 비교하면 충분하다. 클립의 운명(재시도·dead-letter·축출)은 대표
             // event_id 에 묶인다 — 대표 클립을 잃으면 합쳐진 이벤트도 함께 잃는다. 이미 마감된 클립·끝 + tol 도 지나 바로
             // 마감되는 요청(already_past)은 합치지 않는다.
             bool merge = false;
