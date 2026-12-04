@@ -244,6 +244,17 @@ add_executable(clip_mux_check
 target_include_directories(clip_mux_check PRIVATE include ${GST_INCLUDE_DIRS})
 target_link_libraries(clip_mux_check PRIVATE ${GST_LIBRARIES} spdlog::spdlog pthread)
 
+# fMP4 녹화 조각 자가 검증(자동): 운영 인코더 설정의 진짜 H.264 패킷 → muxSegment(fmp4) → verifyFmp4Segment,
+# 배치·init 동일·run 기준 tfdt 연속·거부, ffmpeg/ffprobe 가 있으면 디코드(조각 단독 · EXT-X-MAP BYTERANGE 재생 목록).
+# --sample <dir> 로 브라우저 시험용 견본(fMP4 + TS)을 만든다. 카메라·모델·CUDA·서버·.env 불필요.
+add_executable(fmp4_segment_check
+    tools/fmp4_segment_check/fmp4_segment_check.cpp
+    src/clip/segment_muxer.cpp
+    src/clip/fmp4_segment_muxer.cpp
+)
+target_include_directories(fmp4_segment_check PRIVATE include ${GST_INCLUDE_DIRS})
+target_link_libraries(fmp4_segment_check PRIVATE ${GST_LIBRARIES} pthread)
+
 # 프로필 동기화 폴링 스레드 자가 검증(post-freeze G): 가짜 source + 갤러리 적용. gRPC·서버 불필요.
 add_executable(profile_sync_check
     tools/profile_sync_check/profile_sync_check.cpp

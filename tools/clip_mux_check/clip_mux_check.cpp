@@ -13,7 +13,7 @@
 //      1777(sticky) → 성공, 부모가 없음 → 실패
 //   8) 녹화 조각(muxSegment, MPEG-TS): GOP 3개를 조각 3개로 — 구조 검사 통과, 프레임 수 = 패킷 수, PTS 가 run 기준으로
 //      이어짐(경계 간격 = 프레임 하나), run 기준을 옮기면 그만큼 밀림, 키프레임으로 시작하지 않는 조각·빈 조각·run 기준보다
-//      앞선 조각 거부, fmp4 는 구현 전이라 오류, 손상 거부(길이 / sync / continuity counter / 첫 프레임 non-IDR / 두 조각을 한 파일로)
+//      앞선 조각 거부, fmp4 는 형식 전환만 확인(내용은 fmp4_segment_check), 손상 거부(길이 / sync / continuity counter / 첫 프레임 non-IDR / 두 조각을 한 파일로)
 //   9) StayPackager: RawSegment → TS → 메모리 스풀. 스풀 키(<run>-s<index>, 시작 시각, .ts), run 기준 시간축, 메타(14–18,
 //      event_wall_ms = start, keyframe·extra 없음), 마감 사유·truncated 전달, mux 안 되는 형식은 버림, 워커 drain
 //
@@ -562,7 +562,7 @@ namespace {
             CHECK(!clip::muxSegment(clip::SegmentFormat::Ts, rq, &err) && contains(err, "run base"),
                   "a segment before the run base must be rejected (%s)", err.c_str());
         }
-        // 형식 전환: fmp4 는 아직 구현되지 않았다 → 오류(조각은 raw 로 후퇴하지 않는다). 이름 ↔ 형식.
+        // 형식 전환: fmp4 는 video/mp4 + init 길이로 나온다(내용 검사는 fmp4_segment_check). 이름 ↔ 형식.
         {
             clip::SegmentMuxRequest rq;
             rq.packets = &parts[0];
