@@ -14,6 +14,8 @@
 //   8) 녹화 조각(muxSegment, MPEG-TS): GOP 3개를 조각 3개로 — 구조 검사 통과, 프레임 수 = 패킷 수, PTS 가 run 기준으로
 //      이어짐(경계 간격 = 프레임 하나), run 기준을 옮기면 그만큼 밀림, 키프레임으로 시작하지 않는 조각·빈 조각·run 기준보다
 //      앞선 조각 거부, fmp4 는 구현 전이라 오류, 손상 거부(길이 / sync / continuity counter / 첫 프레임 non-IDR / 두 조각을 한 파일로)
+//   9) StayPackager: RawSegment → TS → 메모리 스풀. 스풀 키(<run>-s<index>, 시작 시각, .ts), run 기준 시간축, 메타(14–18,
+//      event_wall_ms = start, keyframe·extra 없음), 마감 사유·truncated 전달, mux 안 되는 형식은 버림, 워커 drain
 //
 // TMPDIR 은 시험 동안 mkdtemp 로 만든 디렉터리(0700, 내 소유)로 돌린다 → /tmp 를 건드리지 않고, 같은 기기에서 도는
 // edge_capture 의 임시 파일과 섞이지 않는다. 끝나면 지우고 TMPDIR 을 되돌린다.
@@ -21,7 +23,10 @@
 // 실행: ./clip_mux_check   (실패 시 exit 1)
 
 #include "clip/mp4_muxer.hpp"
+#include "clip/clip_spool.hpp"
+#include "clip/i_clip_sender.hpp"
 #include "clip/segment_muxer.hpp"
+#include "clip/stay_packager.hpp"
 
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
@@ -629,6 +634,117 @@ namespace {
         }
     }
 
+    // ---- 조각 packager: RawSegment → mux → 메타 → 스풀 ----
+    struct MetaCapture : clip::IClipSender {
+        mutable std::vector<clip::ClipMeta> metas;
+        std::string encodeMeta(const clip::ClipMeta& m) const override { metas.push_back(m); return m.event_id; }
+        clip::ClipSendResult sendOnce(const std::string&, const std::string&) override { return {clip::ClipOutcome::Ok, ""}; }
+        void cancel() override {}
+    };
+
+    void testStayPackager() {
+        std::printf("[9] StayPackager: segment -> TS + header fields -> spool\n");
+        const auto parts = splitAtKeyframes(g_packets);
+        if (parts.size() != 3) { CHECK(false, "want 3 GOPs"); return; }
+        clip::RawSegment sg;
+        sg.run_id = "cam-1-1700000000000-r4";
+        sg.index = 1;
+        sg.end = clip::SegmentEnd::Continues;
+        sg.packets = parts[1];
+        sg.run_base_ns = g_packets.front()->pts_steady_ns;
+        sg.start_ns = parts[1].front()->pts_steady_ns;
+        sg.end_ns = parts[2].front()->pts_steady_ns;
+        sg.start_wall_ms = 1700000001000LL;
+        sg.end_wall_ms = 1700000002000LL;
+        sg.episode_ids = {"cam-1-1700000000000-ep2", "cam-1-1700000000000-ep3"};
+
+        clip::ClipSpool spool(clip::ClipSpool::Params{});   // root 빈 값 = 메모리 스풀(디스크를 쓰지 않는다)
+        MetaCapture enc;
+        int stored = 0;
+        clip::StayPackager::Params kp;
+        kp.camera_id = "cam-1";
+        kp.width = 320; kp.height = 240; kp.fps = kFps;
+        clip::StayPackager pk(kp, spool, enc, [&] { ++stored; });
+        clip::RawSegment copy = sg;
+        pk.process(std::move(copy));
+        const auto st = pk.stats();
+        CHECK(st.packaged == 1 && st.mux_failed == 0 && st.verify_failed == 0 && stored == 1 && enc.metas.size() == 1,
+              "one segment packaged and stored (packaged %llu, verify_failed %llu)",
+              static_cast<unsigned long long>(st.packaged), static_cast<unsigned long long>(st.verify_failed));
+        const auto item = spool.next();
+        CHECK(item && item->ext == ".ts" && item->event_id == "cam-1-1700000000000-r4-s1" && item->wall_ms == sg.start_wall_ms,
+              "spooled as .ts under <run>-s<index>, keyed by its start time");
+        if (item) {
+            const auto c = clip::verifyTsSegment(item->payload);
+            const std::uint64_t want = clip::nsTo90k(sg.start_ns - sg.run_base_ns);
+            CHECK(c && c->frames == sg.packets.size(), "the spooled payload is a valid TS segment with every frame");
+            // 조각 0 을 같은 run 기준으로 mux 한 것과의 차이 = run 안 위치
+            clip::SegmentMuxRequest rq;
+            rq.packets = &parts[0];
+            rq.run_base_ns = sg.run_base_ns;
+            const auto s0 = clip::muxSegment(clip::SegmentFormat::Ts, rq);
+            const auto c0 = s0 ? clip::verifyTsSegment(s0->bytes) : std::nullopt;
+            CHECK(c && c0 && c->first_pts_90k - c0->first_pts_90k + 1 >= want && c->first_pts_90k - c0->first_pts_90k <= want + 1,
+                  "its timestamps sit on the run timeline (the packager passes the run base, not the segment start)");
+        }
+        if (enc.metas.size() == 1) {
+            const auto& m = enc.metas[0];
+            CHECK(m.isSegment() && m.recording_run_id == sg.run_id && m.segment_index == 1 &&
+                      m.event_id == "cam-1-1700000000000-r4-s1" && m.segment_end == clip::SegmentEnd::Continues,
+                  "meta: run id, index, event id = <run>-s<index>, end kind");
+            CHECK(m.start_wall_ms == sg.start_wall_ms && m.end_wall_ms == sg.end_wall_ms && m.event_wall_ms == sg.start_wall_ms,
+                  "meta: start / exclusive end as recorded, event_wall_ms = start_wall_ms");
+            CHECK(m.content_type == "video/mp2t" && m.segment_init_size == 0 && m.keyframe_jpeg.empty() &&
+                      m.extra_event_ids.empty() && m.episode_ids == sg.episode_ids && !m.truncated && m.camera_id == "cam-1" &&
+                      m.width == 320 && m.height == 240 && m.fps == kFps,
+                  "meta: video/mp2t, init size 0, no keyframe, no extra ids, the episode ids, camera and encode size");
+        }
+        // truncated·마감 사유가 그대로 간다
+        {
+            clip::RawSegment last = sg;
+            last.index = 2;
+            last.end = clip::SegmentEnd::Interrupted;
+            last.truncated = true;
+            pk.process(std::move(last));
+            CHECK(enc.metas.size() == 2 && enc.metas[1].segment_end == clip::SegmentEnd::Interrupted && enc.metas[1].truncated,
+                  "an interrupted segment keeps its end kind and the truncated flag");
+        }
+        // mux 가 안 되는 형식: 조각을 버린다(raw H.264 로 보내지 않는다)
+        {
+            clip::ClipSpool sp2(clip::ClipSpool::Params{});
+            MetaCapture enc2;
+            clip::StayPackager::Params fp = kp;
+            fp.format = clip::SegmentFormat::Fmp4;
+            clip::StayPackager pf(fp, sp2, enc2, [] {});
+            clip::RawSegment c2 = sg;
+            pf.process(std::move(c2));
+            const auto it2 = sp2.next();
+            if (pf.stats().mux_failed == 1) {
+                CHECK(!it2 && enc2.metas.empty() && pf.stats().packaged == 0,
+                      "a segment that cannot be muxed is dropped and counted, nothing is spooled");
+            } else {
+                CHECK(it2 && it2->ext == ".mp4" && enc2.metas.size() == 1 && enc2.metas[0].content_type == "video/mp4" &&
+                          enc2.metas[0].segment_init_size > 0,
+                      "fmp4 segment spooled as .mp4 with its init size");
+            }
+        }
+        // 워커 경로: submit → stop(drain) 뒤 스풀에 있다
+        {
+            clip::ClipSpool sp3(clip::ClipSpool::Params{});
+            MetaCapture enc3;
+            clip::StayPackager pw(kp, sp3, enc3, [] {});
+            pw.start();
+            for (int i = 0; i < 3; ++i) {
+                clip::RawSegment c3 = sg;
+                c3.index = i;
+                pw.submit(std::move(c3));
+            }
+            pw.stop();
+            CHECK(pw.stats().packaged == 3 && sp3.stats().memory == 3, "worker: stop() drains the queue (%llu packaged)",
+                  static_cast<unsigned long long>(pw.stats().packaged));
+        }
+    }
+
 int main(int argc, char** argv) {
     gst_init(&argc, &argv);
 
@@ -665,6 +781,7 @@ int main(int argc, char** argv) {
         testBadInput();
         testTempParent(base);
         testSegments();
+        testStayPackager();
     }
 
     if (saved) ::setenv("TMPDIR", saved->c_str(), 1);

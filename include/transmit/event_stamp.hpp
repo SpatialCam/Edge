@@ -31,6 +31,12 @@ namespace edge::transmit {
         std::int64_t judged_wall_ms = 0;
     };
 
+    // Loitering episode 키(LoiteringData.episode_id) = "<instance_id>-ep<graph 번호>". 매퍼(이벤트)와 체류 녹화
+    // (ClipHeader.episode_ids)가 같은 값을 써야 서버가 조각을 체류에 연결한다 → 만드는 곳을 하나로 둔다.
+    inline std::string episodeId(const std::string& instance_id, std::uint64_t episode_seq) {
+        return instance_id + "-ep" + std::to_string(episode_seq);
+    }
+
     /**
      * steady 시각(이벤트 발생) → Unix epoch ms.
      *

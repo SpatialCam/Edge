@@ -136,6 +136,7 @@ list(APPEND EDGE_SOURCES
     src/clip/clip_spool.cpp
     src/clip/clip_uploader.cpp
     src/clip/clip_packager.cpp
+    src/clip/stay_packager.cpp
 )
 
 # transmit 모듈. i_transmitter/logging_transmitter 는 header-only 라 소스 없음.
@@ -237,6 +238,8 @@ add_executable(clip_mux_check
     src/clip/mp4_muxer.cpp
     src/clip/segment_muxer.cpp
     src/clip/fmp4_segment_muxer.cpp
+    src/clip/stay_packager.cpp
+    src/clip/clip_spool.cpp
 )
 target_include_directories(clip_mux_check PRIVATE include ${GST_INCLUDE_DIRS})
 target_link_libraries(clip_mux_check PRIVATE ${GST_LIBRARIES} spdlog::spdlog pthread)

@@ -20,6 +20,9 @@
 #include "clip/clip_window.hpp"
 #include "clip/clip_spool.hpp"
 #include "clip/clip_uploader.hpp"
+#include "clip/segment_muxer.hpp"
+#include "clip/stay_packager.hpp"
+#include "clip/stay_recorder.hpp"
 
 #include <gst/gst.h>
 #include <opencv2/opencv.hpp>
@@ -684,6 +687,15 @@ int main() {
     std::unique_ptr<clip::ClipUploader> clip_uploader;
     std::unique_ptr<clip::ClipPackager> clip_packager;
     std::unique_ptr<clip::ClipRecorder> clip_recorder;
+    // 체류 전체 영상(CLIP_STAY_ENABLED): 같은 링에서 카메라 연속 녹화 조각을 만들어 따로 보낸다.
+    // StayRecorder(run·조각·체류) → StayPackager(TS/fMP4 mux → 조각 스풀) → ClipUploader(조각 스풀 → StreamVideoClip).
+    // sender(채널)·스풀·업로더·packager 가 이벤트 클립과 따로라, 조각이 밀려도 Fall·STARTED 클립은 기다리지 않는다.
+    // 인증 상태(AuthGate)만 함께 쓴다. 선언 순서 = 소멸 역순(stay_recorder 가 clip_recorder 의 링을 읽는다).
+    std::unique_ptr<clip::IClipSender> stay_sender;
+    std::unique_ptr<clip::ClipSpool> stay_spool;
+    std::unique_ptr<clip::ClipUploader> stay_uploader;
+    std::unique_ptr<clip::StayPackager> stay_packager;
+    std::unique_ptr<clip::StayRecorder> stay_recorder;
     // 이벤트 종류별 클립 창(clip_window.hpp). 기본값은 ClipWindowConfig, .env 로 덮는다.
     //  - Loitering STARTED 의 PRE (post-freeze V5): STARTED 시각 = 머물기 시작 − 0.5 s 라 공통 PRE 8 s 면 클립 앞 약 8.5 s 가
     //    걸어오는 장면, 머무는 장면은 끝 약 5 s 뿐이었다(12/3 촬영본 재생, 사용자 지적 "체류와 이동이 섞임").
@@ -709,9 +721,9 @@ int main() {
 #else
         clip_sender = std::make_unique<clip::LoggingClipSender>();
 #endif
+        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
         clip::ClipSpool::Params sp;
         sp.root = cfg.clip_spool_dir;
-        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
         if (ct.spool_max_gb)      sp.max_bytes      = static_cast<std::uint64_t>(*ct.spool_max_gb * kGiB);
         if (ct.spool_min_free_gb) sp.min_free_bytes = static_cast<std::uint64_t>(*ct.spool_min_free_gb * kGiB);
         if (ct.dead_max)          sp.max_dead       = static_cast<std::size_t>(*ct.dead_max);
@@ -786,9 +798,54 @@ int main() {
                      cfg.clip_shutdown_grace_ms / 1000.0);
         clip_recorder = std::make_unique<clip::ClipRecorder>(
             rp, [k = clip_packager.get()](clip::RawClip&& c) { k->submit(std::move(c)); });
-        if (cfg.clip_stay.enabled)
-            spdlog::warn("clip stay: CLIP_STAY_ENABLED=1 but this build has no stay recorder yet -> no recording segments, "
-                         "Loitering ENDED keeps its own clip");
+        if (cfg.clip_stay.enabled && clipWanted(cfg.clip_event_types, graph::EventType::Loitering)) {
+            const auto& cs = cfg.clip_stay;
+#ifdef USE_GRPC
+            transmit::GrpcClipSender::Params ssp;   // 이벤트 클립과 같은 설정, 자기 채널
+            if (!cfg.grpc_server_address.empty()) ssp.server_address = cfg.grpc_server_address;
+            if (ct.rpc_timeout_ms) ssp.stream_timeout = std::chrono::milliseconds(*ct.rpc_timeout_ms);
+            if (ct.stall_timeout_ms) ssp.stall_timeout = std::chrono::milliseconds(*ct.stall_timeout_ms);
+            if (ct.finish_timeout_ms) ssp.finish_timeout = std::chrono::milliseconds(*ct.finish_timeout_ms);
+            ssp.security = sec.channel;
+            ssp.credential = sec.credential;
+            stay_sender = std::make_unique<transmit::GrpcClipSender>(std::move(ssp));
+#else
+            stay_sender = std::make_unique<clip::LoggingClipSender>();
+#endif
+            clip::ClipSpool::Params ssp2;
+            // 이벤트 클립 스풀 아래 하위 디렉터리(부모 = 방금 만든 0700 스풀 root). 스풀 경로가 비면 메모리만(그대로).
+            ssp2.root = cfg.clip_spool_dir.empty() ? std::string() : cfg.clip_spool_dir + "/stay";
+            ssp2.max_bytes = static_cast<std::uint64_t>(cs.spool_max_gb * kGiB);
+            ssp2.min_free_bytes = spool_free;   // 파일시스템 여유 하한은 같은 값(CLIP_SPOOL_MIN_FREE_GB)
+            ssp2.max_dead = 20;                 // 거부된 조각은 조금만 남긴다(진단용 — 조각 하나가 약 1.6 MB)
+            ssp2.fifo = true;                   // 오래된 조각부터 보내고, 차면 오래된 조각부터 버린다
+            stay_spool = std::make_unique<clip::ClipSpool>(std::move(ssp2));
+            stay_uploader = std::make_unique<clip::ClipUploader>(up, *stay_spool, *stay_sender);   // 같은 AuthGate
+
+            clip::StayPackager::Params skp;
+            skp.camera_id = camera_id;
+            skp.width = cfg.clip.width;
+            skp.height = cfg.clip.height;
+            skp.fps = cfg.clip.fps;
+            skp.format = clip::parseSegmentFormat(cs.format).value_or(clip::SegmentFormat::Ts);
+            stay_packager = std::make_unique<clip::StayPackager>(
+                std::move(skp), *stay_spool, *stay_sender, [u = stay_uploader.get()] { u->notify(); });
+
+            clip::StayRecorder::Params srp;
+            srp.pre_ns = clip::clipSecToNs(clip_windows.pre_loiter_started_sec);   // 체류 시작 앞 = STARTED 클립의 PRE
+            srp.post_ns = rp.post_ns;                                              // 체류 끝 뒤 = 공통 POST(ENDED 클립의 POST)
+            srp.segment_ns = secToNs(cs.segment_sec);
+            srp.max_stay_ns = secToNs(cs.max_sec);
+            stay_recorder = std::make_unique<clip::StayRecorder>(
+                srp, [r = clip_recorder.get()](std::uint64_t target_ns) { return r->ringFrom(target_ns); },
+                [k = stay_packager.get()](clip::RawSegment&& sg) { k->submit(std::move(sg)); });
+            spdlog::info("clip stay: recording while a stay is open -> {} segments of {:.0f}s (pre={:.1f}s post={:.1f}s, "
+                         "per-stay max={:.0f}s, at most {} stays per segment), spool={} max={:.2f} GB (oldest first), "
+                         "ENDED of a covered stay sends no clip",
+                         cs.format, cs.segment_sec, srp.pre_ns / 1e9, srp.post_ns / 1e9, cs.max_sec,
+                         clip::kMaxSegmentEpisodes, cfg.clip_spool_dir.empty() ? std::string("(memory)") : cfg.clip_spool_dir + "/stay",
+                         cs.spool_max_gb);
+        }
     } else {
         spdlog::info("clip: disabled (CLIP_ENABLED=0) -> events are sent without clips");
     }
@@ -804,6 +861,16 @@ int main() {
         // 클립 대상이 아니어도 먼저 꺼내 비운다 — 이미지 bytes 를 이벤트 한 건보다 오래 들고 있지 않는다.
         std::string scene_jpeg = scene_memo.takeFor(ev.keyframe);
         if (!clip_recorder || !clip_live.load() || !clipWanted(cfg.clip_event_types, ev.type)) return;
+        // 체류 전체 영상: 조각으로 덮인 체류의 ENDED 는 클립을 요청하지 않는다 — 대표로도, 다른 클립의 extra 로도 실리지 않는다
+        // (재생은 조각으로, proto ClipHeader.episode_ids 주석). 덮이지 않은 체류(상한에 걸림·녹화를 열지 못함)는 원래대로.
+        const graph::LoiteringData* stay =
+            stay_recorder && ev.type == graph::EventType::Loitering ? &std::get<graph::LoiteringData>(ev.payload) : nullptr;
+        if (stay && stay->episode_seq == 0) stay = nullptr;   // episode 번호 없는 이벤트는 조각과 연결할 수 없다
+        if (stay && stay->phase == graph::LoiterPhase::Ended &&
+            stay_recorder->onStayEnded(transmit::episodeId(st.instance_id, stay->episode_seq), ev.timestamp_ns)) {
+            spdlog::debug("clip: {} (loitering ended) is covered by recording segments -> no clip", st.event_id);
+            return;
+        }
         clip::ClipRequest req;
         req.event_id = st.event_id;
         req.event_ts_ns = ev.timestamp_ns;
@@ -835,6 +902,17 @@ int main() {
         req.priority = ev.type == graph::EventType::Fall ? 3 : loiter_started ? 2
                      : ev.type == graph::EventType::Transit ? 1 : 0;
         clip_recorder->request(std::move(req));
+        // STARTED 클립은 그대로 보내고, 그 체류의 녹화를 연다(열린 run 이 있으면 합류).
+        // 시각 기준 = 이 STARTED 의 스탬프 한 쌍(steady ↔ wall) — run 을 열면 그 run 의 조각 시각이 여기서 환산된다.
+        if (stay && loiter_started) {
+            clip::StayRecorder::StayStart ss;
+            ss.episode_id = transmit::episodeId(st.instance_id, stay->episode_seq);
+            ss.instance_id = st.instance_id;
+            ss.start_ns = stay->episode_start_ns ? stay->episode_start_ns : ev.timestamp_ns;
+            ss.stamp_ts_ns = ev.timestamp_ns;
+            ss.stamp_wall_ms = st.wall_time_unix_ms;
+            stay_recorder->onStayStarted(ss);
+        }
     };
 
     auto log_clip = [&](const char* tag) {
@@ -853,6 +931,22 @@ int main() {
                      s.pending, s.pending_bytes / 1e6, s.memory, s.dead, s.evicted, s.disk_ok ? "ok" : "DOWN",
                      u.sent, u.sent_bytes / 1e6, u.transient, u.unsupported, u.unauthorized, u.dead,
                      u.last_lag_ms / 1000.0);
+        if (!stay_recorder) return;
+        const auto sr = stay_recorder->stats();
+        const auto sk = stay_packager->stats();
+        const auto ss = stay_spool->stats();
+        const auto su = stay_uploader->stats();
+        spdlog::info("{}: clip stay runs={} (open={}), segments={} (run_end={}, interrupted={}), stays covered={} "
+                     "(open={}, capped={}, not covered={}), ended covered={} / own clip={}, ids dropped={} | "
+                     "packaged={} ({:.1f} MB, mux_failed={}, verify_failed={}, queue_dropped={}), mux max={:.0f}ms | "
+                     "spool pending={} ({:.1f} MB, memory={}, dead={}, evicted={}, disk={}) | uploaded={} ({:.1f} MB), "
+                     "transient={}, unsupported={}, unauthorized={}, dead={}",
+                     tag, sr.runs, sr.run_open ? 1 : 0, sr.segments, sr.run_end, sr.interrupted, sr.stays_covered,
+                     sr.open_stays, sr.stays_capped, sr.stays_rejected, sr.ended_covered, sr.ended_uncovered,
+                     sr.episode_ids_dropped, sk.packaged, sk.bytes / 1e6, sk.mux_failed, sk.verify_failed, sk.queue_dropped,
+                     sk.max_mux_ms, ss.pending, ss.pending_bytes / 1e6, ss.memory, ss.dead, ss.evicted,
+                     ss.disk_ok ? "ok" : "DOWN", su.sent, su.sent_bytes / 1e6, su.transient, su.unsupported,
+                     su.unauthorized, su.dead);
     };
 
     // ----------------------------------------------
@@ -1265,7 +1359,12 @@ int main() {
                 ++clip_ctr.gop_n;
             }
         }
-        if (clip_recorder) clip_recorder->onPacket(std::move(pkt));
+        if (!clip_recorder) return;
+        // 링·이벤트 세션·체류 녹화가 같은 패킷 하나를 나눠 쓴다(복사 없음). 링이 먼저: 체류 녹화가 run 을 열 때 링에서
+        // 가져간 패킷이 뒤이어 onPacket 으로 다시 와도 PTS 로 걸러진다(반대 순서면 그 사이 패킷 하나가 빠질 수 있다).
+        clip::PacketPtr sp = std::make_shared<const capture::EncodedPacket>(std::move(pkt));
+        clip_recorder->onPacket(sp);
+        if (stay_recorder) stay_recorder->onPacket(sp);
     });
 
     // ----------------------------------------------
@@ -1274,6 +1373,8 @@ int main() {
     display_worker.start();
     if (clip_uploader) clip_uploader->start();
     if (clip_packager) clip_packager->start();
+    if (stay_uploader) stay_uploader->start();
+    if (stay_packager) stay_packager->start();
     transmit_worker.start();
     orchestrator.start();
     yolo_worker.start();
@@ -1313,6 +1414,8 @@ int main() {
         ++attempts;
         next_attempt_at = SteadyClock::now() + restart_every;
         // 새 파이프라인 = 새 인코더 → 이전 패킷과 섞지 않는다 (끊김 때 닫힌 Ended 의 클립은 그 사이 요청됨)
+        // 체류 녹화도 여기서 끊는다(열린 조각 = INTERRUPTED). 끊김 때 닫힌 체류의 ENDED 는 이미 수용됐거나 곧 수용된다.
+        if (stay_recorder && !first_start) stay_recorder->onInputRestart();
         if (clip_recorder && !first_start) clip_recorder->onInputRestart();
         if (grabber.start()) {
             input_state = InputState::Starting;
@@ -1389,6 +1492,7 @@ int main() {
         if (clip_recorder) {
             // 입력이 끊겨 POST 를 채울 패킷이 안 오는 세션을 있는 만큼으로 마감(stall_timeout).
             clip_recorder->tick(steadyNowNs());
+            if (stay_recorder) stay_recorder->tick(steadyNowNs());   // 끝 시각의 패킷이 오지 않는 run 마감
             if (std::chrono::steady_clock::now() >= clip_stats_at) {
                 clip_stats_at += kClipStatsEvery;
                 log_clip("clip pipeline");
@@ -1491,8 +1595,11 @@ int main() {
     // 클립: transmit 이 남은 이벤트를 수용(= 클립 요청)한 뒤에 → 열린 세션 마감(truncated) → 파일로 만들어
     // 스풀에(drain) → 업로드 중단(진행 중 전송 취소, 그 클립은 스풀에 남음) → 메모리 보관분을 디스크로.
     // 다음 실행이 스풀에서 이어 보낸다.
+    // 체류 녹화: 위에서 닫힌 체류의 ENDED 가 수용된 뒤 → 열린 조각을 닫는다(끝 + POST 까지 못 받았으면 INTERRUPTED).
+    if (stay_recorder) stay_recorder->flush();
     if (clip_recorder) clip_recorder->flush();
     if (clip_packager) clip_packager->stop();
+    if (stay_packager) stay_packager->stop();
     // 갤러리는 클립 유예 전에 저장한다 — 유예가 서비스 관리자의 강제 종료(SIGKILL)나 연타한 Ctrl+C 에 걸려도 남게
     // (프로필 동기화 적용은 위 orchestrator.stop 뒤에 끝났고, 이후 갤러리를 바꾸는 곳이 없다).
     // orchestrator.stop() 이후라 갤러리를 만지는 스레드가 없다 → 경합 없이 저장.
@@ -1508,12 +1615,24 @@ int main() {
     // 유예(J3): 남은 클립을 마저 보낼 시간. 스풀이 비거나, 시간이 지나거나, 두 번째 신호, 서버 미도달이면 바로 다음으로.
     // 못 보낸 것은 stop() 이 끊고 디스크 스풀에 남긴다(다음 실행이 보냄). 상한 60 s(config) — 서비스 관리자의 강제 종료
     // 한도(systemd TimeoutStopSec 기본 90 s, docker stop 기본 10 s)보다 짧게 설정할 것(.env.example).
-    if (clip_uploader && cfg.clip_shutdown_grace_ms > 0 && !g_skip_grace.load())
-        clip_uploader->drain(std::chrono::milliseconds(cfg.clip_shutdown_grace_ms), &g_skip_grace);
+    // 조각 업로더는 그동안 같이 보내고 있다(자기 스레드·채널). 이벤트 클립을 기다린 뒤 유예의 남은 시간만 조각에 쓴다
+    // → 종료가 유예 한도를 넘지 않는다.
+    std::chrono::milliseconds grace_left{0};
+    if (clip_uploader && cfg.clip_shutdown_grace_ms > 0 && !g_skip_grace.load()) {
+        const std::chrono::milliseconds grace(cfg.clip_shutdown_grace_ms);
+        const auto dr = clip_uploader->drain(grace, &g_skip_grace);
+        grace_left = grace > dr.waited ? grace - dr.waited : std::chrono::milliseconds{0};
+    }
+    if (stay_uploader && grace_left.count() > 0 && !g_skip_grace.load()) stay_uploader->drain(grace_left, &g_skip_grace);
     if (clip_uploader) clip_uploader->stop();
+    if (stay_uploader) stay_uploader->stop();
     if (clip_spool) {
         if (const auto n = clip_spool->persistMemory())
             spdlog::info("clip spool: {} clip(s) moved from memory to disk at shutdown", n);
+    }
+    if (stay_spool) {
+        if (const auto n = stay_spool->persistMemory())
+            spdlog::info("clip stay spool: {} segment(s) moved from memory to disk at shutdown", n);
     }
     display_worker.stop();
 #ifdef USE_GRPC

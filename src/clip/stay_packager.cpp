@@ -1,0 +1,172 @@
+#include "clip/stay_packager.hpp"
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <chrono>
+#include <exception>
+#include <utility>
+
+namespace edge::clip {
+
+    namespace {
+        const char* endName(SegmentEnd e) {
+            switch (e) {
+            case SegmentEnd::Continues:   return "continues";
+            case SegmentEnd::RunEnd:      return "run_end";
+            case SegmentEnd::Interrupted: return "interrupted";
+            case SegmentEnd::None:        break;
+            }
+            return "?";
+        }
+    }
+
+    StayPackager::StayPackager(Params p, ClipSpool& spool, const IClipSender& meta_encoder, OnStored on_stored)
+        : p_(std::move(p)), spool_(spool), enc_(meta_encoder), on_stored_(std::move(on_stored)) {
+        if (p_.queue_cap == 0) p_.queue_cap = 1;
+    }
+
+    StayPackager::~StayPackager() { stop(); }
+
+    void StayPackager::start() {
+        std::lock_guard<std::mutex> lk(m_);
+        if (running_) return;
+        running_ = true;
+        stopping_ = false;
+        thread_ = std::thread(&StayPackager::run, this);
+    }
+
+    void StayPackager::stop() {
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            if (!running_) return;
+            stopping_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) thread_.join();
+        std::lock_guard<std::mutex> lk(m_);
+        running_ = false;
+    }
+
+    void StayPackager::submit(RawSegment&& s) {
+        {
+            std::unique_lock<std::mutex> lk(m_);
+            if (running_ && !stopping_) {
+                if (q_.size() >= p_.queue_cap) {
+                    spdlog::warn("clip stay: packager queue full ({}) -> dropping oldest {}", q_.size(), q_.front().eventId());
+                    q_.pop_front();
+                    std::lock_guard<std::mutex> sl(sm_);
+                    ++st_.queue_dropped;
+                }
+                q_.push_back(std::move(s));
+                lk.unlock();
+                cv_.notify_one();
+                return;
+            }
+        }
+        process(std::move(s));   // 시작 전/종료 후: 잃지 않게 호출 스레드에서
+    }
+
+    void StayPackager::run() {
+        spdlog::info("worker[stay_package] started (queue_cap={}, format={})", p_.queue_cap, segmentFormatName(p_.format));
+        for (;;) {
+            RawSegment s;
+            {
+                std::unique_lock<std::mutex> lk(m_);
+                cv_.wait(lk, [&] { return !q_.empty() || stopping_; });
+                if (q_.empty()) break;
+                s = std::move(q_.front());
+                q_.pop_front();
+            }
+            try {
+                process(std::move(s));
+            } catch (const std::exception& e) {
+                spdlog::error("worker[stay_package] error: {}", e.what());
+            }
+        }
+        spdlog::info("worker[stay_package] stopped");
+    }
+
+    ClipMeta StayPackager::makeMeta(const Params& p, const RawSegment& s, const MuxedSegment& muxed) {
+        ClipMeta m;
+        m.recording_run_id = s.run_id;
+        m.segment_index = s.index;
+        m.event_id = s.eventId();                 // "<run>-s<index>"
+        m.camera_id = p.camera_id;
+        m.start_wall_ms = s.start_wall_ms;
+        m.end_wall_ms = s.end_wall_ms;            // 배타적 끝
+        m.event_wall_ms = s.start_wall_ms;        // 계약: 조각은 start 와 같다
+        m.content_type = muxed.content_type;
+        m.width = p.width;
+        m.height = p.height;
+        m.fps = p.fps;
+        m.truncated = s.truncated;
+        m.segment_end = s.end;
+        m.episode_ids = s.episode_ids;
+        m.segment_init_size = muxed.init_size;
+        // keyframe_jpeg·extra_event_ids 는 비워 둔다(계약)
+        return m;
+    }
+
+    void StayPackager::process(RawSegment&& s) {
+        if (s.packets.empty()) return;
+
+        SegmentMuxRequest rq;
+        rq.packets = &s.packets;
+        rq.run_base_ns = s.run_base_ns;
+        rq.segment_index = static_cast<std::uint32_t>(std::max(s.index, 0));
+        rq.end_ns = s.end_ns;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string err;
+        std::optional<MuxedSegment> muxed = muxSegment(p_.format, rq, &err);
+        const double mux_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (!muxed) {
+            spdlog::error("clip stay: {} mux failed ({}) -> segment dropped ({} packets, {:.1f}s)", s.eventId(), err,
+                          s.packets.size(), (s.end_ns - s.start_ns) / 1e9);
+            std::lock_guard<std::mutex> sl(sm_);
+            ++st_.mux_failed;
+            return;
+        }
+
+        bool verify_failed = false;
+        if (p_.format == SegmentFormat::Ts) {
+            std::string why;
+            const auto chk = verifyTsSegment(muxed->bytes, &why);
+            verify_failed = !chk || chk->frames != s.packets.size();
+            if (verify_failed)
+                spdlog::error("clip stay: {} ts structure check failed ({}; frames {} of {} packets)", s.eventId(),
+                              chk ? "count mismatch" : why, chk ? chk->frames : 0, s.packets.size());
+        }
+
+        const ClipMeta m = makeMeta(p_, s, *muxed);
+        const std::size_t bytes = muxed->bytes.size();
+        const auto r = spool_.put(m.event_id, m.start_wall_ms, muxed->ext, enc_.encodeMeta(m), std::move(muxed->bytes));
+
+        {
+            std::lock_guard<std::mutex> sl(sm_);
+            ++st_.packaged;
+            st_.bytes += bytes;
+            if (verify_failed) ++st_.verify_failed;
+            switch (r) {
+            case ClipSpool::PutResult::Disk:    ++st_.spooled_disk; break;
+            case ClipSpool::PutResult::Memory:  ++st_.spooled_memory; break;
+            case ClipSpool::PutResult::Dropped: ++st_.spool_dropped; break;
+            }
+            st_.last_mux_ms = mux_ms;
+            st_.max_mux_ms = std::max(st_.max_mux_ms, mux_ms);
+        }
+
+        spdlog::info("clip stay: {} ready {:.2f}s, {} KB {}, {}, episodes={}, mux {:.0f} ms -> {}{}", m.event_id,
+                     (s.end_ns - s.start_ns) / 1e9, bytes / 1024, muxed->ext, endName(s.end), m.episode_ids.size(), mux_ms,
+                     r == ClipSpool::PutResult::Disk ? "disk" : r == ClipSpool::PutResult::Memory ? "memory" : "DROPPED",
+                     m.truncated ? ", truncated" : "");
+
+        if (r != ClipSpool::PutResult::Dropped && on_stored_) on_stored_();
+    }
+
+    StayPackager::Stats StayPackager::stats() const {
+        std::lock_guard<std::mutex> sl(sm_);
+        return st_;
+    }
+
+}

@@ -37,6 +37,8 @@
 //      막힌 클립 뒤의 진짜 단절·인증 거부 뒤 재실패는 첫 warn 이 다시 나옴, 집계 창은 성공·주기 넘는 공백으로 닫힘
 //  14) GrpcClipSender::Params 기본값 고정: stream_timeout 60 s (8162859 — 헤더만 씀, gRPC 링크 불필요),
 //      전체 deadline = stream_timeout + payload ÷ min_rate(크기 비례), min_rate 0 = 고정, 큰 값에서 넘치지 않음
+//  22) 녹화 조각 스풀(ClipSpool::Params::fifo): .ts 확장자로 저장·복구, 오래된 것부터 전송(재시도한 조각이 자리를 지킴),
+//      상한을 넘으면 오래된 조각부터 버림, dead 상한에서 .ts 도 지움. 기본(이벤트 클립) 스풀은 새 것 먼저 그대로
 //  15) 클립 스풀 권한(가족 영상): umask 022 에서도 디렉터리 0700 · 파일 0600, 열린 기존 디렉터리·0644 파일은 좁혀서
 //      그대로 복구, 하위 디렉터리가 심볼릭 링크면 디스크를 쓰지 않음
 //
@@ -1830,6 +1832,81 @@ namespace {
         return ::lstat(p.c_str(), &st) == 0 ? (st.st_mode & 07777) : 07777;
     }
 
+    // 녹화 조각 스풀(Params.fifo): 오래된 것부터 보내고, 차면 오래된 것부터 버린다. ".ts" 확장자.
+    void testSegmentSpool() {
+        std::printf("[22] segment spool (fifo, .ts, drop-oldest)\n");
+        const auto name = [](int i) { return "cam-r1-s" + std::to_string(i); };
+        {
+            clip::ClipSpool::Params sp;
+            sp.root = g_dir + "/spool22a";
+            sp.fsync = false;
+            sp.fifo = true;
+            clip::ClipSpool spool(sp);
+            for (int i = 0; i < 3; ++i) spool.put(name(i), 1000 + 10 * i, ".ts", "meta", std::string(100, 'x'));
+            struct stat st{};
+            CHECK(::stat((sp.root + "/pending/0000000001000_cam-r1-s0.ts").c_str(), &st) == 0,
+                  "22a: a segment is stored with its own extension (.ts)");
+            std::string order;
+            for (int i = 0; i < 3; ++i) {
+                const auto it = spool.next();
+                if (!it) break;
+                order += it->event_id + (it->ext == ".ts" ? "" : "(ext?)") + " ";
+                if (i == 0) {            // 첫 조각이 한 번 실패해도 자리를 지킨다(뒤 조각이 앞지르지 않는다)
+                    spool.retry(*it);
+                    const auto again = spool.next();
+                    order += again ? "retry:" + again->event_id + " " : "retry:none ";
+                    if (again) spool.done(*again);
+                } else {
+                    spool.done(*it);
+                }
+            }
+            CHECK(order == "cam-r1-s0 retry:cam-r1-s0 cam-r1-s1 cam-r1-s2 ", "22a: fifo sends the oldest first, a retried one keeps its place (%s)",
+                  order.c_str());
+            // 기본(이벤트 클립) 스풀은 그대로: 새 것 먼저
+            clip::ClipSpool::Params ev;
+            ev.root = g_dir + "/spool22a-ev";
+            ev.fsync = false;
+            clip::ClipSpool evs(ev);
+            for (int i = 0; i < 3; ++i) evs.put(name(i), 1000 + 10 * i, ".mp4", "meta", std::string(100, 'x'));
+            const auto first = evs.next();
+            CHECK(first && first->event_id == name(2), "22a: the event clip spool still sends the newest first");
+        }
+        {
+            clip::ClipSpool::Params sp;
+            sp.root = g_dir + "/spool22b";
+            sp.fsync = false;
+            sp.fifo = true;
+            sp.max_bytes = 350;          // 조각 하나 = 104 바이트(meta 4 + payload 100) → 3 개까지
+            sp.min_free_bytes = 0;
+            clip::ClipSpool spool(sp);
+            for (int i = 0; i < 5; ++i) spool.put(name(i), 1000 + 10 * i, ".ts", "meta", std::string(100, 'x'));
+            const auto st = spool.stats();
+            const auto it = spool.next();
+            CHECK(st.pending == 3 && st.evicted == 2 && it && it->event_id == name(2),
+                  "22b: over the cap the oldest segments are dropped, the rest go oldest first (pending %zu, evicted %llu, next %s)",
+                  st.pending, static_cast<unsigned long long>(st.evicted), it ? it->event_id.c_str() : "-");
+            // 재시작 복구: 남은 .ts 조각을 그대로 읽는다
+            clip::ClipSpool again(sp);
+            const auto rec = again.next();
+            CHECK(again.stats().pending == 3 && rec && rec->ext == ".ts" && rec->event_id == name(2) && rec->payload.size() == 100,
+                  "22b: a restart recovers the .ts segments, oldest first");
+            // dead-letter 로 간 .ts 도 상한에서 지워진다
+            clip::ClipSpool::Params dp = sp;
+            dp.root = g_dir + "/spool22c";
+            dp.max_dead = 1;
+            clip::ClipSpool ds(dp);
+            for (int i = 0; i < 2; ++i) {
+                ds.put(name(i), 1000 + 10 * i, ".ts", "meta", std::string(100, 'x'));
+                const auto d = ds.next();
+                if (d) ds.dead(*d);
+            }
+            struct stat s0{}, s1{};
+            CHECK(::stat((dp.root + "/dead/0000000001000_cam-r1-s0.ts").c_str(), &s0) != 0 &&
+                      ::stat((dp.root + "/dead/0000000001010_cam-r1-s1.ts").c_str(), &s1) == 0 && ds.stats().dead == 1,
+                  "22c: dead-lettered .ts segments are trimmed with their payload (dead %zu)", ds.stats().dead);
+        }
+    }
+
     void testSpoolPermissions() {
         std::printf("[15] clip spool permissions (dirs 0700, files 0600, safe parent, refusal logged once)\n");
         const mode_t old = ::umask(022);   // 흔한 기본값: 그냥 만들면 0755 / 0644 가 된다
@@ -2262,6 +2339,7 @@ int main() {
     testUploaderTransientLogs();
     testClipSenderDefaults();
     testSpoolPermissions();
+    testSegmentSpool();
     testProgressWatchdog();
     testShutdownGrace();
 

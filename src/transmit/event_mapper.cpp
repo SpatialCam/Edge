@@ -67,7 +67,7 @@ namespace edge::transmit {
                 p->set_phase(toPbPhase(d.phase));
                 // episode 키: 프로세스 접두어 + graph 번호. 두 이벤트가 시계와 무관하게 같은 값.
                 if (d.episode_seq != 0)
-                    p->set_episode_id(stamp.instance_id + "-ep" + std::to_string(d.episode_seq));
+                    p->set_episode_id(episodeId(stamp.instance_id, d.episode_seq));
                 // 시작 시각(표시용) = 이 이벤트의 wall − (이벤트 − 체류 시작). 같은 스탬프 기준 환산이라 dwell 과 일관.
                 // STARTED 는 시각이 체류 시작보다 lead_loiter 만큼 이르다(마커 여유) → 부호 있는 차이로 실제 시작을 낸다.
                 const std::int64_t back_ms =

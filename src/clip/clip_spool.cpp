@@ -29,7 +29,8 @@ namespace edge::clip {
                 std::chrono::steady_clock::now().time_since_epoch()).count());
         }
 
-        bool validExt(const std::string& e) { return e == ".mp4" || e == ".h264"; }
+        // ".ts" = 카메라 연속 녹화 조각(MPEG-TS). fMP4 조각은 ".mp4".
+        bool validExt(const std::string& e) { return e == ".mp4" || e == ".h264" || e == ".ts"; }
 
         // 파일명에 쓸 수 있는 문자만 남긴다(event_id 는 보통 [A-Za-z0-9_-] 지만 방어적으로).
         std::string safe(const std::string& s) {
@@ -440,7 +441,9 @@ namespace edge::clip {
         std::lock_guard<std::mutex> lk(m_);
         for (;;) {
             std::string name;
-            if (!fresh_.empty()) {
+            if (p_.fifo && !pending_idx_.empty()) {
+                name = pending_idx_.begin()->first;   // FIFO: 언제나 가장 오래된 것(이름순 = 시간순)
+            } else if (!p_.fifo && !fresh_.empty()) {
                 name = fresh_.back();
             } else if (!memory_.empty()) {
                 inflight_ = memory_.front().name;
@@ -507,6 +510,7 @@ namespace edge::clip {
             unlinkQuiet(dead_ + "/" + s + kHdr);
             unlinkQuiet(dead_ + "/" + s + ".mp4");
             unlinkQuiet(dead_ + "/" + s + ".h264");
+            unlinkQuiet(dead_ + "/" + s + ".ts");
             stems.erase(stems.begin());
         }
         st_.dead = stems.size();

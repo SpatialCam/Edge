@@ -52,6 +52,11 @@ namespace edge::clip {
             std::size_t memory_cap = 16;
             std::uint64_t retry_disk_ms = 5000;
             bool fsync = true;                                   // 테스트 속도용으로만 끔
+            // true = 전송 순서를 언제나 오래된 것부터(디스크 이름순 → 메모리). 카메라 연속 녹화 조각용: 조각은 이어서
+            // 재생하므로 앞 조각이 먼저 가야 하고, "새 것 먼저"로 보내면 밀린 동안 재생 목록에 구멍이 생긴다.
+            // 용량이 차면 지금처럼 가장 오래된 것부터 버린다(서버는 빠진 index 를 "그 구간 없음"으로 본다).
+            // false(기본) = 이벤트 클립 순서(위 "전송 순서").
+            bool fifo = false;
             // 테스트 주입: 파일시스템 여유 바이트(기본 statvfs).
             std::function<std::uint64_t(const std::string&)> free_bytes;
         };
@@ -60,7 +65,7 @@ namespace edge::clip {
             std::string name;          // 스풀 키 (파일명 줄기)
             std::string event_id;
             std::int64_t wall_ms = 0;
-            std::string ext;           // ".mp4" | ".h264"
+            std::string ext;           // ".mp4" | ".h264" | ".ts"(녹화 조각)
             std::string meta;
             std::string payload;
             bool in_memory = false;
