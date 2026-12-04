@@ -8,6 +8,8 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -52,6 +54,68 @@ namespace edge::transmit {
         }
         return {};
     }
+
+    /**
+     * outbox 가 밀렸을 때 새 UnknownDetected 의 장면(scene_jpeg)을 싣지 않게 하는 판단(사용자 결정 12-04).
+     * 장면이 붙은 레코드는 50–110 KB 다. 서버가 오래 끊기면 outbox(개수 상한 10000)가 그 크기로 차서 Jetson 의
+     * 메모리·디스크(Redis AOF)를 먹는다 → 대기 수가 skip_pending 이상이면 장면 없이 넣는다(이벤트·snapshot 은 그대로).
+     * 이미 들어간 레코드는 건드리지 않는다. skip_pending 0 = 끔.
+     *
+     * 부르는 곳: 전송 워커 스레드의 인코더(장면이 있는 UnknownDetected 를 직렬화하기 직전). 대기 수는 저장소의
+     * pendingCount()(같은 스레드) — 음수(저장소 사용 불가)면 판단을 미루고 싣는다: 그때 레코드는 메모리 보관(상한 256)으로
+     * 간다. 상태 해제는 다음 UnknownDetected 가 올 때 본다(그 사이에는 판단할 일이 없다).
+     * 로그: 첫 건 warn 1회, 이어지면 log_every 마다 warn 요약(건수), 대기 수가 기준 아래로 내려오면 info 1회.
+     * skipped() 만 다른 스레드에서 읽어도 된다(atomic).
+     */
+    class SceneBacklogGuard {
+    public:
+        using Clock = std::chrono::steady_clock;
+        struct Params {
+            std::int64_t skip_pending = 1000;
+            std::chrono::milliseconds log_every{60000};
+        };
+        SceneBacklogGuard() = default;
+        explicit SceneBacklogGuard(Params p) : p_(p) {}
+
+        // 이번 UnknownDetected 의 장면을 빼야 하는가. pending = 지금 outbox 대기 수(음수 = 모름).
+        bool shouldSkip(std::int64_t pending, Clock::time_point now = Clock::now()) {
+            if (p_.skip_pending <= 0 || pending < 0) return false;
+            if (pending < p_.skip_pending) {
+                if (active_) {
+                    active_ = false;
+                    spdlog::info("scene: outbox backlog is down to {} (< {}) -> UnknownDetected carries scene_jpeg again "
+                                 "({} sent without it)", pending, p_.skip_pending, episode_);
+                }
+                return false;
+            }
+            ++skipped_;
+            ++episode_;
+            ++since_log_;
+            if (!active_) {
+                active_ = true;
+                episode_ = 1;
+                since_log_ = 0;
+                last_log_ = now;
+                spdlog::warn("scene: outbox backlog {} >= {} -> new UnknownDetected events are stored without scene_jpeg "
+                             "until it drains (EVENT_SCENE_SKIP_PENDING)", pending, p_.skip_pending);
+            } else if (now - last_log_ >= p_.log_every) {
+                spdlog::warn("scene: outbox backlog still {} (>= {}), {} more UnknownDetected without scene_jpeg ({} in "
+                             "this backlog)", pending, p_.skip_pending, since_log_, episode_);
+                since_log_ = 0;
+                last_log_ = now;
+            }
+            return true;
+        }
+        bool active() const { return active_; }
+        std::uint64_t skipped() const { return skipped_.load(); }   // 이 프로세스 누적
+
+    private:
+        Params p_{};
+        bool active_ = false;
+        std::uint64_t episode_ = 0, since_log_ = 0;
+        Clock::time_point last_log_{};
+        std::atomic<std::uint64_t> skipped_{0};
+    };
 
     // orchestrator 가 graph 이벤트 1개에 프레임을 싣는다(이벤트마다 1회, graph 가 낸 직후).
     //   current / current_ts_ns : 지금 update() 에 넣은 프레임과 그 시각. 프레임 없이 닫힌 이벤트(endObservation)는 빈 Mat.

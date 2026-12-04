@@ -33,12 +33,14 @@ namespace edge::transmit {
      * frame_width/height 는 ev 의 값 그대로(0 = 모름) — 매퍼는 프레임을 보지 않는다.
      * UnknownDetected: snapshot → snapshot_jpeg, scene(사진 프레임 축소본) → scene_jpeg (대표 이미지와 같은 품질,
      * 프레임 없음·인코딩 실패면 비움, 크기 상한 없음 — transmit/event_frames.hpp).
+     * include_scene = false 면 scene 이 있어도 scene_jpeg 를 만들지 않는다(outbox 가 밀렸을 때 — SceneBacklogGuard).
      * present 도 ev.present 그대로(순서·상한은 graph 책임) — 매퍼는 거르지 않는다.
      */
     void toDto(const graph::Event& ev,
                const std::string& camera_id,
                const EventStamp& stamp,
-               event::v1::EventDTO& out);
+               event::v1::EventDTO& out,
+               bool include_scene = true);
 
     /**
      * Event → 직렬화된 EventDTO bytes (저장/전송 단위).
@@ -50,7 +52,8 @@ namespace edge::transmit {
     std::string encode(const graph::Event& ev,
                        const std::string& camera_id,
                        const EventStamp& stamp,
-                       std::string* scene_jpeg_out = nullptr);
+                       std::string* scene_jpeg_out = nullptr,
+                       bool include_scene = true);
 
     /**
      * dead-letter 로 옮길 레코드에서 UnknownData.scene_jpeg 를 뺀 bytes (사용자 결정 12-04).

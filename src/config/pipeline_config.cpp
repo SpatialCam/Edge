@@ -450,6 +450,7 @@ PipelineConfig PipelineConfig::from_env() {
     // 0 = 끔. 상한 1 GiB 는 오입력 차단용(레코드는 보통 수 KB–수백 KB).
     x.big_record_bytes         = get_env_opt_int("EVENT_BIG_RECORD_BYTES",         0, 1 << 30);
     x.big_record_max_exhausted = get_env_opt_int("EVENT_BIG_RECORD_MAX_EXHAUSTED", 1, 1000);
+    x.scene_skip_pending       = get_env_opt_int("EVENT_SCENE_SKIP_PENDING",       0, 10000000);
     x.auth_retry_base_ms    = get_env_opt_int("TRANSMIT_AUTH_RETRY_BASE_MS", 1000, 3600000);
     x.auth_retry_max_ms     = get_env_opt_int("TRANSMIT_AUTH_RETRY_MAX_MS",  1000, 86400000);
     if (const auto en = get_env_opt_int("EVENT_STORE_ENABLED", 0, 1))

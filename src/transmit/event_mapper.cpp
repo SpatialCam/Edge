@@ -57,6 +57,7 @@ namespace edge::transmit {
             pb::EventDTO& dto;
             const graph::Event& ev;
             const EventStamp& stamp;
+            bool include_scene;
 
             void operator()(const graph::LoiteringData& d) const {
                 auto* p = dto.mutable_loitering();
@@ -107,7 +108,8 @@ namespace edge::transmit {
                 // 장면: snapshot 을 자른 프레임의 전체 화면(orchestrator 가 클립 대표 이미지와 같은 축소로 넣음).
                 // 대표 이미지와 같은 품질로 인코딩한다. 프레임 없음·인코딩 실패 → 비운다(이벤트는 그대로 나감).
                 // 크기 상한은 두지 않는다. 로그에는 크기만 남긴다.
-                if (!d.scene.empty()) {
+                // include_scene = false(outbox 가 밀림)면 인코딩도 하지 않는다.
+                if (include_scene && !d.scene.empty()) {
                     std::string jpg = encodeFrameJpeg(d.scene, "toDto: scene");
                     if (!jpg.empty()) {
                         spdlog::debug("toDto: scene JPEG {} bytes ({}x{}) for {}", jpg.size(), d.scene.cols,
@@ -126,7 +128,8 @@ namespace edge::transmit {
     void toDto(const graph::Event& ev,
                const std::string& camera_id,
                const EventStamp& stamp,
-               pb::EventDTO& out) {
+               pb::EventDTO& out,
+               bool include_scene) {
         out.Clear();   // 재사용되는 DTO 일 수 있으므로(oneof 잔재 방지) 초기화
 
         out.set_type(toPbType(ev.type));
@@ -179,15 +182,16 @@ namespace edge::transmit {
                                                                    : edge::event::v1::PLACE_RELATION_IN_FRONT);
         }
 
-        std::visit(PayloadVisitor{out, ev, stamp}, ev.payload);
+        std::visit(PayloadVisitor{out, ev, stamp, include_scene}, ev.payload);
     }
 
     std::string encode(const graph::Event& ev,
                        const std::string& camera_id,
                        const EventStamp& stamp,
-                       std::string* scene_jpeg_out) {
+                       std::string* scene_jpeg_out,
+                       bool include_scene) {
         pb::EventDTO dto;
-        toDto(ev, camera_id, stamp, dto);
+        toDto(ev, camera_id, stamp, dto, include_scene);
         if (scene_jpeg_out) {
             if (dto.has_unknown()) *scene_jpeg_out = dto.unknown().scene_jpeg();
             else scene_jpeg_out->clear();

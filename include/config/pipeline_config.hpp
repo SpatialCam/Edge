@@ -187,6 +187,8 @@ struct PipelineConfig
         // dead-letter. EVENT_BIG_RECORD_BYTES(0 = 끔) / EVENT_BIG_RECORD_MAX_EXHAUSTED
         std::optional<int> big_record_bytes;
         std::optional<int> big_record_max_exhausted;
+        // outbox 대기 수가 이 값 이상이면 새 UnknownDetected 를 장면 없이 넣는다. EVENT_SCENE_SKIP_PENDING (0 = 끔)
+        std::optional<int> scene_skip_pending;
         // UNAUTHENTICATED 재시도 간격 — EventForwarder / ClipUploader 공용
         std::optional<int> auth_retry_base_ms;
         std::optional<int> auth_retry_max_ms;

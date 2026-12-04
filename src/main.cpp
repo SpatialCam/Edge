@@ -1108,12 +1108,21 @@ int main() {
         fp.unavailable_hint = "if the network is up, check TLS: system clock (timedatectl), CA bundle "
                               "GRPC_TLS_CA_FILE, server certificate/name for GRPC_SERVER_ADDRESS (gRPC's own "
                               "'Handshake failed' lines in this log give the reason)";
+    // outbox 가 밀리면(EVENT_SCENE_SKIP_PENDING 이상) 새 UnknownDetected 는 장면 없이 넣는다. 인코더는 전송 워커
+    // 스레드에서 불리므로 저장소(단일 스레드 전제)의 pendingCount 를 여기서 읽어도 된다.
+    transmit::SceneBacklogGuard::Params sgp;
+    if (xt.scene_skip_pending) sgp.skip_pending = *xt.scene_skip_pending;
+    transmit::SceneBacklogGuard scene_guard(sgp);
+    spdlog::info("transmit: UnknownDetected is stored without scene_jpeg while the outbox holds >= {} events (0 = off)",
+                 sgp.skip_pending);
     transmit::EventForwarder transmit_worker(
         fp, event_queue, grpc_agent, event_store,
-        [camera_id, &scene_memo](const graph::Event& ev, const transmit::EventStamp& st) {
+        [camera_id, event_store, &scene_memo, &scene_guard](const graph::Event& ev, const transmit::EventStamp& st) {
             scene_memo = {};
             const auto* u = std::get_if<graph::UnknownData>(&ev.payload);
             if (!u || u->scene.empty()) return transmit::encode(ev, camera_id, st);
+            if (scene_guard.shouldSkip(event_store ? event_store->pendingCount() : -1))
+                return transmit::encode(ev, camera_id, st, nullptr, false);
             scene_memo.pixels = u->scene.data;
             return transmit::encode(ev, camera_id, st, &scene_memo.jpeg);
         });

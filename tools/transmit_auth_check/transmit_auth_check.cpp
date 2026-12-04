@@ -25,6 +25,8 @@
 //  19) 큰 레코드 안전망: 1 MiB 넘는 같은 레코드가 RESOURCE_EXHAUSTED 5 번 → dead-letter(필터 적용) + 다음 레코드 진행 +
 //      warn 에 크기, 작은 레코드는 몇 번이든 재시도, 4 번 뒤 Ok·중간에 다른 Transient 가 끼면 dead-letter 아님,
 //      메모리 모드는 폐기, 0 = 끔
+//  20) outbox 밀림 보호(SceneBacklogGuard): 대기 수 ≥ 기준이면 장면을 빼고(첫 건 warn 1회, 주기 요약, 내려오면 info 1회),
+//      0 = 끔, 대기 수 모름(음수)은 싣는다 / EventForwarder + 가짜 저장소: 기준을 넘은 뒤 수용한 Unknown 만 장면 없음
 //   9) ClipUploader + 가짜 sender (메모리 스풀): Unauthorized 면 보관, 보류 시각 전 step 은 전송 안 함, 간격 ×2,
 //      성공 후 배출, dead 0 / 종료 중 도착한 Unauthorized = cancelled / 스레드 모드 + notify
 //  13) ClipUploader Transient 로그: 한 클립만 계속 실패하고 다른 클립은 나가면 keeping/reachable 이 번갈아
@@ -43,6 +45,7 @@
 #include "graph/spatio_temporal_graph.hpp"
 #include "transmit/auth_gate.hpp"
 #include "transmit/event_forwarder.hpp"
+#include "transmit/event_frames.hpp"
 #include "transmit/grpc_clip_sender.hpp"   // Params 기본값만 ([14]) — 구현(.cpp)은 링크하지 않음
 #include "transmit/grpc_status_policy.hpp"
 #include "transmit/transmit_security.hpp"
@@ -1176,6 +1179,91 @@ namespace {
         spdlog::default_logger()->set_level(lvl);
     }
 
+    // [20] outbox 가 밀리면 새 UnknownDetected 는 장면 없이 (post-freeze F 후속)
+    void testSceneBacklogGuard() {
+        std::printf("[20] SceneBacklogGuard: no scene_jpeg for new UnknownDetected while the outbox is backed up\n");
+        using Guard = transmit::SceneBacklogGuard;
+        using Ms = std::chrono::milliseconds;
+        CHECK(Guard::Params{}.skip_pending == 1000, "default threshold 1000 pending");
+        {
+            LogCapture cap;
+            Guard::Params gp;
+            gp.skip_pending = 3;
+            gp.log_every = Ms(60000);
+            Guard g(gp);
+            const auto t0 = Guard::Clock::now();
+            const bool below = !g.shouldSkip(0, t0) && !g.shouldSkip(2, t0);
+            const bool unknown = !g.shouldSkip(-1, t0);
+            const bool at = g.shouldSkip(3, t0 + Ms(1));
+            bool more = true;
+            for (int i = 0; i < 5; ++i) more = more && g.shouldSkip(10 + i, t0 + Ms(1000 * (i + 1)));
+            CHECK(below && unknown && at && more && g.active() && g.skipped() == 6,
+                  "skips at pending >= 3, not below, not when the count is unknown (skipped %llu)",
+                  (unsigned long long)g.skipped());
+            CHECK(cap.count("warning scene: outbox backlog 3 >= 3") == 1 && cap.count("warning scene:") == 1,
+                  "first skip warns once, quiet inside the summary interval");
+            const bool later = g.shouldSkip(50, t0 + Ms(61001));
+            CHECK(later && cap.count("warning scene: outbox backlog still 50") == 1 &&
+                      cap.count("6 more UnknownDetected without scene_jpeg (7 in this backlog)") == 1,
+                  "summary after 60 s with the count");
+            const bool down = !g.shouldSkip(2, t0 + Ms(62000)) && !g.shouldSkip(1, t0 + Ms(62001));
+            CHECK(down && !g.active() && cap.count("info scene: outbox backlog is down to 2") == 1 &&
+                      cap.count("7 sent without it") == 1,
+                  "below the threshold: cleared, info once");
+            const bool again = g.shouldSkip(3, t0 + Ms(63000));
+            CHECK(again && cap.count("warning scene: outbox backlog 3 >= 3") == 2 && g.skipped() == 8,
+                  "a new backlog warns again (total skipped %llu)", (unsigned long long)g.skipped());
+        }
+        {
+            Guard::Params gp;
+            gp.skip_pending = 0;
+            Guard off(gp);
+            CHECK(!off.shouldSkip(1000000) && off.skipped() == 0, "0 = off");
+        }
+        {
+            // EventForwarder + 가짜 저장소: main 의 인코더와 같은 모양(장면 있는 Unknown → 대기 수 확인 → 장면 유무).
+            // 서버는 계속 Transient(끊김) → outbox 가 쌓인다. 기준 3: 1–3 번째는 장면 있음, 4 번째부터 없음.
+            const auto lvl = spdlog::default_logger()->level();
+            spdlog::default_logger()->set_level(spdlog::level::off);
+            common::BoundedQueue<graph::Event> q(16);
+            FakeSender s;
+            for (int i = 0; i < 400; ++i) s.push(transmit::SendOutcome::Transient);
+            FakeStore store;
+            Guard::Params gp;
+            gp.skip_pending = 3;
+            Guard g(gp);
+            auto p = fastParams();
+            p.backoff_base = std::chrono::milliseconds(200);   // 수용이 전송보다 먼저 끝나게
+            p.backoff_max = std::chrono::milliseconds(200);
+            transmit::EventForwarder f(p, q, s, &store,
+                [&](const graph::Event& ev, const transmit::EventStamp&) {
+                    const auto* u = std::get_if<graph::UnknownData>(&ev.payload);
+                    std::string r = "rec" + std::to_string(ev.timestamp_ns);
+                    if (!u || u->scene.empty()) return r + "|plain";
+                    return r + (g.shouldSkip(store.pendingCount()) ? "|no-scene" : "|scene");
+                });
+            for (int i = 1; i <= 6; ++i) {
+                graph::Event ev;
+                ev.timestamp_ns = static_cast<std::uint64_t>(i);
+                if (i != 5) {   // 5 번째는 다른 종류(Loitering) — 보호와 무관
+                    graph::UnknownData u;
+                    u.scene = cv::Mat(4, 4, CV_8UC3, cv::Scalar(1, 2, 3));
+                    ev.type = graph::EventType::UnknownDetected;
+                    ev.payload = u;
+                }
+                q.push(ev);
+            }
+            runUntil(f, [&] { return f.stats().accepted == 6; }, std::chrono::milliseconds(3000));
+            const std::vector<std::string> want{"rec1|scene", "rec2|scene", "rec3|scene", "rec4|no-scene", "rec5|plain",
+                                                "rec6|no-scene"};
+            CHECK(std::vector<std::string>(store.q.begin(), store.q.end()) == want && g.skipped() == 2,
+                  "forwarder: records accepted at pending >= 3 carry no scene, earlier ones and other types unchanged "
+                  "(skipped %llu)", (unsigned long long)g.skipped());
+            drain(f, q);
+            spdlog::default_logger()->set_level(lvl);
+        }
+    }
+
     void testUploaderUnauthorized() {
         std::printf("[9] ClipUploader: Unauthorized holds clips\n");
         {
@@ -1960,6 +2048,7 @@ int main() {
     testForwarderUnauthorized();
     testForwarderDeadLetterFilter();
     testForwarderBigRecord();
+    testSceneBacklogGuard();
     testUploaderUnauthorized();
     testSharedGate();
     testUploaderTransientLogs();

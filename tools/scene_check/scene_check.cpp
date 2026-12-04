@@ -58,6 +58,7 @@
 //      싣는다 — a) 즉시(해석 프레임) b) 얼굴 대기로 사진 프레임이 바뀌면 장면도 그 프레임(보낸 프레임 아님) c) 관측 단절
 //      d) 프레임 없음 → 빈 값 e) 다른 이벤트의 대표 이미지 규칙은 그대로 f) (USE_GRPC) 매퍼가 scene_jpeg 로 싣고,
 //      인코딩 실패면 비우되 이벤트는 나간다, 크기 상한 없음(1 MB 넘는 장면도 그대로) g) 축소 + JPEG 비용 측정(출력만)
+//      i) include_scene=false(outbox 밀림)면 장면만 빠진 같은 레코드
 //      h) dead-letter 용 사본(stripSceneForDeadLetter): 장면만 빠지고 snapshot 등은 그대로, 장면 없는 레코드는 바이트 동일
 //
 // 실행: ./scene_check   (실패 시 exit 1)
@@ -3295,6 +3296,15 @@ namespace {
                 memo = "stale";
                 const std::string l_bytes = transmit::encode(l, "cam-1", st, &memo);
                 CHECK(memo.empty(), "f: other event types hand back no scene");
+
+                // i) include_scene = false(outbox 가 밀림): 장면만 빠지고 나머지는 같은 레코드
+                memo = "stale";
+                const std::string skipped = transmit::encode(e, "cam-1", st, &memo, false);
+                CHECK(dto.ParseFromString(skipped) && dto.unknown().scene_jpeg().empty() && memo.empty() &&
+                          !dto.unknown().snapshot_jpeg().empty() &&
+                          skipped == transmit::stripSceneForDeadLetter(transmit::encode(e, "cam-1", st)),
+                      "i: include_scene=false -> no scene_jpeg, nothing handed back, the rest identical (%zu bytes)",
+                      skipped.size());
 
                 // h) dead-letter 용 사본: 장면만 빠지고 나머지는 그대로. 장면이 없는 레코드·깨진 bytes 는 바이트 단위로 같다
                 const std::string with_scene = transmit::encode(e, "cam-1", st);
