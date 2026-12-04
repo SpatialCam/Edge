@@ -77,7 +77,7 @@
 //      c) 억제 시간(2 s)이 지난 뒤 누운 채 다시 옮겨 가 멈춤 → SETTLED, 출발점은 누운 자리(억제가 A 를 소비)
 //      d) 일어서서 걸어가 멈춤 → 5 s 안이어도 SETTLED e) 누운 채 왼쪽 변에서 소멸 → EXITED 없음(끔이면 있음)
 //      f) Fall·Loitering 은 그대로 g) 기본값 5
-//  30) Transit 시각 = 출발(EVENT_LEAD_TRANSIT_DEPART_SEC 0.5 / EVENT_TRANSIT_BACK_MAX_SEC 6): a) 같은 출발, 간 거리만 다름
+//  30) Transit 시각 = 출발(EVENT_LEAD_TRANSIT_DEPART_SEC 0.5 / EVENT_TRANSIT_BACK_MAX_SEC 5): a) 같은 출발, 간 거리만 다름
 //      (320·640 px) → 판정은 달라도 시각 = 마지막 반경 내 관측 − 0.5 s b) lead 0·1.0 c) 상한: 판정 − 시각이 넘으면 판정 − 상한,
 //      상한 0 이면 시각 = 판정 d) ExitedFrame: 이동 중 이탈(보존된 출발점)도 출발 기준, 상한은 마지막 관측 기준
 //      e) 같은 도착의 STARTED 보다 앞, present 는 판정 프레임 그대로 f) 입장 구간이 출발점이면 그 구간의 마지막 반경 내 관측
@@ -4111,8 +4111,8 @@ namespace {
         constexpr std::uint64_t kHalf = 500'000'000ULL;
         {
             const graph::SpatioTemporalGraph::Params d{};
-            CHECK(d.lead_transit_depart_sec == 0.5f && d.transit_back_max_sec == 6.0f,
-                  "30g: defaults lead_transit_depart %.1f (0.5), transit_back_max %.1f (6.0)", d.lead_transit_depart_sec,
+            CHECK(d.lead_transit_depart_sec == 0.5f && d.transit_back_max_sec == 5.0f,
+                  "30g: defaults lead_transit_depart %.1f (0.5), transit_back_max %.1f (5.0)", d.lead_transit_depart_sec,
                   d.transit_back_max_sec);
         }
         {   // a) 같은 출발(프레임 10), 간 거리만 다름(320 / 640 px): 판정은 늦어져도 시각은 같은 출발 − 0.5 s.

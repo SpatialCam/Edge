@@ -422,14 +422,14 @@ namespace edge::graph {
             //    0.5 s 까지는 38건 모두 출발 ±0.5 s 안이고 1.0 s 면 3건뿐이다. lead_loiter 와 같은 값.
             //  - transit_back_max: 판정 − 시각의 상한(초). 멀리 천천히 간 이동은 출발이 오래전이라, 그대로 두면 클립
             //    (시각 − PRE ~ 판정 + POST)이 길어지고 서버의 unknown-N as-of 여유(이벤트 시각 + 5 s)를 넘는다. 넘으면 시각 =
-            //    판정 − 상한(출발보다 늦은 시각). 12/3 재생: 판정 − 시각 중앙값 2.4 s, 최대 5.2 s → 6 s 에 걸린 것 없음.
+            //    판정 − 상한(출발보다 늦은 시각). 12/3 재생: 판정 − 시각 중앙값 2.4 s, 최대 5.2 s → 5 s 상한에 1건 걸림(시각 0.2 s 늦어짐).
             //    0 이면 시각 = 판정. 출발을 모르면(방어: 0) 판정 − lead.
             //  - box·keyframe·장면(present)·가구 위치는 그대로 판정 프레임(Settled) / 마지막 관측(ExitedFrame) 값이다.
             //  - 순서(wall_time): Settled 는 같은 도착 구간의 STARTED(구간 시작 − 0.5 s)보다 앞선다(출발 ≤ 도착 구간 시작).
             //    출발 구간의 Loitering ENDED(= 마지막 반경 내 관측 = 출발)보다는 lead 만큼 앞선다(감수 — 예전에도 Exited 가
             //    ENDED 보다 앞설 수 있었다).
             float lead_transit_depart_sec = 0.5f;
-            float transit_back_max_sec = 6.0f;
+            float transit_back_max_sec = 5.0f;
             // centroid 하강량 / 프레임 높이 ≥ 이 값. 줍기·숙이기(중심 하강 작음) 배제.
             float fall_descent_min = 0.05f;
             // depth_confirmed: 전·후 3D 의 |ΔZ|/Z ≤ 이 값 (같은 거리의 같은 물체).

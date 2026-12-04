@@ -398,7 +398,7 @@ PipelineConfig PipelineConfig::from_env() {
     if (const char* old = std::getenv("EVENT_LEAD_TRANSIT_SEC"); old && *old)
         spdlog::warn("EVENT_LEAD_TRANSIT_SEC={} is ignored: Transit is now stamped at its departure "
                      "(EVENT_LEAD_TRANSIT_DEPART_SEC, default 0.5 s before the last in-radius observation; "
-                     "EVENT_TRANSIT_BACK_MAX_SEC caps judged - time, default 6 s). Remove the old key.", old);
+                     "EVENT_TRANSIT_BACK_MAX_SEC caps judged - time, default 5 s). Remove the old key.", old);
     g.fall_descent_min     = get_env_opt_float("GRAPH_FALL_DESCENT_MIN",     0.0f, 1.0f);
     g.fall_z_consistency   = get_env_opt_float("GRAPH_FALL_Z_CONSISTENCY",   0.0f, 10.0f);
     // Fall 뒤 이 시간 안(그리고 일어서기 전)에는 그 트랙의 Transit 을 내지 않는다. 0 = 끔. 범위 밖은 warn 후 기본값.
