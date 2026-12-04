@@ -46,6 +46,9 @@
 //  25) F1 의 반대(post-freeze V5, move_2d_far_k): a) 3D 는 그대로인데 2D 로 100 px/s 걸어 나감 → STARTED 0 (끔이면 1)
 //      b) 정지 + 박스 중심 100 px 흔들림(< 2R 128) → STARTED 1, 먼 2D 이동 0 c) 기본값 2
 //      d) 정착 뒤 0.4 s 짧게 200 px 나갔다 옴 → 떠남 대기 없이 구간 끝(첫 STARTED 가 늦어짐), 끔이면 떠남 대기가 흡수(3 s 에 STARTED)
+//      e) STARTED 뒤 한 프레임 150 px 튐 → 구간은 끝나지만 F2 가 같은 episode 로 이음(STARTED 1, Ended 0) f) 2D 폴백(3D 없음):
+//      R~2R 사이 0.4 s 는 떠남 대기가 흡수, 한 프레임 150 px 는 바로 끝 g) 떠남 대기 중(2D 폴백, 100 px 밖) 200 px 로 가면
+//      남은 대기를 기다리지 않고 그 프레임에 Ended (끔이면 밖 1 s 뒤) h) k 0~1 사이는 1 로(0 = 끔)
 //  20) Re-ID 겹침 게이트(함께 보였던 트랙만) · observe margin(경계 매칭은 touch 만)
 //  21) Re-ID 리뷰 후속: a) 얼린 박스의 함께 보인 시간 경계 0.4 s / 0.5 s b) 1~2 프레임 깜빡임 트랙은 막지 않음
 //      c) 게이트에 막힌 트랙의 Fall 은 그 프레임에 바로, profile 빈 값 (d = touch 횟수, [20] 의 20e 에 합침) e) warm-up 은 시간 기준(10·20·5 fps),
@@ -987,6 +990,116 @@ namespace {
               lv_on, fs_on);
         CHECK(lv_off == 0 && fs_off > 0 && fs_off < 3.5, "25d control (k 0): leave-wait absorbs it: leaves=%lld, STARTED judged %.1f s (want 0, < 3.5)",
               lv_off, fs_off);
+    }
+
+    // 25e–h: 먼 2D 이동의 빠진 경우들(N8). 박스는 넓게(300 px). 한 프레임에 200 px 를 뛰면 IoU 0.2 로 새 트랙이 되므로 한 프레임 튐은 150 px.
+    void testFar2DMore() {
+        std::printf("[25+] far 2D move: F2 continuation, 2D fallback, during the leave-wait, k range\n");
+        // e: 3D 고정. 4 s 정지(STARTED) → 한 프레임 150 px 튐 → 다시 제자리. far2d 로 구간이 끝나도 F2 가 잇는다.
+        {
+            auto p = baseParams();
+            p.loiter_dwell_sec = 3.0f;
+            p.settle_sec = 1.0f;
+            p.move_2d_far_k = 2.0f;
+            graph::SpatioTemporalGraph g(kW, kH, p);
+            std::vector<Event> all;
+            for (int i = 0; i < 100; ++i) {
+                const int x = 300 + (i == 40 ? 150 : 0);   // 150 px: 2R 128 초과, IoU 0.33 으로 같은 트랙
+                std::vector<inference::Detection> d{detP(x, 200, 300, 400, 0.02f, -0.05f, 0.40f)};
+                for (auto& e : g.update(d, (i + 1) * kStep)) all.push_back(std::move(e));
+            }
+            const auto c = countFrag(all);
+            const auto st = g.settleStats();
+            CHECK(st.far_2d_leaves == 1 && st.merged == 1 && c.started == 1 && c.ended == 0,
+                  "25e one-frame 150 px jump after STARTED: leaves=%lld merged=%lld started=%d ended=%d (want 1/1/1/0, F2 joins)",
+                  st.far_2d_leaves, st.merged, c.started, c.ended);
+        }
+        // f: 2D 폴백(3D 없음). 1.5 s 정지 → off px 를 n 프레임 → 제자리. 첫 STARTED 판정 시각과 즉시 떠남 수.
+        auto fallback = [](int off, int n, double* first_started, long long* leaves, long long* far_moves) {
+            auto p = baseParams();
+            p.loiter_dwell_sec = 3.0f;
+            p.settle_sec = 1.0f;
+            p.move_2d_far_k = 2.0f;
+            graph::SpatioTemporalGraph g(kW, kH, p);
+            *first_started = -1.0;
+            for (int i = 0; i < 100; ++i) {
+                const int x = 300 + ((i >= 15 && i < 15 + n) ? off : 0);
+                std::vector<inference::Detection> d{det(x, 200, 300, 400)};
+                for (auto& e : g.update(d, (i + 1) * kStep)) {
+                    if (*first_started < 0 && e.type == EventType::Loitering &&
+                        std::get<graph::LoiteringData>(e.payload).phase == graph::LoiterPhase::Started)
+                        *first_started = e.judged_ns / 1e9;
+                }
+            }
+            *leaves = g.settleStats().far_2d_leaves;
+            *far_moves = g.settleStats().far_2d_moves;
+        };
+        {
+            double fs_near = 0, fs_far = 0;
+            long long lv_near = 0, lv_far = 0, fm_near = 0, fm_far = 0;
+            fallback(100, 4, &fs_near, &lv_near, &fm_near);   // R 64 < 100 < 2R 128, 0.4 s < 떠남 대기 1 s
+            fallback(150, 1, &fs_far, &lv_far, &fm_far);
+            CHECK(lv_near == 0 && fs_near > 0 && fs_near < 3.5,
+                  "25f 2D fallback, 100 px for 0.4 s: leave-wait absorbs it: leaves=%lld, STARTED judged %.1f s (want 0, < 3.5)",
+                  lv_near, fs_near);
+            // far_2d_moves 는 "3D 로는 안인데 2D 로 멀리"만 센다 → 2D 폴백에서는 0 (이미 이동으로 판정됨)
+            CHECK(lv_far == 1 && fs_far > 4.5 && fm_far == 0,
+                  "25f 2D fallback, one frame at 150 px: leaves=%lld, STARTED judged %.1f s, far_2d_moves=%lld (want 1, > 4.5, 0)",
+                  lv_far, fs_far, fm_far);
+        }
+        // g: 2D 폴백, F2 끔(Ended 가 판정 프레임에 바로 나옴). 4 s 정지(STARTED) → 4.0 s 부터 100 px 밖(떠남 대기 시작)
+        //    → 4.3 s 부터 200 px. 켬: 200 px 첫 프레임(4.3 s)에 Ended. 끔: 밖 1 s 뒤(5.0 s).
+        auto during = [](float k, double* ended_at, long long* leaves) {
+            auto p = baseParams();
+            p.loiter_dwell_sec = 3.0f;
+            p.settle_sec = 1.0f;
+            p.loiter_merge_sec = 0.0f;
+            p.move_2d_far_k = k;
+            graph::SpatioTemporalGraph g(kW, kH, p);
+            *ended_at = -1.0;
+            for (int i = 0; i < 80; ++i) {
+                const int x = 300 + (i >= 43 ? 200 : i >= 40 ? 100 : 0);
+                std::vector<inference::Detection> d{det(x, 200, 300, 400)};
+                for (auto& e : g.update(d, (i + 1) * kStep)) {
+                    if (*ended_at < 0 && e.type == EventType::Loitering &&
+                        std::get<graph::LoiteringData>(e.payload).phase == graph::LoiterPhase::Ended)
+                        *ended_at = (i + 1) * 0.1;
+                }
+            }
+            *leaves = g.settleStats().far_2d_leaves;
+        };
+        {
+            double on = 0, off = 0;
+            long long lv_on = 0, lv_off = 0;
+            during(2.0f, &on, &lv_on);
+            during(0.0f, &off, &lv_off);
+            CHECK(lv_on == 1 && on > 4.35 && on < 4.45,
+                  "25g far 2D during the leave-wait ends at once: leaves=%lld, Ended emitted at %.1f s (want 1, 4.4)", lv_on, on);
+            CHECK(lv_off == 0 && off > 5.05 && off < 5.15,
+                  "25g control (k 0): Ended after 1 s outside: leaves=%lld, emitted at %.1f s (want 0, 5.1)", lv_off, off);
+        }
+        // h: k 범위 — 0 과 1 사이는 1 로 쓴다(0 = 끔). 3D 고정, 정착 뒤 한 프레임 100 px(R 64 < 100 < 2R 128) 튐:
+        //    k 0.5 → 1 로 올라가 64 px 기준 → 떠남 1. k 0 → 꺼짐. k 0.5 가 그대로 쓰였다면(32 px) 40 px 튐에도 떠나야 한다.
+        auto kjump = [](float k, int off) {
+            auto p = baseParams();
+            p.loiter_dwell_sec = 3.0f;
+            p.settle_sec = 1.0f;
+            p.move_2d_far_k = k;
+            graph::SpatioTemporalGraph g(kW, kH, p);
+            for (int i = 0; i < 40; ++i) {
+                const int x = 300 + (i == 20 ? off : 0);
+                std::vector<inference::Detection> d{detP(x, 200, 300, 400, 0.02f, -0.05f, 0.40f)};
+                g.update(d, (i + 1) * kStep);
+            }
+            return g.settleStats().far_2d_leaves;
+        };
+        const auto prev = spdlog::get_level();
+        spdlog::set_level(spdlog::level::err);   // k 0.5 의 warn(의도된 것)을 시험 출력에서 가린다
+        const long long h_half_100 = kjump(0.5f, 100), h_half_40 = kjump(0.5f, 40);
+        spdlog::set_level(prev);
+        CHECK(h_half_100 == 1 && h_half_40 == 0 && kjump(1.0f, 100) == 1 && kjump(0.0f, 100) == 0,
+              "25h k 0.5 is used as 1: 100 px jump leaves=%lld (want 1), 40 px jump leaves=%lld (want 0); k 0 = off",
+              h_half_100, h_half_40);
     }
 
     void testFragmentation() {
@@ -3253,6 +3366,7 @@ int main() {
     testFacePhoto();
     testProfileSyncGraph();
     testFar2DMove();
+    testFar2DMore();
     testUnknownScene();
 #ifdef USE_GRPC
     testMapper();

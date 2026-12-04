@@ -145,7 +145,8 @@ namespace edge::graph {
           loiter_leave_ns_(toNs(std::max(0.0f, params.loiter_leave_sec))),
           loiter_merge_ns_(toNs(std::max(0.0f, params.loiter_merge_sec))),
           move_require_2d_(params.move_require_2d),
-          move_2d_far_k_(std::max(0.0f, params.move_2d_far_k)),
+          // 0 이하 = 끔, 아니면 1 이상(1 미만이면 2D 반경 안의 움직임까지 "먼 이동"이 되어 F1 과 어긋난다)
+          move_2d_far_k_(params.move_2d_far_k > 0.0f ? std::max(1.0f, params.move_2d_far_k) : 0.0f),
           radius_box_k_(std::max(0.0f, params.radius_box_k)),
           radius_max_px_(static_cast<float>(frame_width) * std::max(0.0f, params.radius_max_ratio)),
           radius_box_f1_only_(params.radius_box_f1_only),
@@ -189,6 +190,9 @@ namespace edge::graph {
         if (settle_ns_ >= loiter_dwell_ns_)
             spdlog::warn("graph: settle_sec >= loiter_dwell_sec — Transit/Loitering "
                          "same-frame collision every settle");
+        if (params.move_2d_far_k > 0.0f && params.move_2d_far_k < 1.0f)
+            spdlog::warn("graph: move_2d_far_k({}) is between 0 and 1 -> 1 (0 = off, otherwise >= 1)",
+                         params.move_2d_far_k);
         if (loiter_leave_ns_ == 0)
             spdlog::info("graph: loiter_leave_sec=0 — settled segments end on the first "
                          "out-of-radius frame (no hysteresis)");

@@ -344,6 +344,11 @@ PipelineConfig PipelineConfig::from_env() {
     g.loiter_merge_sec     = get_env_opt_float("GRAPH_LOITER_MERGE_SEC",     0.0f,  60.0f);
     if (const auto m2 = get_env_opt_int("GRAPH_MOVE_REQUIRE_2D", 0, 1)) g.move_require_2d = (*m2 == 1);
     g.move_2d_far_k        = get_env_opt_float("GRAPH_MOVE_2D_FAR_K",        0.0f,  10.0f);
+    // 0 = 끔, 아니면 1 이상. 0 과 1 사이면 "먼 이동" 기준이 2D 반경보다 작아져 F1(2D 반경 안 = 이동 아님)과 어긋난다 → 1 로.
+    if (g.move_2d_far_k && *g.move_2d_far_k > 0.0f && *g.move_2d_far_k < 1.0f) {
+        spdlog::warn("GRAPH_MOVE_2D_FAR_K={} is between 0 and 1 (0 = off, otherwise >= 1) -> 1", *g.move_2d_far_k);
+        g.move_2d_far_k = 1.0f;
+    }
     g.radius_box_k         = get_env_opt_float("GRAPH_RADIUS_BOX_K",         0.0f,  1.0f);
     g.radius_max_ratio     = get_env_opt_float("GRAPH_RADIUS_MAX_RATIO",     0.001f, 1.0f);
     if (const char* sc = std::getenv("GRAPH_RADIUS_BOX_SCOPE"); sc && *sc) {

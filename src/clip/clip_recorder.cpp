@@ -68,17 +68,25 @@ namespace edge::clip {
             const std::uint64_t judged = std::max(req.event_ts_ns, req.judged_ts_ns);
             const std::uint64_t until = judged + p_.post_ns;
             const std::uint64_t hold = p_.merge ? p_.merge_tol_ns : 0;
+            if (p_.merge) {
+                // 같은 id 재요청: 이미 열린 클립(대표든 extra 든)에 있으면 아무것도 하지 않는다. 상한·판정 차·트랙 검사보다
+                // 먼저, 모든 열린 세션을 본다 — 아니면 상한이 찬 세션의 재요청이 새 세션(같은 id 의 두 번째 클립)을 열거나
+                // 다른 세션에 extra 로 붙는다. 합쳐진 것이 아니므로 merged 가 아니라 duplicate 로 센다.
+                for (const auto& s : open_) {
+                    if (req.event_id == s.clip.req.event_id ||
+                        std::find(s.clip.extra_event_ids.begin(), s.clip.extra_event_ids.end(), req.event_id) !=
+                            s.clip.extra_event_ids.end()) {
+                        ++st_.duplicate;
+                        spdlog::debug("clip: {} requested again while its clip is open -> ignored", req.event_id);
+                        return true;
+                    }
+                }
+            }
             if (p_.merge && ring_.newest_ns() <= until + hold) {
                 auto diff = [](std::uint64_t a, std::uint64_t b) { return a > b ? a - b : b - a; };
                 for (auto& s : open_) {
                     if (s.clip.extra_event_ids.size() >= p_.merge_max_extra) continue;
                     if (diff(s.judged_ns, judged) > p_.merge_tol_ns) continue;
-                    if (req.event_id == s.clip.req.event_id ||
-                        std::find(s.clip.extra_event_ids.begin(), s.clip.extra_event_ids.end(), req.event_id) !=
-                            s.clip.extra_event_ids.end()) {
-                        ++st_.merged;   // 같은 id 재요청: 이미 이 클립에 있음
-                        return true;
-                    }
                     // S3: 다른 트랙(둘 다 앎)이고 둘 다 keyframe 이 있으면 합치지 않는다 — 합치면 extra 가 되는 쪽의
                     // 사진(다른 사람)이 버려진다. 한쪽만 있으면 아래에서 있는 쪽이 대표가 된다.
                     if (req.track_id >= 0 && s.clip.req.track_id >= 0 && req.track_id != s.clip.req.track_id &&
@@ -88,21 +96,35 @@ namespace edge::clip {
                         continue;
                     }
                     // 합집합 시작: 더 이른 시작이면 링에서 세션 첫 패킷 앞까지 덧붙인다(키프레임부터 연속)
+                    // 로그용: 합치기 전 세션의 요청 시작·끝과의 차(아래에서 target_ns·until_ns 를 바꾸기 전에 계산)
+                    const double start_diff_s = (static_cast<double>(target) - static_cast<double>(s.target_ns)) / 1e9;
+                    const double end_diff_s = (static_cast<double>(until) - static_cast<double>(s.until_ns)) / 1e9;
                     if (target < s.target_ns && !s.clip.packets.empty()) {
                         const std::uint64_t first = s.clip.packets.front()->pts_steady_ns;
-                        ClipRing::Slice sl = ring_.from(target);
-                        std::vector<PacketPtr> head;
-                        for (auto& pk : sl.packets) {
-                            if (pk->pts_steady_ns >= first) break;
-                            head.push_back(pk);
+                        // 세션 첫 패킷(키프레임)이 이미 target 이전이면 덧붙일 것이 없다
+                        if (first > target) {
+                            ClipRing::Slice sl = ring_.from(target);
+                            std::vector<PacketPtr> head;
+                            for (auto& pk : sl.packets) {
+                                if (pk->pts_steady_ns >= first) break;
+                                head.push_back(pk);
+                            }
+                            if (!head.empty()) s.clip.packets.insert(s.clip.packets.begin(), head.begin(), head.end());
+                            // 링에 target 이전 키프레임이 더는 없다(링이 짧음·세션이 링보다 오래됨) → 요청한 시작보다 늦게
+                            // 시작하는 클립 = 새 세션에서 Slice.truncated 를 받는 것과 같은 표시
+                            if (s.clip.packets.front()->pts_steady_ns > target) {
+                                s.clip.truncated = true;
+                                spdlog::info("clip: {} joins {} but the ring no longer reaches its start -> clip starts "
+                                             "{:.1f}s after requested (truncated)",
+                                             req.event_id, s.clip.req.event_id,
+                                             (s.clip.packets.front()->pts_steady_ns - target) / 1e9);
+                            }
                         }
-                        if (!head.empty()) s.clip.packets.insert(s.clip.packets.begin(), head.begin(), head.end());
                         s.target_ns = target;
                     }
                     spdlog::debug("clip: {} merged into {} (judged diff {:.2f}s, start {:+.2f}s, end {:+.2f}s)",
-                                  req.event_id, s.clip.req.event_id, diff(s.judged_ns, judged) / 1e9,
-                                  (static_cast<double>(target) - static_cast<double>(s.target_ns)) / 1e9,
-                                  (static_cast<double>(until) - static_cast<double>(s.until_ns)) / 1e9);
+                                  req.event_id, s.clip.req.event_id, diff(s.judged_ns, judged) / 1e9, start_diff_s,
+                                  end_diff_s);
                     s.until_ns = std::max(s.until_ns, until);
                     // 대표: keyframe 있는 쪽 > priority 큰 쪽 > 먼저 연 쪽
                     const auto rank = [](const ClipRequest& r) {
@@ -132,7 +154,6 @@ namespace edge::clip {
             Session s;
             // 끝 = 판정 + POST. Fall·STARTED 는 발생(onset)이 판정보다 일러 클립이 넘어지는·머무는 과정 전체를 덮는다.
             s.until_ns = until;
-            s.base_until_ns = until;
             s.target_ns = target;
             s.judged_ns = judged;
             // 이벤트가 늦게 도착해(트랙 소멸 ENDED 는 max_missed_sec 만큼 늦음) 링이 이미 POST 를 넘었으면

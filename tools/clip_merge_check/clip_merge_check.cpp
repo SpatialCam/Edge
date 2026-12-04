@@ -16,6 +16,9 @@
 //      끝 전에 닫히면 truncated, 병합 끔에서 끝 전 flush 도 truncated(그대로)
 //   l) S3(ClipRequest.track_id): 다른 트랙 + 둘 다 keyframe → 따로(각자 자기 keyframe), 다른 트랙 + 한쪽만 keyframe → 1 클립
 //      (있는 쪽이 대표, 누가 먼저 왔든), 같은 트랙·트랙 모름 → 예전 규칙 그대로, 막힌 세션을 건너뛰고 같은 트랙 세션에 합침
+//   m) 리뷰 후속(N3–N6·N8): 대표가 바뀐 뒤 wall 환산이 새 대표 기준으로 일관, 연장된 세션은 첫 끝 + 2 × tol 안에 마감,
+//      대기 중 flush·tick·재시작 마감은 끝 뒤 패킷을 잘라냄, 링이 짧아 앞을 못 덧붙이면 truncated, 같은 id 재요청은
+//      extra·merged 로 세지 않음(상한이 찬 세션이어도 새 세션을 열지 않음), 대표가 바뀐 뒤 세 번째 요청(비교 기준 = 첫 요청의 판정)
 #include "clip/clip_recorder.hpp"
 
 #include <spdlog/spdlog.h>
@@ -369,6 +372,137 @@ int main() {
             CHECK(r.done.size() == 2 && a && b && a->extra_event_ids == std::vector<std::string>{"c"} &&
                       b->extra_event_ids == std::vector<std::string>{"b1"} && b->req.keyframe_jpeg == "jpegB2",
                   "l7 skip the blocked session: %zu clips (want 2: a1+c, b2+b1)", r.done.size());
+        }
+    }
+    std::printf("[m] review follow-ups: primary swap, close bound, trim, short ring, duplicate id\n");
+    {
+        auto mk = [](const std::string& id, double ev, double judged, int prio, const char* kf, int trk = -1) {
+            auto r = req(id, ev, judged);
+            r.priority = prio;
+            r.keyframe_jpeg = kf;
+            r.track_id = trk;
+            return r;
+        };
+        {   // 대표가 바뀌면 wall 환산 기준(event_ts_ns ↔ event_wall_ms)도 새 대표 것으로 통째로 바뀐다
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            auto a = mk("a", 17.5, 19.0, 1, "");
+            auto b = mk("b", 18.0, 19.5, 1, "jpegB");
+            b.event_wall_ms += 7;   // 두 스탬프의 steady→wall 대응이 7 ms 어긋난 경우(스탬프마다 시계를 따로 읽음)
+            const auto b_ev = b.event_ts_ns;
+            const auto b_wall = b.event_wall_ms;
+            r.rec.request(a);
+            r.rec.request(b);
+            r.feedUntil(30 * kSec);
+            const bool one = r.done.size() == 1;
+            const auto* c = one ? &r.done[0] : nullptr;
+            const std::int64_t back_ms = c ? static_cast<std::int64_t>((b_ev - c->start_ns() + 500'000) / 1'000'000) : 0;
+            CHECK(c && c->req.event_id == "b" && c->req.event_ts_ns == b_ev && c->req.event_wall_ms == b_wall &&
+                      c->toWallMs(b_ev) == b_wall && c->toWallMs(c->start_ns()) == b_wall - back_ms,
+                  "m1 primary swap: header times come from the new primary (event wall %lld, start wall = event - %lld ms)",
+                  c ? (long long)c->req.event_wall_ms : -1LL, (long long)back_ms);
+        }
+        {   // 연장: 첫 끝 21.0, 두 번째 끝 23.4 → 마감은 23.4 + tol = 25.9 직후 ≤ 첫 끝 + 2 × tol(26.0)
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            r.rec.request(mk("a", 17.5, 19.0, 1, ""));
+            r.feedUntil(21.4 * kSec);
+            r.rec.request(mk("b", 19.9, 21.4, 1, ""));
+            r.feedUntil(25.85 * kSec);
+            const bool open_before = r.done.empty();
+            r.feedUntil(26.0 * kSec);
+            CHECK(open_before && r.done.size() == 1 && r.done[0].extra_event_ids.size() == 1 &&
+                      endSec(r.done[0]) >= 23.4 - 0.04 && endSec(r.done[0]) <= 23.4 + 0.07,
+                  "m2 extended session: open at 25.85 s %d, closed by first end + 2 x tol (26.0 s) %zu, content ends %.2f s (23.4)",
+                  open_before, r.done.size(), r.done.empty() ? -1.0 : endSec(r.done[0]));
+        }
+        {   // 대기 중(22.5 s) 마감 3종: 끝(21.0) 뒤 패킷은 잘라낸다
+            bool ok = true;
+            double ends[3] = {-1, -1, -1};
+            for (int how = 0; how < 3; ++how) {
+                Rig r(params(true));
+                r.feedUntil(20 * kSec);
+                r.rec.request(mk("a", 17.5, 19.0, 1, ""));
+                r.feedUntil(22.5 * kSec);
+                if (how == 0) r.rec.flush();
+                else if (how == 1) r.rec.tick(40 * kSec);
+                else r.rec.onInputRestart();
+                if (r.done.size() != 1) { ok = false; continue; }
+                ends[how] = endSec(r.done[0]);
+                ok = ok && r.done[0].packets.back()->pts_steady_ns <= 21 * kSec && ends[how] >= 21.0 - 0.04 &&
+                     !r.done[0].truncated && r.rec.stats().open == 0;
+            }
+            CHECK(ok, "m3 closing during the hold trims packets past the end: flush %.2f s, tick %.2f s, restart %.2f s (21.0)",
+                  ends[0], ends[1], ends[2]);
+        }
+        {   // 링 8 s: STARTED(PRE 3, 시작 13.5 → 키프레임 13.0)가 연 세션에 Fall(PRE 8, 시작 10.5)이 붙는다. 20.5 s 의 링은
+            // 12.5 s 부터라 10.5 이전 키프레임이 없다 → 앞을 못 덧붙임 → truncated. 링 30 s 면 덧붙이고 truncated 아님(j2).
+            bool trunc[2] = {false, false};
+            double start[2] = {-1, -1};
+            for (int k = 0; k < 2; ++k) {
+                auto p = params(true);
+                p.ring.window_ns = (k == 0 ? 8 : 30) * kSec;
+                Rig r(p);
+                r.feedUntil(20 * kSec);
+                auto st = mk("started", 16.5, 20.0, 2, "jpeg");
+                st.pre_ns = 3 * kSec;
+                r.rec.request(st);
+                r.feedUntil(20.5 * kSec);
+                r.rec.request(mk("fall", 18.5, 20.5, 3, "jpeg"));
+                r.feedUntil(30 * kSec);
+                if (r.done.size() == 1 && r.done[0].req.event_id == "fall") {
+                    trunc[k] = r.done[0].truncated;
+                    start[k] = r.done[0].start_ns() / 1e9;
+                }
+            }
+            CHECK(trunc[0] && start[0] > 10.5 && !trunc[1] && start[1] > 0 && start[1] <= 10.5 + 1e-6,
+                  "m4 prepend: short ring -> starts %.2f s (> 10.5) truncated %d (want 1); long ring -> starts %.2f s truncated %d (want 0)",
+                  start[0], trunc[0], start[1], trunc[1]);
+        }
+        {   // 같은 id 재요청: 대표·extra 어느 쪽이든 무시(extra 안 늘고 merged 로 안 셈). 상한이 찬 세션이어도 새 세션을 열지 않는다
+            auto p = params(true);
+            p.merge_max_extra = 1;
+            Rig r(p);
+            r.feedUntil(20 * kSec);
+            r.rec.request(mk("x", 17.5, 19.0, 1, ""));
+            r.rec.request(mk("y", 17.6, 19.1, 1, ""));   // extra 1 = 상한
+            const bool again_x = r.rec.request(mk("x", 17.5, 19.0, 1, ""));
+            const bool again_y = r.rec.request(mk("y", 17.6, 19.1, 1, ""));
+            const auto mid = r.rec.stats();
+            r.feedUntil(30 * kSec);
+            const auto st = r.rec.stats();
+            CHECK(again_x && again_y && mid.open == 1 && r.done.size() == 1 &&
+                      r.done[0].extra_event_ids == std::vector<std::string>{"y"},
+                  "m5 same id requested again (session at the extra cap): %zu clip (want 1), extras %zu (want 1)",
+                  r.done.size(), r.done.empty() ? 0 : r.done[0].extra_event_ids.size());
+            CHECK(st.requested == 4 && st.merged == 1 && st.duplicate == 2 && st.completed == 1,
+                  "m5 stats: requested %llu merged %llu duplicate %llu completed %llu (want 4/1/2/1)",
+                  (unsigned long long)st.requested, (unsigned long long)st.merged, (unsigned long long)st.duplicate,
+                  (unsigned long long)st.completed);
+        }
+        {   // 대표가 바뀐 뒤의 요청들: 대표는 다시 바뀔 수 있고, extra 순서는 붙은 순서, 판정 비교는 계속 첫 요청(a 19.0) 기준
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            r.rec.request(mk("a", 17.5, 19.0, 1, "", 1));        // 연 쪽, keyframe 없음
+            r.rec.request(mk("b", 18.0, 19.5, 1, "jpegB", 2));   // keyframe → 대표
+            r.rec.request(mk("c", 18.2, 19.7, 3, "jpegC", 2));   // 같은 트랙(대표 b)·priority 높음 → 다시 대표
+            r.rec.request(mk("d", 18.3, 19.8, 3, "jpegD", 1));   // 대표(트랙 2)와 다른 트랙 + 둘 다 keyframe → 따로
+            r.feedUntil(21.4 * kSec);
+            r.rec.request(mk("e", 19.9, 21.4, 0, "", 9));        // a 와 2.4 s → 합침
+            r.feedUntil(21.6 * kSec);
+            r.rec.request(mk("f", 20.1, 21.6, 0, "", 9));        // a 와 2.6 s(대표 c 와는 1.9 s) → 첫 세션에는 못 붙음
+            r.feedUntil(35 * kSec);
+            const clip::RawClip* c = nullptr;
+            const clip::RawClip* d = nullptr;
+            for (const auto& x : r.done) {
+                if (x.req.event_id == "c") c = &x;
+                if (x.req.event_id == "d") d = &x;
+            }
+            CHECK(r.done.size() == 2 && c && d && c->req.keyframe_jpeg == "jpegC" &&
+                      c->extra_event_ids == (std::vector<std::string>{"a", "b", "e"}) &&
+                      d->extra_event_ids == std::vector<std::string>{"f"},
+                  "m6 requests after a swap: %zu clips (want 2), primary c with extras a,b,e %d, d with extra f %d",
+                  r.done.size(), c ? (int)c->extra_event_ids.size() : -1, d ? (int)d->extra_event_ids.size() : -1);
         }
     }
     std::printf("[k] S1: closing during the merge hold -> truncated only if the packets stop before the end\n");

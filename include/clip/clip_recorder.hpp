@@ -128,6 +128,8 @@ namespace edge::clip {
             std::uint64_t requested = 0, completed = 0, truncated = 0;
             std::uint64_t no_data = 0, rejected_busy = 0;
             std::uint64_t merged = 0;   // 새 세션 대신 열린 세션에 합쳐진 요청 (requested 에 포함, completed 에는 없음)
+            // 병합 켬: 이미 열린 클립에 있는 event_id 의 재요청(무시됨). requested 에 포함, merged·completed 에는 없음
+            std::uint64_t duplicate = 0;
             std::size_t open = 0, ring_packets = 0, ring_bytes = 0;
             double ring_span_sec = 0.0;
         };
@@ -136,9 +138,10 @@ namespace edge::clip {
     private:
         struct Session {
             RawClip clip;
-            std::uint64_t until_ns = 0;     // event + POST
-            std::uint64_t target_ns = 0;    // 요청한 시작(발생 − PRE) — 병합 비교 기준(실제 시작은 그 전 키프레임)
-            std::uint64_t base_until_ns = 0;  // 첫 요청의 끝
+            std::uint64_t until_ns = 0;     // 끝 = 판정 + POST. 병합되면 합쳐진 요청 중 가장 늦은 끝
+            // 요청한 시작(발생 − PRE). 병합되면 가장 이른 것(합집합 — 더 이른 요청이 오면 링에서 앞을 덧붙임).
+            // 실제 시작은 그 이전 키프레임. 병합 비교 기준이 아니다(비교는 judged_ns).
+            std::uint64_t target_ns = 0;
             std::uint64_t judged_ns = 0;      // 첫 요청의 판정 시각 — 병합 비교 기준(연쇄 병합으로 tol 이상 늘어나지 않음)
         };
         void complete(Session& s, bool truncated, std::vector<RawClip>& out);
