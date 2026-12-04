@@ -1,5 +1,7 @@
 #include "clip/stay_packager.hpp"
 
+#include "clip/fmp4_segment.hpp"
+
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -108,6 +110,27 @@ namespace edge::clip {
         return m;
     }
 
+    bool StayPackager::verifyMuxed(SegmentFormat format, const MuxedSegment& muxed, std::size_t packets, std::string* why) {
+        std::string w;
+        std::size_t got = 0;
+        bool ok = false;
+        if (format == SegmentFormat::Ts) {
+            const auto chk = verifyTsSegment(muxed.bytes, &w);
+            ok = chk.has_value();
+            if (chk) got = chk->frames;
+        } else {
+            const auto chk = verifyFmp4Segment(muxed.bytes, muxed.init_size, &w);
+            ok = chk.has_value();
+            if (chk) got = chk->samples;
+        }
+        if (ok && got != packets) {
+            ok = false;
+            w = "count mismatch: " + std::to_string(got) + " frames";
+        }
+        if (!ok && why) *why = w;
+        return ok;
+    }
+
     void StayPackager::process(RawSegment&& s) {
         if (s.packets.empty()) return;
 
@@ -128,15 +151,11 @@ namespace edge::clip {
             return;
         }
 
-        bool verify_failed = false;
-        if (p_.format == SegmentFormat::Ts) {
-            std::string why;
-            const auto chk = verifyTsSegment(muxed->bytes, &why);
-            verify_failed = !chk || chk->frames != s.packets.size();
-            if (verify_failed)
-                spdlog::error("clip stay: {} ts structure check failed ({}; frames {} of {} packets)", s.eventId(),
-                              chk ? "count mismatch" : why, chk ? chk->frames : 0, s.packets.size());
-        }
+        std::string why;
+        const bool verify_failed = !verifyMuxed(p_.format, *muxed, s.packets.size(), &why);
+        if (verify_failed)
+            spdlog::error("clip stay: {} {} structure check failed ({}; {} packets)", s.eventId(),
+                          segmentFormatName(p_.format), why, s.packets.size());
 
         const ClipMeta m = makeMeta(p_, s, *muxed);
         const std::size_t bytes = muxed->bytes.size();

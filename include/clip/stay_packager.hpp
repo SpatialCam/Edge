@@ -24,7 +24,8 @@ namespace edge::clip {
      *
      * mux 실패: 그 조각을 버린다(raw H.264 로 후퇴하지 않는다 — 조각의 content_type 은 두 형식뿐). 서버는 빠진 index 를
      * "그 구간 없음"으로 본다. error 로그 + mux_failed 통계.
-     * 구조 검사(TS): verifyTsSegment + 프레임 수 = 패킷 수. 틀려도 보낸다(이벤트 클립과 같은 원칙) — error 와 verify_failed.
+     * 구조 검사(verifyMuxed): TS 는 verifyTsSegment, fMP4 는 verifyFmp4Segment(bytes, init_size) + 프레임 수 = 패킷 수.
+     * 틀려도 보낸다(이벤트 클립과 같은 원칙, 두 형식 같음) — error 와 verify_failed.
      *
      * 스풀 키: event_id = "<run>-s<index>", 시각 = start_wall_ms → 스풀 이름순 = 시간순(FIFO 스풀이 오래된 조각부터 보낸다).
      * 종료: stop() 은 큐에 남은 조각을 전부 처리한 뒤 끝낸다 → recorder.flush() → stop() 순서면 마지막 조각까지 디스크에 남는다.
@@ -61,6 +62,9 @@ namespace edge::clip {
 
         // RawSegment → 메타(순수: mux 결과만 더 받는다). 계약의 한곳 — event_id·event_wall_ms·빈 keyframe/extra.
         static ClipMeta makeMeta(const Params& p, const RawSegment& s, const MuxedSegment& muxed);
+
+        // mux 결과의 구조 검사(순수). 형식에 맞는 검사 + 프레임(샘플) 수 = packets. 틀리면 false + why.
+        static bool verifyMuxed(SegmentFormat format, const MuxedSegment& muxed, std::size_t packets, std::string* why = nullptr);
 
         Stats stats() const;
 

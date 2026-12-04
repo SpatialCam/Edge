@@ -726,6 +726,34 @@ namespace {
                 CHECK(it2 && it2->ext == ".mp4" && enc2.metas.size() == 1 && enc2.metas[0].content_type == "video/mp4" &&
                           enc2.metas[0].segment_init_size > 0,
                       "fmp4 segment spooled as .mp4 with its init size");
+                CHECK(pf.stats().verify_failed == 0 && pf.stats().packaged == 1, "a good fmp4 segment passes the structure check");
+            }
+        }
+        // fMP4 구조 검사: 좋은 조각은 통과, 깨진 조각·init 크기 불일치·샘플 수 불일치는 실패(process 가 verify_failed 로 센다)
+        {
+            clip::SegmentMuxRequest rq;
+            rq.packets = &sg.packets;
+            rq.run_base_ns = sg.run_base_ns;
+            rq.segment_index = 1;
+            rq.end_ns = sg.end_ns;
+            std::string err, why;
+            auto mx = clip::muxSegment(clip::SegmentFormat::Fmp4, rq, &err);
+            if (mx) {
+                const std::size_t n = sg.packets.size();
+                CHECK(clip::StayPackager::verifyMuxed(clip::SegmentFormat::Fmp4, *mx, n, &why), "good fmp4 segment verifies (%s)",
+                      why.c_str());
+                clip::MuxedSegment bad = *mx;
+                bad.bytes.resize(bad.bytes.size() - 7);   // mdat 가 잘림
+                why.clear();
+                CHECK(!clip::StayPackager::verifyMuxed(clip::SegmentFormat::Fmp4, bad, n, &why) && !why.empty(),
+                      "a truncated fmp4 segment fails the check with a reason");
+                bad = *mx;
+                bad.init_size += 8;                        // 헤더의 segment_init_size 와 실제 init 이 다름
+                CHECK(!clip::StayPackager::verifyMuxed(clip::SegmentFormat::Fmp4, bad, n), "an init size mismatch fails the check");
+                why.clear();
+                CHECK(!clip::StayPackager::verifyMuxed(clip::SegmentFormat::Fmp4, *mx, n + 1, &why) && contains(why, "count"),
+                      "a sample count mismatch fails the check");
+                CHECK(!clip::StayPackager::verifyMuxed(clip::SegmentFormat::Ts, *mx, n), "fmp4 bytes do not pass as TS");
             }
         }
         // 워커 경로: submit → stop(drain) 뒤 스풀에 있다
