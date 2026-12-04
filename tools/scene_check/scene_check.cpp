@@ -799,11 +799,13 @@ namespace {
         auto* rem = resp.add_changes();
         rem->set_version(41);
         rem->mutable_remove()->set_profile_id("p-dad");
+        rem->mutable_remove()->set_rebuild_version(40);
         auto* up = resp.add_changes();
         up->set_version(41);
         auto* u = up->mutable_upsert();
         u->set_profile_id("p-dad");
         u->set_display_name("아빠");
+        u->set_rebuild_version(40);
         u->add_merged_from("unknown-a");
         u->add_merged_from("unknown-b");
         for (const float f : {0.6f, 0.8f}) u->add_embedding(f);
@@ -840,8 +842,10 @@ namespace {
             CHECK(r1.sub_embeddings == subs, "8b: sub_embeddings copied element by element, empty element kept (%zu)",
                   r1.sub_embeddings.size());
             CHECK(b.changes[2].upsert.profile_id == "p-old" && b.changes[2].upsert.sub_embeddings.empty() &&
-                      b.changes[2].upsert.embedding.empty(),
-                  "8b: an Upsert without field 5 gives no sub_embeddings");
+                      b.changes[2].upsert.embedding.empty() && b.changes[2].upsert.rebuild_version == 0,
+                  "8b: an Upsert without fields 5/6 gives no sub_embeddings and rebuild_version 0");
+            CHECK(r0.upsert.rebuild_version == 40 && r1.rebuild_version == 40,
+                  "8b: rebuild_version copied from the pair's Remove and from the Upsert");
         }
     }
 
@@ -3218,7 +3222,7 @@ namespace {
         // e) 다시 만들기 쌍 Remove(p) → Upsert(p, merged_from=[u]) 를 실제 갤러리·적용 코드로: graph 에는 forget(p) 가 먼저,
         //    remap(u → p) 이 나중 → u 로 보이던 트랙은 p 로 남고(지워지지 않음), 보류 중인 Ended 도 p 로 나간다.
         //    순서가 반대(remap 뒤 forget)면 트랙 정체성이 지워지고 Ended 가 빈 id 로 나간다(리뷰 S1).
-        auto runRebuild = [&](bool keep_order, std::string& track_pid, bool& track_known, std::string& ended_pid,
+        auto runRebuild = [&](bool keep_order, std::int64_t rebuild_version, std::string& track_pid, bool& track_known, std::string& ended_pid,
                               bool& ended_known, std::string& local_id, std::vector<identity::SyncGraphOp>& ops) {
             auto p = baseParams();
             p.loiter_dwell_sec = 1.0f;
@@ -3255,6 +3259,8 @@ namespace {
             re.upsert.display_name = "아빠";
             re.upsert.sub_embeddings = {unit(14)};
             re.upsert.merged_from = {local_id};
+            // > 0: 서버가 rebuild_version 을 싣는 경로(쌍의 Remove 는 무시, Upsert 의 값이 저장값 0 과 달라 다시 만든다)
+            rem.upsert.rebuild_version = re.upsert.rebuild_version = rebuild_version;
             b.version = 2;
             b.changes = {rem, re};
             const auto r = identity::applyProfileChanges(gal, b, st, 16);
@@ -3283,7 +3289,7 @@ namespace {
             std::string track_pid, ended_pid = "?", local;
             bool track_known = false, ended_known = false;
             std::vector<identity::SyncGraphOp> ops;
-            const int n = runRebuild(true, track_pid, track_known, ended_pid, ended_known, local, ops);
+            const int n = runRebuild(true, 0, track_pid, track_known, ended_pid, ended_known, local, ops);
             CHECK(!local.empty() && ops.size() == 2 && ops[0].forget && ops[0].id == "p-dad" && !ops[1].forget &&
                       ops[1].id == local && ops[1].to == "p-dad",
                   "e: rebuild pair gives forget(p-dad) then remap(%s -> p-dad) (%zu ops)", local.c_str(), ops.size());
@@ -3294,10 +3300,69 @@ namespace {
             std::string c_track = "?", c_ended = "?", c_local;
             bool c_tk = true, c_ek = true;
             std::vector<identity::SyncGraphOp> c_ops;
-            runRebuild(false, c_track, c_tk, c_ended, c_ek, c_local, c_ops);
+            runRebuild(false, 0, c_track, c_tk, c_ended, c_ek, c_local, c_ops);
             CHECK(c_track.empty() && c_ended.empty(),
                   "e control: remaps-then-removed would clear the track and the pending Ended ('%s', '%s')", c_track.c_str(),
                   c_ended.c_str());
+        }
+        {   // f) 같은 장면을 rebuild_version 경로로(쌍의 Remove 는 무시, Upsert 가 다시 만든다): graph 순서·결과가 같다
+            std::string track_pid, ended_pid = "?", local;
+            bool track_known = false, ended_known = false;
+            std::vector<identity::SyncGraphOp> ops;
+            const int n = runRebuild(true, 5, track_pid, track_known, ended_pid, ended_known, local, ops);
+            CHECK(ops.size() == 2 && ops[0].forget && ops[0].id == "p-dad" && !ops[1].forget && ops[1].id == local &&
+                      ops[1].to == "p-dad",
+                  "f: a rebuild by rebuild_version gives forget(p-dad) then remap(%s -> p-dad) (%zu ops)", local.c_str(),
+                  ops.size());
+            CHECK(track_pid == "p-dad" && track_known && n == 1 && ended_pid == "p-dad" && ended_known,
+                  "f: live track and pending Ended stay p-dad ('%s' known %d, Ended '%s' known %d)", track_pid.c_str(),
+                  track_known, ended_pid.c_str(), ended_known);
+        }
+        {   // g) 다시 만든 p 에 묶여 있던 화면 안 트랙: 정체성을 지우고 새 p 와 다시 맞춰 본다 → 뺀 후보였던 사람은 새 unknown
+            FakeExtractor x;
+            identity::InMemoryProfileGallery gal;
+            graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal);
+            auto unit = [](int i) {
+                std::vector<float> v(16, 0.0f);
+                v[static_cast<std::size_t>(i)] = 1.0f;
+                return v;
+            };
+            identity::SyncApplyState st;
+            identity::SyncBatch b;
+            b.camera_id = "cam-1";
+            b.version = 1;
+            identity::SyncChange reg;   // p-dad 의 후보 둘: 화면의 사람(방향 1 = 박스 x 100)과 다른 사람(방향 14)
+            reg.upsert.profile_id = "p-dad";
+            reg.upsert.display_name = "아빠";
+            reg.upsert.sub_embeddings = {unit(1), unit(14)};
+            b.changes = {reg};
+            identity::applyGraphOps(g, identity::applyProfileChanges(gal, b, st, 16));
+            std::vector<std::string> unknowns;
+            std::string before;
+            for (int i = 0; i < 10; ++i) {
+                if (i == 5) {
+                    before = g.tracker().tracks().begin()->second.profile_id;
+                    identity::SyncChange re = reg;   // 화면의 사람(방향 1)을 뺀다
+                    re.upsert.rebuild_version = 7;
+                    re.upsert.sub_embeddings = {unit(14)};
+                    b.version = 2;
+                    b.changes = {re};
+                    const auto r = identity::applyProfileChanges(gal, b, st, 16);
+                    identity::applyGraphOps(g, r);
+                    const auto& t = g.tracker().tracks().begin()->second;
+                    CHECK(before == "p-dad" && r.rebuilt == 1 && t.profile_id.empty() && t.state == graph::TrackState::Pending,
+                          "g: the track bound to the rebuilt profile loses its identity (was '%s', now '%s')", before.c_str(),
+                          t.profile_id.c_str());
+                }
+                std::vector<inference::Detection> d{det(100, 100, 80, 240)};
+                for (const auto& e : g.update(d, static_cast<std::uint64_t>(i + 1) * 100 * kMs, frameAt(i)))
+                    if (e.type == EventType::UnknownDetected) unknowns.push_back(e.profile_id);
+            }
+            const auto& t = g.tracker().tracks().begin()->second;
+            CHECK(unknowns.size() == 1 && t.profile_id == unknowns[0] && t.state == graph::TrackState::ResolvedUnknown &&
+                      gal.has("p-dad"),
+                  "g: the removed candidate is re-identified as a new unknown, not p-dad (%zu UnknownDetected, track '%s')",
+                  unknowns.size(), t.profile_id.c_str());
         }
     }
 

@@ -62,8 +62,54 @@ namespace edge::identity {
                                      u.profile_id, m);
                 }
             }
+            // 쓸 수 있는 서버 벡터(sub_embeddings 의 원소마다 1개, 하나도 없으면 embedding 1개). 받은 순서(최근 후보가 앞).
+            // 적용 B 와 다시 만들기 판단에만 쓴다 — 적용 A 는 서버 벡터를 보지 않는다(세지도 않는다).
+            const std::size_t want = g.dim() ? g.dim() : expected_dim;
+            bool from_subs = false;
+            const auto serverVectors = [&] {
+                const auto usable = [want](const std::vector<float>& v) { return want && v.size() == want && isUnit(v); };
+                const int bad_before = r.bad_vectors;
+                std::vector<const std::vector<float>*> vecs;
+                for (const auto& v : u.sub_embeddings) {
+                    if (!usable(v)) ++r.bad_vectors;
+                    else if (vecs.size() < g.params().max_subs) vecs.push_back(&v);
+                }
+                from_subs = !vecs.empty();
+                if (!from_subs && !u.embedding.empty()) {
+                    if (usable(u.embedding)) vecs.push_back(&u.embedding);
+                    else ++r.bad_vectors;
+                }
+                if (r.bad_vectors > bad_before)
+                    spdlog::warn("profile sync: {} carries {} unusable server vector(s) (dim != {}, non-finite or norm outside "
+                                 "0.9-1.1) -> ignored", u.profile_id, r.bad_vectors - bad_before, want);
+                return vecs;
+            };
+            std::vector<const std::vector<float>*> vecs;
+            const auto* cur = find(g, u.profile_id);
+            bool rule_a = cur != nullptr;
+            if (cur && cur->rebuild_version != u.rebuild_version) {
+                // 다시 만들기: 서버가 이 프로필을 다시 만들었고(후보를 뺌) 엣지는 아직 적용하지 않았다 → 벡터(쌓은 관측 포함)를
+                // 버리고 B 로. 쓸 수 있는 서버 벡터가 없으면 다시 만들지 않는다(A, 저장값 그대로 — 다음 Upsert 가 다시 시도).
+                vecs = serverVectors();
+                if (vecs.empty()) {
+                    ++r.rebuild_skipped;
+                    spdlog::warn("profile sync: {} rebuild_version {} differs from the applied {} but no usable server vector "
+                                 "-> kept as is", u.profile_id, u.rebuild_version, cur->rebuild_version);
+                } else {
+                    spdlog::info("profile sync: {} rebuild_version {} -> {}: rebuilt from {} server vector(s)", u.profile_id,
+                                 cur->rebuild_version, u.rebuild_version, vecs.size());
+                    g.remove(u.profile_id);
+                    r.graph_ops.push_back({true, u.profile_id, {}});   // 화면 안 p 트랙은 새 p 와 다시 맞춰 본다
+                    ++r.rebuilt;
+                    r.changed = true;
+                    cur = nullptr;
+                    rule_a = false;
+                }
+            } else if (!cur) {
+                vecs = serverVectors();
+            }
             std::size_t next = 0;
-            if (const auto* cur = find(g, u.profile_id)) {
+            if (rule_a) {
                 if (!cur->known || !cur->from_server || cur->label != u.display_name) {
                     if (cur->known && !cur->from_server)
                         spdlog::warn("profile sync: server id {} matches a hand-edited known profile -> now server-owned",
@@ -72,25 +118,7 @@ namespace edge::identity {
                     r.changed = true;
                 }
             } else {
-                // 적용 B: 서버 벡터로 만든다(sub_embeddings 의 쓸 수 있는 원소마다 1개, 없으면 embedding 1개).
-                const std::size_t want = g.dim() ? g.dim() : expected_dim;
-                const auto usable = [want](const std::vector<float>& v) {
-                    return want && v.size() == want && isUnit(v);
-                };
-                const int bad_before = r.bad_vectors;
-                std::vector<const std::vector<float>*> vecs;   // 받은 순서(최근 후보가 앞)
-                for (const auto& v : u.sub_embeddings) {
-                    if (!usable(v)) ++r.bad_vectors;
-                    else if (vecs.size() < g.params().max_subs) vecs.push_back(&v);
-                }
-                const bool from_subs = !vecs.empty();
-                if (!from_subs && !u.embedding.empty()) {
-                    if (usable(u.embedding)) vecs.push_back(&u.embedding);
-                    else ++r.bad_vectors;
-                }
-                if (r.bad_vectors > bad_before)
-                    spdlog::warn("profile sync: {} carries {} unusable server vector(s) (dim != {}, non-finite or norm outside "
-                                 "0.9-1.1) -> ignored", u.profile_id, r.bad_vectors - bad_before, want);
+                // 적용 B: 서버 벡터로 만든다.
                 bool created = false;
                 if (!vecs.empty()) {
                     InMemoryProfileGallery::Profile p;
@@ -123,8 +151,9 @@ namespace edge::identity {
                     spdlog::warn("profile sync: {} has no local unknown and no usable server vector ({} sub(s), embedding dim "
                                  "{} vs {}) -> not matchable yet", u.profile_id, u.sub_embeddings.size(), u.embedding.size(),
                                  want);
-                    return;
+                    return;   // 만들어지지 않았다 → rebuild_version 도 저장하지 않는다
                 }
+                g.setRebuildVersion(u.profile_id, u.rebuild_version);   // 프로필이 만들어졌을 때만
             }
             for (; next < local.size(); ++next) {
                 if (g.absorb(u.profile_id, local[next])) {
@@ -169,6 +198,11 @@ namespace edge::identity {
                          server_ids.size());
         }
         for (const auto& c : batch.changes) {
+            if (c.remove && c.upsert.rebuild_version > 0) {
+                // 다시 만들기 쌍의 Remove(옛 엣지용 표시) → 항상 무시. 다시 만들지는 이어지는 Upsert 의 rebuild_version 으로 판단한다.
+                ++r.pair_removes_ignored;
+                continue;
+            }
             if (st.in_reset)
                 st.unseen.erase(std::remove(st.unseen.begin(), st.unseen.end(), c.upsert.profile_id), st.unseen.end());
             if (c.remove) {

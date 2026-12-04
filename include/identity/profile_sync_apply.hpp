@@ -13,7 +13,8 @@ namespace edge::identity {
      * (ProfileSyncAgent)이 ProfileChangesResponse 를 이 구조로 옮겨 orchestrator 스레드에서 부른다(갤러리 thread-safe 아님).
      *
      * 규칙 (proto ProfileSyncService 주석 + plans/edge_profile_sync.md 2절 표):
-     *  - Upsert A, id 가 이미 있음: 이름 갱신·Known·서버 출처 + merged_from 중 로컬에 있는 것을 하위 벡터로 흡수(absorb). 멱등.
+     *  - Upsert A, id 가 이미 있고 rebuild_version 이 저장값과 같음(아래 "다시 만들기"):
+     *    이름 갱신·Known·서버 출처 + merged_from 중 로컬에 있는 것을 하위 벡터로 흡수(absorb). 멱등.
      *    embedding·sub_embeddings 는 쓰지 않는다(엣지가 쌓은 관측이 서버 사본보다 낫다).
      *  - Upsert B, id 없음: 서버 벡터로 만든다 — sub_embeddings 중 쓸 수 있는 원소마다 하위 벡터 1개(앞에서 max_subs 개까지),
      *    하나도 없으면 embedding 1개(후퇴 — 옛 서버·크래시·축출·재설치). 그다음 merged_from 중 로컬에 있는 것을 흡수한다.
@@ -24,10 +25,18 @@ namespace edge::identity {
      *  - Upsert, 서버 벡터도 로컬 unknown 도 없음: 이름만 있고 매칭할 벡터가 없다 → 만들지 않음(unmatched). 다음 Upsert 가 채운다.
      *  - 쓸 수 있는 벡터(embedding·sub_embeddings 원소 공통): 차원 = 갤러리 차원(비었으면 expected_dim), 모든 값 유한,
      *    제곱합이 (0.81, 1.21) 안(= L2 norm 0.9–1.1, 경계 제외). 아니면 그 벡터만 버리고 센다(bad_vectors).
-     *  - 다시 만들기(사용자가 합쳐진 후보를 뺌) = 한 응답 안의 Remove(p) 다음 Upsert(p): Remove 가 p 를 지우므로 Upsert 는 B 로
-     *    새로 만든다. p 가 없으면 Remove 는 무시된다. reset·since=0 응답 안에서도 같다(쌍에 나온 p 는 sweep 대상이 아니다).
-     *    graph 에는 forget(p) 가 먼저, 그 Upsert 의 remap(u → p) 이 나중에 간다(graph_ops 순서) → p 였던 화면 안 트랙은 새 p 와
-     *    다시 맞춰 보고(뺀 후보였던 사람은 새 unknown), 함께 흡수된 로컬 u 의 트랙·머묾 상태는 p 로 남는다.
+     *  - 다시 만들기(사용자가 합쳐진 후보를 뺌 — proto "다시 만들기"): 모든 Upsert 에 그 프로필의 rebuild_version 이 실린다
+     *    (다시 만든 적 없으면 0). 갤러리는 프로필마다 마지막으로 적용한 값을 벡터와 함께 저장한다(Profile::rebuild_version,
+     *    없는 옛 파일은 0, 프로필이 지워지면 같이 사라짐).
+     *      · p 가 있고 값이 저장값과 다름 → p 의 벡터(쌓은 관측 포함)를 버리고 B 로 새로 만든 뒤 로컬 merged_from 흡수,
+     *        저장값 = Upsert 값. graph 에는 forget(p) 다음 remap(u → p)(graph_ops) → p 였던 화면 안 트랙은 새 p 와 다시
+     *        맞춰 보고(뺀 후보였던 사람은 새 unknown), 함께 흡수된 로컬 u 의 트랙·머묾 상태는 p 로 남는다.
+     *        '크다'가 아니라 '다르다': 서버 DB 를 백업에서 복원하면 값이 작아질 수 있다.
+     *      · 다르지만 쓸 수 있는 서버 벡터가 하나도 없음 → 다시 만들지 않는다. A 로 적용하고 저장값도 그대로(rebuild_skipped).
+     *      · 같음 → A.   · p 없음 → B, 프로필이 만들어졌을 때만 값을 저장(unmatched 면 저장 안 함).
+     *    값은 갤러리 파일에 벡터·응답 version 과 한 번의 rename 으로 함께 실린다 → 크래시하면 함께 옛값으로 돌아가 다시 받아
+     *    다시 만들고, 이미 적용한 엣지는 since=0·reset 에서도 관측을 잃지 않는다.
+     *  - Remove.rebuild_version > 0 = 다시 만들기 쌍의 Remove(옛 엣지용) → 항상 무시(pair_removes_ignored). 0 = 진짜 삭제.
      *  - Remove: 프로필과 하위 벡터 삭제(없으면 무시).
      *  - reset(첫 페이지에만 옴): 표시만 하고(mark) 받은 것을 적용한 뒤, 마지막 페이지(has_more=false)에서 다시 오지 않은
      *    서버 출처 프로필만 지운다(sweep). 다시 온 프로필은 쌓아 둔 하위 벡터를 그대로 유지하고, 화면 안 트랙도 그대로다
@@ -50,6 +59,8 @@ namespace edge::identity {
         std::vector<std::string> merged_from;
         std::vector<float> embedding;   // L2 정규화 (서버 보관값 = 묶인 후보의 평균 방향). 비어 있을 수 있음
         std::vector<std::vector<float>> sub_embeddings;   // 묶인 후보마다 1개, 최근 감지가 앞 (proto ReIdVector)
+        // Upsert: 그 프로필의 rebuild_version(없으면 0). Remove: ProfileRemove.rebuild_version(> 0 = 쌍의 Remove → 무시)
+        std::int64_t rebuild_version = 0;
     };
     struct SyncChange {
         std::int64_t version = 0;
@@ -77,10 +88,13 @@ namespace edge::identity {
     struct SyncApplyResult {
         std::vector<SyncGraphOp> graph_ops;                        // 적용 순서 그대로 — applyGraphOps 로 넘긴다
         std::vector<std::pair<std::string, std::string>> remaps;   // (옛 로컬 id, 서버 id) — graph_ops 의 remap 들
-        std::vector<std::string> removed;                          // 지운 id — graph_ops 의 forget 들
+        std::vector<std::string> removed;                          // 지운 id — graph_ops 의 forget 중 삭제(다시 만들기 제외)
         int upserts = 0, created_from_embedding = 0, unmatched = 0, ignored_merged = 0;
         int created_from_subs = 0;   // sub_embeddings 로 만든 프로필 수 (created_from_embedding 과 겹치지 않음)
-        int bad_vectors = 0;         // 적용 B 에서 버린 서버 벡터 수 (차원·유한·norm)
+        int bad_vectors = 0;         // 적용 B·다시 만들기 판단에서 버린 서버 벡터 수 (차원·유한·norm)
+        int rebuilt = 0;             // rebuild_version 이 달라 다시 만든 프로필 수 (graph_ops 에 forget 1개씩)
+        int rebuild_skipped = 0;     // 값은 다르지만 쓸 수 있는 서버 벡터가 없어 그대로 둔 수
+        int pair_removes_ignored = 0;   // 무시한 다시 만들기 쌍의 Remove 수
         bool rejected = false;  // camera 없음 / version 역행 → 적용 안 함
         bool resync = false;    // 역행: since=0 부터 다시 받아야 함
         bool changed = false;   // 갤러리 또는 sync version 이 바뀜 → 바로 저장

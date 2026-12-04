@@ -1120,6 +1120,199 @@ namespace {
               "a never-synced gallery file has no sync keys");
     }
 
+    // ---- [16] 다시 만들기: 프로필마다 적용한 rebuild_version 을 기억한다 (proto 8fd06d1, 사용자 결정 S2) ----
+    void t16_rebuildVersion() {
+        std::printf("[16] rebuild_version (rebuild once per new value, rule A when equal, pair Remove ignored, file)\n");
+        using identity::SyncBatch;
+        using identity::SyncChange;
+        auto ups = [](std::string id, std::string name, std::int64_t rv, std::vector<std::vector<float>> subs,
+                      std::vector<float> emb = {}, std::vector<std::string> merged = {}) {
+            SyncChange c;
+            c.upsert.profile_id = std::move(id);
+            c.upsert.display_name = std::move(name);
+            c.upsert.rebuild_version = rv;
+            c.upsert.sub_embeddings = std::move(subs);
+            c.upsert.embedding = std::move(emb);
+            c.upsert.merged_from = std::move(merged);
+            return c;
+        };
+        auto rm = [](std::string id, std::int64_t rv = 0) {   // rv > 0 = 다시 만들기 쌍의 Remove
+            SyncChange c;
+            c.remove = true;
+            c.upsert.profile_id = std::move(id);
+            c.upsert.rebuild_version = rv;
+            return c;
+        };
+        auto mix = [](int i, int j) {
+            std::vector<float> v(8, 0.0f);
+            v[static_cast<std::size_t>(i)] = v[static_cast<std::size_t>(j)] = 0.70710678f;
+            return v;
+        };
+        auto prof = [](const InMemoryProfileGallery& gg, const std::string& id) -> const InMemoryProfileGallery::Profile* {
+            for (const auto& p : gg.profiles()) if (p.id == id) return &p;
+            return nullptr;
+        };
+        auto score = [](const InMemoryProfileGallery& gg, const std::vector<float>& v) {
+            const auto rr = gg.rank(v, 1);
+            return rr.empty() ? -1.0f : rr[0].score;
+        };
+        auto rvOf = [&prof](const InMemoryProfileGallery& gg, const std::string& id) {
+            const auto* p = prof(gg, id);
+            return p ? static_cast<long long>(p->rebuild_version) : -1LL;
+        };
+        auto batch = [](std::int64_t version, std::vector<SyncChange> changes, bool reset = false, bool more = false) {
+            SyncBatch b;
+            b.camera_id = "cam-1";
+            b.version = version;
+            b.changes = std::move(changes);
+            b.reset = reset;
+            b.has_more = more;
+            return b;
+        };
+
+        InMemoryProfileGallery g;
+        identity::SyncApplyState st;
+        g.addUnknown(vec(2), 1);
+        // 등록(다시 만든 적 없음 = 0) + 엣지가 관측을 쌓음
+        identity::applyProfileChanges(g, batch(1, {ups("p", "아빠", 0, {vec(0), vec(1), vec(3)}, mix(0, 1))}), st, 8);
+        g.observe("p", vec(3), 10);
+        g.observe("p", vec(3), 11);
+        CHECK(prof(g, "p") && prof(g, "p")->subs.size() == 3 && prof(g, "p")->observations == 5 && rvOf(g, "p") == 0,
+              "registered: 3 subs, 5 observations, applied rebuild_version 0");
+        CHECK(identity::saveGallery(path("t16pre.yaml"), g) &&
+                  readAll(path("t16pre.yaml")).find("rebuild_version") == std::string::npos,
+              "a profile that was never rebuilt writes no rebuild_version key");
+
+        // 첫 후보 빼기(0 → 10): 쌍의 Remove 는 무시, Upsert 의 값이 달라 다시 만든다
+        const auto detach1 = batch(2, {rm("p", 10), ups("p", "아빠", 10, {vec(0), vec(1)}, mix(0, 1))});
+        const auto r1 = identity::applyProfileChanges(g, detach1, st, 8);
+        CHECK(r1.pair_removes_ignored == 1 && r1.rebuilt == 1 && r1.removed.empty() && r1.created_from_subs == 1 &&
+                  r1.changed && r1.graph_ops.size() == 1 && r1.graph_ops[0].forget && r1.graph_ops[0].id == "p",
+              "first detach: pair Remove ignored, rebuilt once, graph gets forget(p) (rebuilt %d, ops %zu)", r1.rebuilt,
+              r1.graph_ops.size());
+        CHECK(prof(g, "p") && prof(g, "p")->subs.size() == 2 && prof(g, "p")->observations == 2 && rvOf(g, "p") == 10 &&
+                  score(g, vec(3)) < 0.5f && prof(g, "p")->known && prof(g, "p")->from_server && g.syncVersion() == 2,
+              "first detach: 2 server subs, local accumulation dropped, removed candidate no longer matches, stored 10 (%lld)",
+              rvOf(g, "p"));
+
+        // 같은 값으로 다시(재수신·resync·reset): A — 쌓은 관측을 잃지 않는다
+        g.observe("p", vec(0), 20);
+        g.observe("p", vec(0), 21);
+        const auto r2 = identity::applyProfileChanges(g, detach1, st, 8);
+        CHECK(r2.rebuilt == 0 && r2.pair_removes_ignored == 1 && r2.graph_ops.empty() && r2.bad_vectors == 0 &&
+                  prof(g, "p")->observations == 4 && rvOf(g, "p") == 10,
+              "same value replayed: rule A, observations kept (%d)", prof(g, "p")->observations);
+        const auto r3 = identity::applyProfileChanges(
+            g, batch(3, {rm("p", 10), ups("p", "아버지", 10, {vec(0), vec(1)}, mix(0, 1))}, true), st, 8);
+        CHECK(r3.rebuilt == 0 && r3.removed.empty() && r3.graph_ops.empty() && prof(g, "p") &&
+                  prof(g, "p")->observations == 4 && prof(g, "p")->label == "아버지" && rvOf(g, "p") == 10 &&
+                  g.syncVersion() == 3,
+              "since=0 / reset with the same value: name only, p survives the sweep, observations kept (%d)",
+              prof(g, "p") ? prof(g, "p")->observations : -1);
+
+        // 두 번째 후보 빼기(10 → 20, 쌍 없이 Upsert 만 와도 된다)
+        const auto r4 = identity::applyProfileChanges(g, batch(4, {ups("p", "아버지", 20, {vec(0)}, vec(0))}), st, 8);
+        CHECK(r4.rebuilt == 1 && prof(g, "p")->subs.size() == 1 && prof(g, "p")->observations == 1 && rvOf(g, "p") == 20 &&
+                  score(g, vec(1)) < 0.5f,
+              "second detach: rebuilt again from the Upsert alone, stored 20 (%lld)", rvOf(g, "p"));
+
+        // 서버 DB 복원: 값이 작아져도 '다르다' → 서버 벡터로 한 번 다시 만든다
+        g.observe("p", vec(0), 30);
+        const auto r5 = identity::applyProfileChanges(g, batch(5, {ups("p", "아버지", 10, {vec(0), vec(1)}, mix(0, 1))}), st, 8);
+        CHECK(r5.rebuilt == 1 && prof(g, "p")->subs.size() == 2 && prof(g, "p")->observations == 2 && rvOf(g, "p") == 10,
+              "server restore (20 -> 10): different value rebuilds, stored 10 (%lld)", rvOf(g, "p"));
+
+        // 쓸 수 있는 서버 벡터가 없음: 다시 만들지 않는다. A 로 적용하고 저장값도 그대로 → 다음 Upsert 가 다시 시도
+        g.observe("p", vec(1), 40);
+        const auto r6 = identity::applyProfileChanges(
+            g, batch(6, {ups("p", "아빠", 30, {std::vector<float>(4, 0.5f)}, std::vector<float>(8, 0.0f))}), st, 8);
+        CHECK(r6.rebuilt == 0 && r6.rebuild_skipped == 1 && r6.bad_vectors == 2 && r6.graph_ops.empty() &&
+                  prof(g, "p")->subs.size() == 2 && prof(g, "p")->observations == 3 && prof(g, "p")->label == "아빠" &&
+                  rvOf(g, "p") == 10,
+              "no usable server vector: not rebuilt, rule A (name), stored value kept at 10 (%lld, skipped %d)", rvOf(g, "p"),
+              r6.rebuild_skipped);
+        const auto r7 = identity::applyProfileChanges(g, batch(7, {ups("p", "아빠", 30, {vec(1)}, vec(1))}), st, 8);
+        CHECK(r7.rebuilt == 1 && prof(g, "p")->subs.size() == 1 && rvOf(g, "p") == 30,
+              "the next Upsert with a usable vector applies the pending rebuild (stored %lld)", rvOf(g, "p"));
+
+        // 다시 만들기 + 로컬 merged_from: forget(p) 다음 remap(u → p) (S1 의 순서 경로)
+        const auto u = g.addUnknown(vec(4), 50);
+        const auto r8 = identity::applyProfileChanges(
+            g, batch(8, {rm("p", 40), ups("p", "아빠", 40, {vec(1)}, vec(1), {u})}), st, 8);
+        CHECK(r8.rebuilt == 1 && r8.graph_ops.size() == 2 && r8.graph_ops[0].forget && r8.graph_ops[0].id == "p" &&
+                  !r8.graph_ops[1].forget && r8.graph_ops[1].id == u && r8.graph_ops[1].to == "p" && r8.removed.empty() &&
+                  r8.remaps.size() == 1 && prof(g, "p")->subs.size() == 2 && !g.has(u) && rvOf(g, "p") == 40,
+              "rebuild that absorbs a local unknown: forget(p) then remap(u -> p) (%zu ops)", r8.graph_ops.size());
+
+        // 저장 → 로드: 값이 프로필과 함께 왕복
+        InMemoryProfileGallery l;
+        CHECK(identity::saveGallery(path("t16.yaml"), g) &&
+                  readAll(path("t16.yaml")).find("rebuild_version: \"40\"") != std::string::npos &&
+                  identity::loadGallery(path("t16.yaml"), l).ok && rvOf(l, "p") == 40 && l.syncVersion() == 8,
+              "the applied value is saved in the gallery file with the profile and loads back (%lld)", rvOf(l, "p"));
+
+        // 쌍의 Remove 만 와도 무시(지우지 않는다)
+        const auto r9 = identity::applyProfileChanges(g, batch(9, {rm("p", 40)}), st, 8);
+        CHECK(g.has("p") && r9.pair_removes_ignored == 1 && r9.removed.empty() && r9.graph_ops.empty() && rvOf(g, "p") == 40,
+              "a Remove with rebuild_version > 0 is always ignored");
+        // 진짜 삭제(0): 프로필과 저장값이 함께 사라진다. 다시 등록되면 B 로 만들고 그때 값을 저장한다
+        const auto r10 = identity::applyProfileChanges(g, batch(10, {rm("p")}), st, 8);
+        CHECK(!g.has("p") && r10.removed == std::vector<std::string>{"p"} && identity::saveGallery(path("t16d.yaml"), g) &&
+                  readAll(path("t16d.yaml")).find("rebuild_version") == std::string::npos,
+              "tombstone (0) deletes the profile and its stored value (not in the file either)");
+        const auto r11 = identity::applyProfileChanges(g, batch(11, {ups("p", "아빠", 40, {vec(0)}, vec(0))}), st, 8);
+        CHECK(r11.rebuilt == 0 && r11.created_from_subs == 1 && rvOf(g, "p") == 40,
+              "absent p: rule B creates it and stores the Upsert's value (%lld), not counted as a rebuild", rvOf(g, "p"));
+
+        // p 없음 + 만들 수 없음(unmatched) → 값을 저장하지 않는다. 로컬 unknown 채택으로 만들어지면 저장한다
+        const auto lu = g.addUnknown(vec(6), 60);
+        const auto r12 = identity::applyProfileChanges(
+            g, batch(12, {ups("q", "q", 7, {}), ups("a", "a", 9, {}, {}, {lu})}), st, 8);
+        CHECK(r12.unmatched == 1 && !g.has("q") && rvOf(g, "a") == 9 && !g.has(lu) && r12.rebuilt == 0,
+              "unmatched Upsert stores nothing; a profile adopted from a local unknown stores the value (%lld)", rvOf(g, "a"));
+        const auto r13 = identity::applyProfileChanges(g, batch(13, {ups("q", "q", 7, {vec(5)})}), st, 8);
+        CHECK(r13.created_from_subs == 1 && r13.rebuilt == 0 && rvOf(g, "q") == 7, "q created later: value stored then");
+
+        // 여러 페이지 reset 안의 다시 만들기: 새로 만든 p 는 sweep 대상이 아니고, 안 온 서버 프로필만 지운다
+        const auto r14 = identity::applyProfileChanges(g, batch(14, {ups("p", "아빠", 50, {vec(1)}, vec(1))}, true, true), st, 8);
+        const auto mid_version = g.syncVersion();   // reset 이 끝나기 전에는 응답 version 을 저장하지 않는다
+        const auto r15 = identity::applyProfileChanges(g, batch(15, {ups("a", "a", 9, {})}), st, 8);
+        CHECK(r14.rebuilt == 1 && mid_version == 13 && rvOf(g, "p") == 50 && r15.removed == std::vector<std::string>{"q"} &&
+                  g.has("p") && g.has("a") && g.syncVersion() == 15 && score(g, vec(1)) > 0.99f,
+              "rebuild inside a multi-page reset: p rebuilt and kept, only the profile that was not re-sent is swept");
+
+        // 크래시 뒤 재적용: 파일은 다시 만들기 전 상태(벡터·값·version 이 함께 옛값) → 같은 응답을 다시 받아 다시 만든다
+        {
+            InMemoryProfileGallery c;
+            identity::SyncApplyState cs;
+            const auto lr = identity::loadGallery(path("t16pre.yaml"), c);
+            CHECK(lr.ok && c.syncVersion() == 1 && rvOf(c, "p") == 0 && prof(c, "p") && prof(c, "p")->subs.size() == 3,
+                  "crash: the file is the state before the rebuild (version 1, value 0, 3 subs)");
+            const auto cr = identity::applyProfileChanges(c, detach1, cs, 8);
+            CHECK(cr.rebuilt == 1 && prof(c, "p")->subs.size() == 2 && rvOf(c, "p") == 10 && c.syncVersion() == 2 &&
+                      score(c, vec(3)) < 0.5f,
+                  "crash: the response is received again and the rebuild is applied again (stored %lld)", rvOf(c, "p"));
+        }
+        // 값이 없는 옛 갤러리 파일(서버 프로필 포함): 0 으로 읽는다 → 0 인 Upsert 는 A, 다른 값이면 한 번 다시 만든다
+        {
+            writeRaw(path("t16old.yaml"),
+                     "%YAML:1.0\n---\nformat: spatialcam-gallery\nversion: 1\ndim: 8\nnext_unknown: 0\nsync_version: \"4\"\n"
+                     "sync_camera: cam-1\nprofiles:\n"
+                     "   - { id: p-old, known: 1, label: old, origin: server, observations: 6, sum: [ 0., 0., 0., 3., 0., 0., 0., 0. ] }\n");
+            InMemoryProfileGallery o;
+            identity::SyncApplyState os;
+            const auto lr = identity::loadGallery(path("t16old.yaml"), o);
+            CHECK(lr.ok && rvOf(o, "p-old") == 0 && prof(o, "p-old") && prof(o, "p-old")->from_server && o.syncVersion() == 4,
+                  "old gallery file without the value loads as 0 (%s)", lr.error.c_str());
+            const auto o1 = identity::applyProfileChanges(o, batch(5, {ups("p-old", "old", 0, {vec(0)}, vec(0))}), os, 8);
+            CHECK(o1.rebuilt == 0 && prof(o, "p-old")->observations == 6 && score(o, vec(3)) > 0.99f,
+                  "old file + rebuild_version 0: rule A, accumulated vector kept");
+            const auto o2 = identity::applyProfileChanges(o, batch(6, {ups("p-old", "old", 5, {vec(0)}, vec(0))}), os, 8);
+            CHECK(o2.rebuilt == 1 && rvOf(o, "p-old") == 5 && score(o, vec(3)) < 0.5f && score(o, vec(0)) > 0.99f,
+                  "old file + a rebuild the edge has not applied: rebuilt once (stored %lld)", rvOf(o, "p-old"));
+        }
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1150,6 +1343,7 @@ int main(int argc, char** argv) {
     t13_touchAndDefaults();
     t14_multiPrototype();
     t15_syncApply();
+    t16_rebuildVersion();
 
     std::printf("\nidentity_check: %d passed, %d failed\n", g_pass, g_fail);
     // 성공이면 작업 폴더 정리 (실패면 남겨 조사). 셸 없이 지운다 — system() 반환값 무시 경고·경로 따옴표 문제 없음.

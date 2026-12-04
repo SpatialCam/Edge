@@ -35,6 +35,16 @@ namespace edge::identity {
         // 예전 카운터(next_unknown)를 보존하는 데만 쓴다 — 새 id 발급에는 쓰지 않음.
         // 형식 판별은 isLegacyUnknownId 한 곳(십진수 1~9자리)에 맡긴다 → 숫자로만 된 16자리 무작위 id 를
         // 옛 번호로 읽지 않는다. 9자리까지라 int 로 넘치지 않는다.
+        // int64 를 문자열로 쓴 값 읽기(FileStorage 는 int64 가 없다). 없음·문자열 아님·깨진 값 = 0.
+        std::int64_t readInt64(const cv::FileNode& n) {
+            if (!n.isString()) return 0;
+            const std::string str = static_cast<std::string>(n);
+            char* end = nullptr;
+            errno = 0;
+            const long long v = std::strtoll(str.c_str(), &end, 10);
+            return (errno == 0 && end != str.c_str() && *end == '\0') ? static_cast<std::int64_t>(v) : 0;
+        }
+
         int unknownSeq(const std::string& id) {
             if (!isLegacyUnknownId(id)) return -1;
             int n = 0;
@@ -78,17 +88,8 @@ namespace edge::identity {
             const int dim = static_cast<int>(fs["dim"]);
             saved_next = static_cast<int>(fs["next_unknown"]);
             // 서버 동기화 상태(없으면 0 / 빈 값 = 처음부터 전체 요청). 예전 엣지는 이 키를 모르고 무시한다.
-            {
-                const cv::FileNode sv = fs["sync_version"];
-                if (sv.isString()) {
-                    const std::string str = static_cast<std::string>(sv);
-                    char* end = nullptr;
-                    errno = 0;
-                    const long long v = std::strtoll(str.c_str(), &end, 10);
-                    // 깨진 값이면 0(처음부터 전체 요청 — 적용은 멱등이라 안전). 갤러리 자체는 그대로 읽는다.
-                    sync_version = (errno == 0 && end != str.c_str() && *end == '\0' && v > 0) ? v : 0;
-                }
-            }
+            // 깨진 값이면 0(처음부터 전체 요청 — 적용은 멱등이라 안전). 갤러리 자체는 그대로 읽는다.
+            sync_version = std::max<std::int64_t>(0, readInt64(fs["sync_version"]));
             sync_camera = static_cast<std::string>(fs["sync_camera"]);
 
             const cv::FileNode list = fs["profiles"];
@@ -103,6 +104,7 @@ namespace edge::identity {
                 p.known = static_cast<int>(n["known"]) != 0;
                 p.label = static_cast<std::string>(n["label"]);
                 p.from_server = static_cast<std::string>(n["origin"]) == "server";
+                p.rebuild_version = readInt64(n["rebuild_version"]);   // 없는 옛 파일 = 0
                 if (version == kVersionSingle) {
                     InMemoryProfileGallery::Sub sub;
                     sub.observations = static_cast<int>(n["observations"]);
@@ -196,6 +198,8 @@ namespace edge::identity {
                 fs << "known" << (p.known ? 1 : 0);
                 fs << "label" << p.label;
                 if (p.from_server) fs << "origin" << "server";
+                // 0 은 쓰지 않는다(다시 만든 적 없는 프로필은 파일이 예전과 같다). 예전 엣지는 이 키를 모르고 무시한다.
+                if (p.rebuild_version != 0) fs << "rebuild_version" << std::to_string(p.rebuild_version);
                 if (!multi) {
                     fs << "observations" << (p.subs.empty() ? 0 : p.subs.front().observations);
                     fs << "sum" << (p.subs.empty() ? std::vector<float>{} : p.subs.front().sum);

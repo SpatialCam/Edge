@@ -262,6 +262,15 @@ namespace edge::identity {
         return false;
     }
 
+    bool InMemoryProfileGallery::setRebuildVersion(const std::string& id, std::int64_t version) {
+        for (auto& p : profiles_) {
+            if (p.id != id) continue;
+            p.rebuild_version = version;
+            return true;
+        }
+        return false;
+    }
+
     bool InMemoryProfileGallery::restore(Profile p) {
         if (p.id.empty() || p.subs.empty() || p.subs.size() > params_.max_subs) return false;
         for (const auto& s : p.subs)

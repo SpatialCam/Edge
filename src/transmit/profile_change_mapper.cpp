@@ -18,10 +18,12 @@ namespace edge::transmit {
             if (c.has_remove()) {
                 sc.remove = true;
                 sc.upsert.profile_id = c.remove().profile_id();
+                sc.upsert.rebuild_version = c.remove().rebuild_version();   // > 0 = 다시 만들기 쌍의 Remove
             } else if (c.has_upsert()) {
                 const auto& u = c.upsert();
                 sc.upsert.profile_id = u.profile_id();
                 sc.upsert.display_name = u.display_name();
+                sc.upsert.rebuild_version = u.rebuild_version();
                 sc.upsert.merged_from.assign(u.merged_from().begin(), u.merged_from().end());
                 sc.upsert.embedding.assign(u.embedding().begin(), u.embedding().end());
                 sc.upsert.sub_embeddings.reserve(static_cast<std::size_t>(u.sub_embeddings_size()));

@@ -11,6 +11,7 @@ namespace edge::transmit {
      *    (새 서버의 oneof)은 건너뛴다.
      *  - Upsert: profile_id, display_name, merged_from, embedding, sub_embeddings(ReIdVector.values 마다 벡터 1개, 빈 원소도
      *    자리 그대로). 차원·norm 검사와 max_subs 상한은 적용 쪽(applyProfileChanges)이 한다.
+     *  - rebuild_version: Upsert 의 값, Remove 의 값(> 0 = 다시 만들기 쌍의 Remove) 모두 SyncUpsert.rebuild_version 으로.
      *  - version, reset 을 옮긴다. camera_id·has_more 는 채우지 않는다(agent 가 채움).
      * @return 응답의 has_more
      */

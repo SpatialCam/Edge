@@ -60,6 +60,9 @@ namespace edge::identity {
             bool known = false;
             std::string label;              // Known: 사용자가 붙인 이름. Unknown: 빈 값
             bool from_server = false;       // 서버 동기화로 생긴/바뀐 프로필 (reset 때 지움). 파일 편집 Known 은 false
+            // 마지막으로 적용한 ProfileUpsert.rebuild_version (서버가 그 프로필을 다시 만든 version, 없으면 0 — proto "다시 만들기").
+            // 프로필과 함께 저장·삭제된다 → 벡터와 이 값은 항상 같은 파일 쓰기에 실린다(크래시하면 함께 옛값).
+            std::int64_t rebuild_version = 0;
             std::vector<Sub> subs;          // 하위 대표 벡터 (1..max_subs)
             int observations = 0;           // 하위 벡터 관측 합 (진단)
             std::uint64_t first_seen_ns = 0;
@@ -99,6 +102,8 @@ namespace edge::identity {
         bool adopt(const std::string& source_id, const std::string& new_id, const std::string& label);
         // 있으면 Known·label·from_server 로 표시(이름 변경). 없으면 false.
         bool markServer(const std::string& id, const std::string& label);
+        // 적용한 rebuild_version 기록(서버 동기화 적용 전용). 없으면 false.
+        bool setRebuildVersion(const std::string& id, std::int64_t version);
         bool has(const std::string& id) const { return hasId(id); }
         // 서버 동기화 상태 — 갤러리 파일에 함께 저장(한 번의 rename 이라 내용과 어긋나지 않음, proto 계약)
         std::int64_t syncVersion() const { return sync_version_; }
