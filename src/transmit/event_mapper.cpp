@@ -105,15 +105,11 @@ namespace edge::transmit {
                         spdlog::warn("toDto: snapshot JPEG encode failed ({})", d.profile_id);
                 }
                 // 장면: snapshot 을 자른 프레임의 전체 화면(orchestrator 가 클립 대표 이미지와 같은 축소로 넣음).
-                // 대표 이미지와 같은 품질로 인코딩한다. 프레임 없음·인코딩 실패·상한 초과 → 비운다(이벤트는 그대로 나감).
-                // 로그에는 크기만 남긴다.
+                // 대표 이미지와 같은 품질로 인코딩한다. 프레임 없음·인코딩 실패 → 비운다(이벤트는 그대로 나감).
+                // 크기 상한은 두지 않는다. 로그에는 크기만 남긴다.
                 if (!d.scene.empty()) {
                     std::string jpg = encodeFrameJpeg(d.scene, "toDto: scene");
-                    if (jpg.size() > kSceneJpegMaxBytes) {
-                        spdlog::warn("toDto: scene JPEG {} bytes ({}x{}) is over the {} byte limit -> sent without "
-                                     "scene_jpeg ({})", jpg.size(), d.scene.cols, d.scene.rows, kSceneJpegMaxBytes,
-                                     d.profile_id);
-                    } else if (!jpg.empty()) {
+                    if (!jpg.empty()) {
                         spdlog::debug("toDto: scene JPEG {} bytes ({}x{}) for {}", jpg.size(), d.scene.cols,
                                       d.scene.rows, d.profile_id);
                         p->set_scene_jpeg(std::move(jpg));

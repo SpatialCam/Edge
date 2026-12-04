@@ -23,10 +23,9 @@ namespace edge::transmit {
     // 대표 이미지·장면 JPEG 품질. 640x360 에서 대략 30–80 KB.
     inline constexpr int kFrameJpegQuality = 80;
 
-    // scene_jpeg 상한. 넘으면 장면만 비우고 이벤트는 그대로 보낸다(수신 측은 가까운 이벤트 대표 프레임으로 후퇴).
-    // 근거: 이벤트는 unary RPC 1건 = 메시지 1개. gRPC 수신 기본 상한 4 MiB, nginx client_max_body_size 기본 1 MiB
-    // 보다 충분히 작게(snapshot·embedding 을 더해도 1 MiB 미만). CLIP_WIDTH/HEIGHT 를 크게 잡은 경우의 방어.
-    inline constexpr std::size_t kSceneJpegMaxBytes = 512u * 1024u;
+    // scene_jpeg 에 크기 상한은 없다(사용자 결정 12-04): 장면을 비우는 경우는 프레임 없음·인코딩 실패뿐이다.
+    // 크기는 CLIP_WIDTH/HEIGHT 가 정한다(640x360 에서 30–110 KB). 서버 수신 상한(gRPC 기본 4 MiB, nginx
+    // client_max_body_size)을 넘는 레코드는 RESOURCE_EXHAUSTED 로 돌아온다 → 전송 쪽에서 다룬다(EventForwarder).
 
     // 클립 해상도 안에 비율 유지 축소(원본보다 키우지 않음). 결과는 새 버퍼라 원본 프레임(display 가 그 위에
     // 박스를 그림)과 공유하지 않는다. 빈 입력·잘못된 크기 → 빈 Mat.

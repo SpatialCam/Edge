@@ -242,8 +242,8 @@ int main(int argc, char** argv) {
         check(s.pendingCount() == 0, "outbox drained");
     }
 
-    // UnknownDetected 레코드는 scene_jpeg(post-freeze F) 로 커졌다: 보통 50–110 KB, 상한(kSceneJpegMaxBytes 512 KiB)
-    // 까지 차면 약 600 KB. 저장소에 값 크기 상한은 없다(개수 상한뿐) → 큰 값도 그대로 왕복하는지 확인. 합성 bytes.
+    // UnknownDetected 레코드는 scene_jpeg(post-freeze F) 로 커졌다: 보통 50–110 KB, 크기 상한은 없다
+    // (CLIP_WIDTH/HEIGHT 를 키우면 수백 KB). 저장소에 값 크기 상한은 없다(개수 상한뿐) → 큰 값도 그대로 왕복하는지 확인. 합성 bytes.
     std::printf("7. large record (UnknownDetected with scene_jpeg): 100 KB / 600 KB, N=50\n");
     for (const std::size_t size : {std::size_t{100} * 1024, std::size_t{600} * 1024}) {
         RedisEventStore s(p);

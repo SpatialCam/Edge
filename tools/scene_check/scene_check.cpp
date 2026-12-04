@@ -57,7 +57,7 @@
 //  26) UnknownDetected 장면(post-freeze F, UnknownData.scene_jpeg): attachEventFrames 가 snapshot 과 같은 프레임의 축소본을
 //      싣는다 — a) 즉시(해석 프레임) b) 얼굴 대기로 사진 프레임이 바뀌면 장면도 그 프레임(보낸 프레임 아님) c) 관측 단절
 //      d) 프레임 없음 → 빈 값 e) 다른 이벤트의 대표 이미지 규칙은 그대로 f) (USE_GRPC) 매퍼가 scene_jpeg 로 싣고,
-//      인코딩 실패·상한 초과면 비우되 이벤트는 나간다 g) 축소 + JPEG 비용 측정(출력만)
+//      인코딩 실패면 비우되 이벤트는 나간다, 크기 상한 없음(1 MB 넘는 장면도 그대로) g) 축소 + JPEG 비용 측정(출력만)
 //      h) dead-letter 용 사본(stripSceneForDeadLetter): 장면만 빠지고 snapshot 등은 그대로, 장면 없는 레코드는 바이트 동일
 //
 // 실행: ./scene_check   (실패 시 exit 1)
@@ -3234,7 +3234,7 @@ namespace {
                   "valid frame -> JPEG (%zu bytes)", ok.size());
         }
 #ifdef USE_GRPC
-        {   // f) 매퍼: scene → scene_jpeg (사진 프레임, 축소 크기), 실패·상한 초과는 비우고 이벤트는 나간다
+        {   // f) 매퍼: scene → scene_jpeg (사진 프레임, 축소 크기), 실패는 비우고 이벤트는 나간다, 크기 상한 없음
             FakeExtractor x; FakeGallery gal; graph::SpatioTemporalGraph g(640, 480, baseParams(), &x, &gal); FakeFace f;
             f.seq = {0.1f, 0.5f, 0.3f, 0.2f};
             graph::SpatioTemporalGraph::FacePhotoPolicy pol; pol.every_n = 1;
@@ -3259,7 +3259,7 @@ namespace {
                 CHECK(!dto.unknown().snapshot_jpeg().empty() && dto.frame_width() == 640 && dto.frame_height() == 480 &&
                           dto.box().x() == 100 + photo,
                       "f: snapshot, box and original frame size go with it (box.x %d)", dto.box().x());
-                CHECK(memo == sj && sj.size() <= transmit::kSceneJpegMaxBytes, "f: encode() hands back the same scene JPEG (keyframe reuse)");
+                CHECK(memo == sj, "f: encode() hands back the same scene JPEG (keyframe reuse)");
                 CHECK(transmit::encode(e, "cam-1", st) == transmit::encode(e, "cam-1", st, &memo), "f: bytes do not depend on the out param");
 
                 Event none = u->second;   // 프레임 없음 → scene_jpeg 없음(구 엣지와 같은 wire)
@@ -3279,18 +3279,17 @@ namespace {
                           !dto.unknown().snapshot_jpeg().empty() && dto.unknown().profile_id() == e.profile_id,
                       "f: scene encode failure -> event still encoded, scene_jpeg empty");
 
-                Event big = e;            // 상한 초과(잡음 1920x1080 은 JPEG 이 1 MB 를 넘는다) → 비움, 이벤트는 나간다
+                Event big = e;            // 크기 상한 없음: 잡음 1920x1080(JPEG 1 MB 초과)도 그대로 실린다
                 cv::Mat noise(1080, 1920, CV_8UC3);
                 cv::randu(noise, cv::Scalar::all(0), cv::Scalar::all(255));
                 const std::size_t noise_bytes = transmit::encodeFrameJpeg(noise, "scene_check").size();
                 std::get<graph::UnknownData>(big.payload).scene = noise;
                 memo = "stale";
                 const std::string big_bytes = transmit::encode(big, "cam-1", st, &memo);
-                CHECK(noise_bytes > transmit::kSceneJpegMaxBytes && dto.ParseFromString(big_bytes) &&
-                          dto.unknown().scene_jpeg().empty() && memo.empty() && !dto.unknown().snapshot_jpeg().empty() &&
-                          big_bytes.size() < 64 * 1024,
-                      "f: %zu-byte scene is over the %zu-byte limit -> dropped, event %zu bytes", noise_bytes,
-                      transmit::kSceneJpegMaxBytes, big_bytes.size());
+                CHECK(noise_bytes > 1024 * 1024 && dto.ParseFromString(big_bytes) &&
+                          dto.unknown().scene_jpeg().size() == noise_bytes && memo == dto.unknown().scene_jpeg() &&
+                          !dto.unknown().snapshot_jpeg().empty() && big_bytes.size() > noise_bytes,
+                      "f: no size cap: a %zu-byte scene is sent whole (event %zu bytes)", noise_bytes, big_bytes.size());
 
                 Event l = Event::loitering(7, 0, cv::Rect(1, 2, 3, 4), tsAt(4), graph::LoiteringData{});
                 memo = "stale";
