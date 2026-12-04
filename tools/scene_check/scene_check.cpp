@@ -59,6 +59,7 @@
 //      d) 프레임 없음 → 빈 값 e) 다른 이벤트의 대표 이미지 규칙은 그대로 f) (USE_GRPC) 매퍼가 scene_jpeg 로 싣고,
 //      인코딩 실패면 비우되 이벤트는 나간다, 크기 상한 없음(1 MB 넘는 장면도 그대로) g) 축소 + JPEG 비용 측정(출력만)
 //      i) include_scene=false(outbox 밀림)면 장면만 빠진 같은 레코드
+//      j) 축소 예외(resize 가 못 받는 프레임)는 잡아서 장면·대표 이미지를 비움, 장면 없음 계측(no_frame / frame_failed)
 //      h) dead-letter 용 사본(stripSceneForDeadLetter): 장면만 빠지고 snapshot 등은 그대로, 장면 없는 레코드는 바이트 동일
 //
 // 실행: ./scene_check   (실패 시 exit 1)
@@ -3233,6 +3234,34 @@ namespace {
             const std::string ok = transmit::encodeFrameJpeg(frameAt(5), "scene_check");
             CHECK(ok.size() > 2 && static_cast<unsigned char>(ok[0]) == 0xFF && static_cast<unsigned char>(ok[1]) == 0xD8,
                   "valid frame -> JPEG (%zu bytes)", ok.size());
+        }
+        {   // j) 축소가 예외를 던져도(INTER_AREA 가 못 받는 32S 프레임) 던지지 않는다: 장면·대표 이미지를 비우고 이벤트는 그대로.
+            //    계측: 프레임 없음 / 축소 실패를 따로 센다
+            transmit::SceneCounters sc;
+            Event e = Event::unknown(3, 0, cv::Rect(10, 10, 20, 40), tsAt(2), graph::UnknownData{});
+            const cv::Mat bad(480, 640, CV_32SC3, cv::Scalar(1, 2, 3));
+            bool threw = false;
+            const auto prev_level = spdlog::get_level();
+            spdlog::set_level(spdlog::level::off);
+            const auto prev_handler = cv::redirectError([](int, const char*, const char*, const char*, int, void*) { return 0; });
+            try { transmit::attachEventFrames(e, bad, tsAt(2), true, kMaxW, kMaxH, &sc); } catch (...) { threw = true; }
+            cv::redirectError(prev_handler);
+            spdlog::set_level(prev_level);
+            CHECK(!threw && sceneOf(e).empty() && e.keyframe.empty() && e.frame_width == 640 && sc.frame_failed == 1 &&
+                      sc.no_frame == 0,
+                  "j: downscale exception -> no throw, scene and keyframe empty, counted as frame_failed (%llu)",
+                  (unsigned long long)sc.frame_failed.load());
+            Event n = Event::unknown(3, 0, cv::Rect(10, 10, 20, 40), tsAt(2), graph::UnknownData{});
+            transmit::attachEventFrames(n, cv::Mat(), 0, true, kMaxW, kMaxH, &sc);       // 프레임 없음
+            Event late = Event::unknown(3, 0, cv::Rect(10, 10, 20, 40), tsAt(2), graph::UnknownData{});
+            transmit::attachEventFrames(late, frameAt(5), tsAt(5), true, kMaxW, kMaxH, &sc);   // 판정 프레임이 지금 프레임이 아님
+            Event ok = Event::unknown(3, 0, cv::Rect(10, 10, 20, 40), tsAt(5), graph::UnknownData{});
+            transmit::attachEventFrames(ok, frameAt(5), tsAt(5), true, kMaxW, kMaxH, &sc);
+            Event l = Event::loitering(7, 0, cv::Rect(1, 2, 3, 4), tsAt(4), graph::LoiteringData{});
+            transmit::attachEventFrames(l, cv::Mat(), 0, true, kMaxW, kMaxH, &sc);       // 다른 종류는 세지 않는다
+            CHECK(sc.no_frame == 2 && sc.frame_failed == 1 && !sceneOf(ok).empty(),
+                  "j: scene-missing counters: no_frame %llu (want 2), frame_failed %llu (want 1), other types not counted",
+                  (unsigned long long)sc.no_frame.load(), (unsigned long long)sc.frame_failed.load());
         }
 #ifdef USE_GRPC
         {   // f) 매퍼: scene → scene_jpeg (사진 프레임, 축소 크기), 실패는 비우고 이벤트는 나간다, 크기 상한 없음

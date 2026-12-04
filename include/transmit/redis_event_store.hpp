@@ -41,9 +41,14 @@ namespace edge::transmit {
             int port = 6379;
             // 키 접두사. 카메라별로 분리(같은 Redis 를 여러 프로세스가 써도 안 섞임).
             std::string key_prefix = "edge:cam-01";
-            // 대기 레코드 상한. 1시간 요구 대비: 평상시 분당 수 건, 비관치 초당 1건이어도
-            // 3600. UnknownDetected(~3.4KB) 만으로 가득 차도 ~34MB.
+            // 대기 레코드 상한(개수 — 값 크기 상한은 없다). 1시간 요구 대비: 평상시 분당 수 건, 비관치 초당 1건이어도 3600.
+            // 레코드 크기: Loitering·Fall·Transit 은 수백 bytes–수 KB. UnknownDetected 는 장면(scene_jpeg, 640x360)이
+            // 붙으면 50–110 KB, 장면이 없으면 snapshot + embedding 으로 15–25 KB.
+            // 최악 합계(대략): 장면 붙은 Unknown 은 EVENT_SCENE_SKIP_PENDING(1000)건까지만 쌓인다 → 1000 × 110 KB ≈ 110 MB,
+            // 그 뒤 9000건이 전부 장면 없는 Unknown 이어도 ≈ 225 MB, 합 ≈ 335 MB. 그 보호를 끄면 10000 × 110 KB ≈ 1.1 GB.
+            // 실제 이벤트 구성(Unknown 은 사람당 1건)에서는 수십 MB 아래다.
             std::int64_t max_pending = 10000;
+            // dead-letter 의 Unknown 은 장면을 빼고 들어간다(EventForwarder 의 dead-letter 필터) → 1000 × 25 KB ≈ 25 MB.
             std::int64_t max_dead_letter = 1000;
             std::chrono::milliseconds connect_timeout{500};
             std::chrono::milliseconds command_timeout{500};

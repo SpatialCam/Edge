@@ -12,14 +12,18 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
 // 이벤트에 싣는 프레임(클립 대표 이미지 keyframe, UnknownDetected 의 장면 scene) — 축소·JPEG 규칙을 한곳에 둔다.
 // 두 이미지가 같은 축소·같은 품질이어야 한다(Proto UnknownData.scene_jpeg 주석) → 같은 함수를 쓴다.
 // header-only: orchestrator(main)·매퍼·자가 검증이 같은 코드를 쓴다. proto·gRPC 무관.
-// 이미지는 메모리에서만 다룬다 — 디스크·로그에 쓰지 않는다(로그는 크기만).
+// 이미지는 엣지의 파일·로그에 쓰지 않는다(로그는 크기만). 직렬화된 레코드에 실려 보낼 때까지 Redis outbox 에
+// 머물고(Redis 의 AOF 가 디스크에 쓴다), 서버가 받으면 지워진다. dead-letter 로 가는 레코드에서는 장면을 뺀다
+// (transmit::stripSceneForDeadLetter).
 namespace edge::transmit {
 
     // 대표 이미지·장면 JPEG 품질. 640x360 에서 대략 30–80 KB.
@@ -117,6 +121,53 @@ namespace edge::transmit {
         std::atomic<std::uint64_t> skipped_{0};
     };
 
+    // UnknownDetected 장면(scene_jpeg) 계측 — 이 프로세스 누적. 장면 없이 나간 이유를 따로 센다.
+    // 쓰는 스레드가 다르다(no_frame·frame_failed = orchestrator, 나머지 = 전송 워커) → atomic.
+    struct SceneCounters {
+        std::atomic<std::uint64_t> with_scene{0};        // scene_jpeg 를 실어 직렬화한 UnknownDetected
+        std::atomic<std::uint64_t> no_frame{0};          // 실을 프레임이 없었다(프레임 없이 닫힘·판정 프레임이 지금 프레임이 아님)
+        std::atomic<std::uint64_t> frame_failed{0};      // 축소(resize·clone)가 예외로 실패
+        std::atomic<std::uint64_t> encode_failed{0};     // JPEG 인코딩 실패
+        std::atomic<std::uint64_t> backlog_skipped{0};   // outbox 가 밀려 일부러 뺌(SceneBacklogGuard)
+    };
+
+    /**
+     * 인코더가 방금 만든 UnknownDetected 장면 JPEG 을 같은 이벤트의 수용 훅(클립 대표 이미지)이 다시 쓰게 잠깐 들고 있는다.
+     * 대표 이미지와 장면은 같은 축소본 버퍼라(attachEventFrames) JPEG 도 같다 → 인코딩 1회.
+     *
+     * 쓰는 법(EventForwarder::accept 가 이벤트마다 인코더 → 훅 순서로 부른다. 둘 다 전송 워커 스레드 → 잠금 불필요):
+     *   인코더: clear() 로 시작 → 직렬화에 성공한 뒤 store(scene, jpeg)
+     *   훅    : takeFor(ev.keyframe) — 같은 버퍼면 그 bytes, 아니면 빈 값(호출자가 직접 인코딩). 항상 비운다.
+     * 같은 버퍼인지는 픽셀 포인터로만 본다(역참조 안 함). 포인터는 버퍼가 풀리면 다른 이벤트에 다시 쓰일 수 있다 →
+     * 인코더가 매번 clear() 로 시작해야 한다: 앞 이벤트의 훅이 불리지 않았어도(인코딩 예외·훅 없음) 남은 것이 다음
+     * 이벤트에 쓰이지 않는다. 이미지 bytes 를 이벤트 한 건 처리보다 오래 들고 있지 않는다.
+     */
+    class SceneJpegMemo {
+    public:
+        void clear() {
+            pixels_ = nullptr;
+            jpeg_.clear();
+        }
+        // scene = 인코딩한 축소본(UnknownData.scene), jpeg = 그 JPEG(빈 값이면 아무것도 기억하지 않는다).
+        void store(const cv::Mat& scene, std::string jpeg) {
+            clear();
+            if (scene.empty() || jpeg.empty()) return;
+            pixels_ = scene.data;
+            jpeg_ = std::move(jpeg);
+        }
+        std::string takeFor(const cv::Mat& keyframe) {
+            std::string out;
+            if (!keyframe.empty() && pixels_ != nullptr && keyframe.data == pixels_) out = std::move(jpeg_);
+            clear();
+            return out;
+        }
+        bool empty() const { return pixels_ == nullptr; }
+
+    private:
+        const unsigned char* pixels_ = nullptr;
+        std::string jpeg_;
+    };
+
     // orchestrator 가 graph 이벤트 1개에 프레임을 싣는다(이벤트마다 1회, graph 가 낸 직후).
     //   current / current_ts_ns : 지금 update() 에 넣은 프레임과 그 시각. 프레임 없이 닫힌 이벤트(endObservation)는 빈 Mat.
     //   clip_wanted             : 이 이벤트가 클립 대상인가(클립 켜짐 + CLIP_EVENT_TYPES).
@@ -129,25 +180,47 @@ namespace edge::transmit {
     //  - UnknownDetected 는 클립 대상이 아니어도 축소본을 UnknownData.scene 에 싣는다(scene_jpeg). 즉시 보낸 것은
     //    해석 프레임(= snapshot 을 자른 프레임), 기다린 것은 graph 가 고른 사진 프레임 → snapshot·box 와 항상 같은 프레임.
     //  - keyframe 과 scene 은 같은 축소본 버퍼를 공유한다(복사 없음). 클립 대상이 아니면 keyframe 은 비운다.
+    //  - 축소(resize·clone)가 예외를 던지면(OpenCV 오류·메모리 부족) 잡아서 warn 만 남기고 장면·대표 이미지를 비운다
+    //    — 이벤트는 그대로 나가고, 실시간 경로(orchestrator)는 멈추지 않는다.
     // 원본 해상도 프레임은 여기서 놓는다 → event_queue 에는 축소본만 쌓인다.
+    // counters(없어도 됨): UnknownDetected 에 장면을 싣지 못한 이유를 센다.
     inline void attachEventFrames(graph::Event& ev, const cv::Mat& current, std::uint64_t current_ts_ns,
-                                  bool clip_wanted, int max_w, int max_h) {
+                                  bool clip_wanted, int max_w, int max_h, SceneCounters* counters = nullptr) {
         auto* unknown = std::get_if<graph::UnknownData>(&ev.payload);
         const bool want = clip_wanted || unknown != nullptr;
         cv::Mat small;
+        bool failed = false;
+        auto shrink = [&](const cv::Mat& frame) {
+            try {
+                small = downscaleToFit(frame, max_w, max_h);
+            } catch (const cv::Exception& e) {
+                failed = true;
+                small.release();
+                spdlog::warn("event frame: downscale failed ({}x{} -> {}x{}, {}) -> event sent without image", frame.cols,
+                             frame.rows, max_w, max_h, e.err);
+            } catch (const std::bad_alloc&) {
+                failed = true;
+                small.release();
+                spdlog::warn("event frame: out of memory while downscaling {}x{} -> event sent without image", frame.cols,
+                             frame.rows);
+            }
+        };
         if (!ev.keyframe.empty()) {
             ev.frame_width = ev.keyframe.cols;
             ev.frame_height = ev.keyframe.rows;
-            if (want) small = downscaleToFit(ev.keyframe, max_w, max_h);
+            if (want) shrink(ev.keyframe);
         } else if (!current.empty()) {
             ev.frame_width = current.cols;
             ev.frame_height = current.rows;
-            if (want && ev.judgedNs() == current_ts_ns) small = downscaleToFit(current, max_w, max_h);
+            if (want && ev.judgedNs() == current_ts_ns) shrink(current);
         }
         if (unknown) {
             unknown->scene = small;
-            if (small.empty())
-                spdlog::debug("scene: no frame for UnknownDetected {} -> scene_jpeg left empty", unknown->profile_id);
+            if (small.empty()) {
+                if (counters) ++(failed ? counters->frame_failed : counters->no_frame);
+                if (!failed)
+                    spdlog::debug("scene: no frame for UnknownDetected {} -> scene_jpeg left empty", unknown->profile_id);
+            }
         }
         ev.keyframe = clip_wanted ? small : cv::Mat();
     }

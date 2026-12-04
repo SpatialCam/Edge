@@ -145,10 +145,13 @@ namespace {
 
     // 이벤트에 프레임 싣기(클립 대표 이미지 + UnknownDetected 장면): transmit/event_frames.hpp 의 attachEventFrames.
     // 축소·JPEG 규칙이 그 헤더 한곳에 있어 대표 이미지와 scene_jpeg 가 같은 축소·같은 품질이 된다.
+    // UnknownDetected 장면 계측(종료 totals 한 줄). orchestrator(no_frame·frame_failed)와 전송 워커가 함께 쓴다(atomic).
+    transmit::SceneCounters g_scene_counters;
+
     void attachFrames(graph::Event& ev, const cv::Mat& current, std::uint64_t current_ts_ns, bool clip_on,
                       const config::PipelineConfig& cfg) {
         transmit::attachEventFrames(ev, current, current_ts_ns, clip_on && clipWanted(cfg.clip_event_types, ev.type),
-                                    cfg.clip.width, cfg.clip.height);
+                                    cfg.clip.width, cfg.clip.height, &g_scene_counters);
     }
 }
 
@@ -753,15 +756,12 @@ int main() {
     // 이벤트가 전송 계층에 수용되어 event_id 가 확정된 순간 → 그 이벤트의 클립 세션을 연다
     // (메타데이터와 같은 id·같은 wall 시각 → 서버에서 결합). 전송 워커 스레드에서 불린다.
     // JPEG 인코딩(360p, 수 ms)은 여기서 — orchestrator(depth 페이스)는 축소만 하고 넘긴다.
-    // scene_memo: 매퍼(encode)가 방금 만든 UnknownDetected 장면 JPEG — 같은 이벤트의 수용 훅이 대표 이미지로 다시 쓴다.
-    // encode → 훅은 전송 워커 스레드에서 이벤트마다 잇달아 불린다(EventForwarder::accept) → 잠금 불필요.
-    // pixels 는 비교만 한다(역참조 안 함). 훅이 불리면 바로 비운다 — 이미지 bytes 를 오래 들고 있지 않는다.
-    struct SceneMemo {
-        const unsigned char* pixels = nullptr;
-        std::string jpeg;
-    } scene_memo;
+    // scene_memo: 매퍼(encode)가 방금 만든 UnknownDetected 장면 JPEG — 같은 이벤트의 수용 훅이 대표 이미지로 다시 쓴다
+    // (transmit::SceneJpegMemo: 인코더가 clear → store, 훅이 takeFor. 둘 다 전송 워커 스레드).
+    transmit::SceneJpegMemo scene_memo;
     auto on_event_accepted = [&](const graph::Event& ev, const transmit::EventStamp& st) {
-        SceneMemo memo = std::exchange(scene_memo, {});
+        // 클립 대상이 아니어도 먼저 꺼내 비운다 — 이미지 bytes 를 이벤트 한 건보다 오래 들고 있지 않는다.
+        std::string scene_jpeg = scene_memo.takeFor(ev.keyframe);
         if (!clip_recorder || !clip_live.load() || !clipWanted(cfg.clip_event_types, ev.type)) return;
         clip::ClipRequest req;
         req.event_id = st.event_id;
@@ -770,8 +770,9 @@ int main() {
         req.event_wall_ms = st.wall_time_unix_ms;
         req.track_id = ev.track_id;   // 병합: 다른 트랙끼리는 사진(keyframe)이 한쪽에만 있을 때만 합친다
         // UnknownDetected: 대표 이미지와 장면이 같은 축소본이다 → 방금 매퍼가 만든 scene JPEG 을 다시 쓴다(인코딩 1회).
-        if (!ev.keyframe.empty() && ev.keyframe.data == memo.pixels && !memo.jpeg.empty())
-            req.keyframe_jpeg = std::move(memo.jpeg);
+        // 같은 버퍼가 아니거나 장면 JPEG 이 없으면(장면 인코딩 실패·outbox 밀림으로 뺌·다른 종류 이벤트) 직접 인코딩한다.
+        if (!scene_jpeg.empty())
+            req.keyframe_jpeg = std::move(scene_jpeg);
         else
             req.keyframe_jpeg = transmit::encodeFrameJpeg(ev.keyframe, "clip keyframe");
         const bool loiter_started = ev.type == graph::EventType::Loitering &&
@@ -1118,13 +1119,18 @@ int main() {
     transmit::EventForwarder transmit_worker(
         fp, event_queue, grpc_agent, event_store,
         [camera_id, event_store, &scene_memo, &scene_guard](const graph::Event& ev, const transmit::EventStamp& st) {
-            scene_memo = {};
+            scene_memo.clear();   // 앞 이벤트 것이 남아 있지 않게(훅이 불리지 않은 경우 포함)
             const auto* u = std::get_if<graph::UnknownData>(&ev.payload);
             if (!u || u->scene.empty()) return transmit::encode(ev, camera_id, st);
-            if (scene_guard.shouldSkip(event_store ? event_store->pendingCount() : -1))
+            if (scene_guard.shouldSkip(event_store ? event_store->pendingCount() : -1)) {
+                ++g_scene_counters.backlog_skipped;
                 return transmit::encode(ev, camera_id, st, nullptr, false);
-            scene_memo.pixels = u->scene.data;
-            return transmit::encode(ev, camera_id, st, &scene_memo.jpeg);
+            }
+            std::string scene_jpeg;
+            std::string rec = transmit::encode(ev, camera_id, st, &scene_jpeg);
+            ++(scene_jpeg.empty() ? g_scene_counters.encode_failed : g_scene_counters.with_scene);
+            scene_memo.store(u->scene, std::move(scene_jpeg));   // 직렬화가 끝난 뒤에만 기억한다
+            return rec;
         });
     transmit_worker.setAcceptHook(on_event_accepted);
     // dead-letter(서버 거부 등 다시 보내지 않을 레코드)에는 장면 사진을 남기지 않는다
@@ -1463,6 +1469,11 @@ int main() {
                  event_queue.dropped());
     log_reid("totals");
     log_clip("totals");
+    spdlog::info("totals: unknown scene_jpeg attached={}, missing: no_frame={}, frame_failed={}, encode_failed={}, "
+                 "backlog_skipped={}",
+                 g_scene_counters.with_scene.load(), g_scene_counters.no_frame.load(),
+                 g_scene_counters.frame_failed.load(), g_scene_counters.encode_failed.load(),
+                 g_scene_counters.backlog_skipped.load());
     spdlog::info("input: losses={}, restored={}, dropped_pre_cut={}{}", input_losses, input_restarts,
                  dropped_pre_cut,
                  input_state == InputState::Up ? "" : " (input was down at shutdown)");

@@ -27,6 +27,9 @@
 //      메모리 모드는 폐기, 0 = 끔
 //  20) outbox 밀림 보호(SceneBacklogGuard): 대기 수 ≥ 기준이면 장면을 빼고(첫 건 warn 1회, 주기 요약, 내려오면 info 1회),
 //      0 = 끔, 대기 수 모름(음수)은 싣는다 / EventForwarder + 가짜 저장소: 기준을 넘은 뒤 수용한 Unknown 만 장면 없음
+//  21) SceneJpegMemo(EventForwarder + 가짜 sender, main 과 같은 인코더·훅 모양): 클립 대상 Unknown 은 장면 JPEG 과 같은
+//      bytes 를 대표 이미지로 다시 씀, 버퍼가 다르면 직접 인코딩, 인코더 예외 뒤 남은 것이 다음 이벤트(같은 포인터)에
+//      쓰이지 않음, 훅 뒤에는 비어 있음
 //   9) ClipUploader + 가짜 sender (메모리 스풀): Unauthorized 면 보관, 보류 시각 전 step 은 전송 안 함, 간격 ×2,
 //      성공 후 배출, dead 0 / 종료 중 도착한 Unauthorized = cancelled / 스레드 모드 + notify
 //  13) ClipUploader Transient 로그: 한 클립만 계속 실패하고 다른 클립은 나가면 keeping/reachable 이 번갈아
@@ -1264,6 +1267,104 @@ namespace {
         }
     }
 
+    // [21] 장면 JPEG 재사용(SceneJpegMemo). 인코더·훅은 main 의 배선과 같은 순서로 쓴다: 인코더 clear → (직렬화) → store,
+    // 훅 takeFor(keyframe) → 비었으면 직접 인코딩. 직렬화는 proto 대신 "rec<ts>|<scene JPEG>" 로 흉내 낸다.
+    void testSceneJpegMemo() {
+        std::printf("[21] SceneJpegMemo: the clip keyframe reuses the scene JPEG of the same event only\n");
+        const auto lvl = spdlog::default_logger()->level();
+        spdlog::default_logger()->set_level(spdlog::level::off);
+        transmit::SceneJpegMemo memo;
+        std::vector<std::string> keyframes;   // 훅이 이벤트마다 만든 대표 이미지 JPEG
+        std::vector<int> reused;              // 그 이벤트가 장면 bytes 를 다시 썼는가
+        bool empty_after_hook = true;
+        common::BoundedQueue<graph::Event> q(16);
+        FakeSender s;
+        FakeStore store;
+        transmit::EventForwarder f(fastParams(), q, s, &store,
+            [&](const graph::Event& ev, const transmit::EventStamp&) {
+                memo.clear();
+                std::string rec = "rec" + std::to_string(ev.timestamp_ns) + "|";
+                const auto* u = std::get_if<graph::UnknownData>(&ev.payload);
+                if (!u || u->scene.empty()) return rec;
+                std::string jpg = transmit::encodeFrameJpeg(u->scene, "check");
+                rec += jpg;
+                if (ev.timestamp_ns == 3) {   // 최악: 기억한 뒤에 직렬화가 실패 — 훅은 불리지 않는다
+                    memo.store(u->scene, std::move(jpg));
+                    throw std::runtime_error("serialize failed");
+                }
+                memo.store(u->scene, std::move(jpg));
+                return rec;
+            });
+        f.setAcceptHook([&](const graph::Event& ev, const transmit::EventStamp&) {
+            std::string jpg = memo.takeFor(ev.keyframe);
+            reused.push_back(jpg.empty() ? 0 : 1);
+            if (jpg.empty()) jpg = transmit::encodeFrameJpeg(ev.keyframe, "check");
+            keyframes.push_back(std::move(jpg));
+            empty_after_hook = empty_after_hook && memo.empty();
+        });
+        auto frame = [](int v) {
+            cv::Mat m(360, 640, CV_8UC3, cv::Scalar(v, v, v));
+            cv::rectangle(m, cv::Rect(10 * v, 20, 100, 200), cv::Scalar(255 - v, 40, 200), -1);
+            return m;
+        };
+        auto unknown = [&](std::uint64_t ts, const cv::Mat& current, bool clip) {
+            graph::Event ev;
+            ev.timestamp_ns = ts;
+            ev.type = graph::EventType::UnknownDetected;
+            ev.payload = graph::UnknownData{};
+            transmit::attachEventFrames(ev, current, ts, clip, 640, 360);   // 클립 대상이면 keyframe 과 scene 이 같은 버퍼
+            return ev;
+        };
+        // 1: 클립 대상 Unknown → 같은 버퍼 → 다시 씀
+        graph::Event e1 = unknown(1, frame(1), true);
+        // 2: scene 과 keyframe 이 다른 버퍼(내용도 다름) → 직접 인코딩
+        graph::Event e2 = unknown(2, frame(2), true);
+        e2.keyframe = frame(9);
+        // 3: 인코더가 기억한 뒤 예외 → 훅 없음. 4: 3 의 scene 과 같은 버퍼(같은 포인터)를 keyframe 으로 가진 다른 종류
+        //    이벤트 → 3 의 bytes 가 쓰이면 안 된다(4 의 인코더가 clear 로 시작)
+        graph::Event e3 = unknown(3, frame(3), true);
+        graph::Event e4;
+        e4.timestamp_ns = 4;
+        e4.keyframe = std::get<graph::UnknownData>(e3.payload).scene;
+        // 5: 클립 대상이 아닌 Unknown(keyframe 없음) → 훅은 불리지만 다시 쓰지 않고, 훅 뒤에는 비어 있다
+        graph::Event e5 = unknown(5, frame(5), false);
+        const bool shared = e1.keyframe.data == std::get<graph::UnknownData>(e1.payload).scene.data &&
+                            e4.keyframe.data == std::get<graph::UnknownData>(e3.payload).scene.data && e5.keyframe.empty();
+        const std::string scene3 = transmit::encodeFrameJpeg(std::get<graph::UnknownData>(e3.payload).scene, "check");
+        for (auto* e : {&e1, &e2, &e3, &e4, &e5}) q.push(*e);
+        runUntil(f, [&] { return f.stats().accepted == 4 && f.stats().encode_failed == 1; }, std::chrono::milliseconds(3000));
+        drain(f, q);
+        spdlog::default_logger()->set_level(lvl);
+        const bool counts = shared && keyframes.size() == 4 && reused.size() == 4 && store.q.size() + s.calls.size() >= 4;
+        CHECK(counts && f.stats().encode_failed == 1, "five events: four accepted (hook called), one encode failure (hook not called)");
+        if (counts) {
+            const std::string rec1 = s.calls.empty() ? std::string() : s.calls[0];
+            CHECK(reused[0] == 1 && rec1 == "rec1|" + keyframes[0] && keyframes[0].size() > 100,
+                  "clip-type Unknown: keyframe bytes are the scene bytes of its record (%zu bytes, reused %d)",
+                  keyframes[0].size(), reused[0]);
+            CHECK(reused[1] == 0 && keyframes[1] == transmit::encodeFrameJpeg(e2.keyframe, "check") &&
+                      keyframes[1] != transmit::encodeFrameJpeg(std::get<graph::UnknownData>(e2.payload).scene, "check"),
+                  "different buffer: keyframe is encoded from its own frame (reused %d)", reused[1]);
+            CHECK(reused[2] == 0 && keyframes[2] == scene3 && !scene3.empty(),
+                  "after an encode exception the stale memo is not handed to the next event with the same pointer (reused %d)",
+                  reused[2]);
+            CHECK(reused[3] == 0 && keyframes[3].empty() && empty_after_hook && memo.empty(),
+                  "non-clip Unknown: nothing reused, memo empty after every hook call");
+        }
+        {   // 단위: 빈 JPEG·빈 장면은 기억하지 않는다, takeFor 는 한 번만 준다
+            transmit::SceneJpegMemo m;
+            const cv::Mat a(4, 4, CV_8UC3, cv::Scalar(1, 2, 3));
+            m.store(a, "");
+            const bool none = m.empty() && m.takeFor(a).empty();
+            m.store(cv::Mat(), "jpeg");
+            const bool none2 = m.empty();
+            m.store(a, "jpeg");
+            const std::string first = m.takeFor(a);
+            CHECK(none && none2 && first == "jpeg" && m.takeFor(a).empty() && m.takeFor(cv::Mat()).empty(),
+                  "unit: empty JPEG or scene is not kept, bytes are handed out once");
+        }
+    }
+
     void testUploaderUnauthorized() {
         std::printf("[9] ClipUploader: Unauthorized holds clips\n");
         {
@@ -2049,6 +2150,7 @@ int main() {
     testForwarderDeadLetterFilter();
     testForwarderBigRecord();
     testSceneBacklogGuard();
+    testSceneJpegMemo();
     testUploaderUnauthorized();
     testSharedGate();
     testUploaderTransientLogs();
