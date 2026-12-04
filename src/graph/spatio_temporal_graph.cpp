@@ -158,6 +158,7 @@ namespace edge::graph {
           smooth_window_ns_(toNs(params.smooth_window_sec)),
           smooth_min_samples_(std::max(1, params.smooth_min_samples)),
           exit_margin_px_(params.exit_margin_px),
+          exit_edges_lr_(params.exit_edges_lr),
           event_classes_(std::move(params.event_classes)),
           fall_classes_(std::move(params.fall_classes)),
           fall_aspect_standing_(params.fall_aspect_standing),
@@ -386,6 +387,11 @@ namespace edge::graph {
         return b.x <= exit_margin_px_ || b.y <= exit_margin_px_ ||
                b.x + b.width >= frame_width_ - exit_margin_px_ ||
                b.y + b.height >= frame_height_ - exit_margin_px_;
+    }
+
+    bool SpatioTemporalGraph::atExitEdge(const cv::Rect& b) const {
+        if (!exit_edges_lr_) return atBorder(b);
+        return b.x <= exit_margin_px_ || b.x + b.width >= frame_width_ - exit_margin_px_;
     }
 
     std::pair<float, int> SpatioTemporalGraph::maxOverlap(const Track& t) const {
@@ -1363,7 +1369,8 @@ namespace edge::graph {
 
         // 프레임 이탈 = 마지막 관측 box 가 경계 접촉 (+ 트랙 소멸 = 호출 시점).
         // 경계가 아닌 곳에서 사라짐(가림/미검출/문 안으로)은 Transit 아님.
-        if (!atBorder(ss.last_box)) return std::nullopt;
+        // 경계 = 기본은 좌·우 변만(exit_edges_lr): 위·아래 변에만 닿은 소멸은 경계 밖 소멸과 같다.
+        if (!atExitEdge(ss.last_box)) return std::nullopt;
 
         // A: 마지막 구간이 정착 상태였거나 입장 구간이면 그 구간 자체,
         //    아니면(이동 중 이탈) 보존된 A.

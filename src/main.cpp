@@ -343,6 +343,7 @@ int main() {
         overridden += override_if_set(graph_params.smooth_window_sec,    g.smooth_window_sec);
         overridden += override_if_set(graph_params.smooth_min_samples,   g.smooth_min_samples);
         overridden += override_if_set(graph_params.exit_margin_px,       g.exit_margin_px);
+        overridden += override_if_set(graph_params.exit_edges_lr,        g.exit_edges_lr);
         overridden += override_if_set(graph_params.fall_aspect_standing, g.fall_aspect_standing);
         overridden += override_if_set(graph_params.fall_aspect_fallen,   g.fall_aspect_fallen);
         overridden += override_if_set(graph_params.fall_window_sec,      g.fall_window_sec);
@@ -389,7 +390,7 @@ int main() {
     spdlog::info("tracker: iou_thresh={}, max_missed={}s",
                  graph_params.tracker.iou_thresh, graph_params.tracker.max_missed_sec);
     spdlog::info("graph settle: radius_ratio={}, dwell={}s, settle={}s, leave={}s, merge={}s, move_2d={}, move_2d_far_k={}, "
-                 "radius_rel={}, transit_rel={}, transit_ratio={}, smooth={}s/{}, exit_margin={}px, "
+                 "radius_rel={}, transit_rel={}, transit_ratio={}, smooth={}s/{}, exit_margin={}px, exit_edges={}, "
                  "radius_box_k={}, radius_max_ratio={}, radius_box_scope={}",
                  graph_params.loiter_radius_ratio, graph_params.loiter_dwell_sec,
                  graph_params.settle_sec, graph_params.loiter_leave_sec,
@@ -397,7 +398,8 @@ int main() {
                  graph_params.loiter_radius_rel,
                  graph_params.transit_dist_rel, graph_params.transit_dist_ratio,
                  graph_params.smooth_window_sec, graph_params.smooth_min_samples,
-                 graph_params.exit_margin_px, graph_params.radius_box_k, graph_params.radius_max_ratio,
+                 graph_params.exit_margin_px, graph_params.exit_edges_lr ? "lr" : "all", graph_params.radius_box_k,
+                 graph_params.radius_max_ratio,
                  graph_params.radius_box_f1_only ? "f1" : "all");
     spdlog::info("graph fall: standing>={}, fallen<={}, window={}s, descent>={}, z_cons<={}",
                  graph_params.fall_aspect_standing, graph_params.fall_aspect_fallen,

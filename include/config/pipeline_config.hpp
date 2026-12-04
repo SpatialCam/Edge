@@ -138,6 +138,7 @@ struct PipelineConfig
         std::optional<float> smooth_window_sec;
         std::optional<int>   smooth_min_samples;
         std::optional<int>   exit_margin_px;
+        std::optional<bool>  exit_edges_lr;       // GRAPH_EXIT_EDGES: lr(true, 기본) | all(false)
         std::optional<float> fall_aspect_standing;
         std::optional<float> fall_aspect_fallen;
         std::optional<float> fall_window_sec;

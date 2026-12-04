@@ -378,6 +378,13 @@ namespace edge::graph {
             int smooth_min_samples = 2;
             // ExitedFrame: 마지막 관측 box 가 프레임 경계에서 이 px 이내.
             int exit_margin_px = 10;
+            // ExitedFrame 으로 치는 변 (GRAPH_EXIT_EDGES=lr|all, 사용자 결정 12-04). true(기본, lr) = 마지막 관측 box 가
+            // 왼쪽·오른쪽 변에 닿았을 때만 프레임 이탈. 위·아래 변에만 닿은 소멸은 경계 밖 소멸과 같게 끝난다(Transit 없음,
+            // 열린 Loitering 은 ENDED 로 닫힘). 이유: 문간 카메라에서 서 있는 사람의 박스는 거의 항상 위·아래 끝에 닿아
+            // 있어(높이 700 px 이상), 겹침·가림으로 트랙이 끊기면 그 자리에서 사라진 것이 "화면 밖으로 나감"이 됐다
+            // (12/3 재생 4번 01:28 겹침 → EXITED_FRAME). 사람이 실제로 드나드는 곳은 좌·우 변이다.
+            // false(all) = 네 변 모두(기존 동작). Re-ID 의 skip_border 는 이 값과 무관하게 네 변을 본다.
+            bool exit_edges_lr = true;
 
             std::set<int> event_classes{0, 15, 16};
             // loitering/transit 판정 대상 COCO class id 화이트리스트.
@@ -649,6 +656,8 @@ namespace edge::graph {
         void resolveProfile(int track_id, const cv::Mat& frame, std::uint64_t ts_ns,
                             std::vector<Event>& out);
         bool atBorder(const cv::Rect& b) const;
+        // ExitedFrame 판정용 경계: exit_edges_lr_ 이면 좌·우 변만, 아니면 atBorder(네 변).
+        bool atExitEdge(const cv::Rect& b) const;
         // 겹침 게이트: t 박스 중 다른 대상 트랙과 겹친 최대 비율(IoA)과 그 트랙 id (없으면 {0, -1}).
         // hits < scene_min_hits 인 트랙(1~2 프레임 오검출 깜빡임)은 세지 않는다 — 장면(present)과 같은 기준.
         std::pair<float, int> maxOverlap(const Track& t) const;
@@ -727,6 +736,7 @@ namespace edge::graph {
         std::uint64_t smooth_window_ns_;
         int smooth_min_samples_;
         int exit_margin_px_;
+        bool exit_edges_lr_;
         std::set<int> event_classes_;
         // fall
         std::set<int> fall_classes_;

@@ -62,6 +62,9 @@
 //      i) include_scene=false(outbox 밀림)면 장면만 빠진 같은 레코드
 //      j) 축소 예외(resize 가 못 받는 프레임)는 잡아서 장면·대표 이미지를 비움, 장면 없음 계측(no_frame / frame_failed)
 //      h) dead-letter 용 사본(stripSceneForDeadLetter): 장면만 빠지고 snapshot 등은 그대로, 장면 없는 레코드는 바이트 동일
+//  27) ExitedFrame 으로 치는 변(GRAPH_EXIT_EDGES, 기본 lr): a) 위·아래 변에만 닿은 채(화면 가운데) 소멸 → lr 이면 Transit 없음,
+//      all 이면 EXITED(예전 동작) b) 왼쪽·오른쪽 변에 닿아 소멸 → 두 모드 모두 EXITED c) 위·아래 소멸에서도 열린 체류는
+//      ENDED 로 닫힌다(경계 밖 소멸과 같음) d) 기본값 lr
 //
 // 실행: ./scene_check   (실패 시 exit 1)
 
@@ -3643,6 +3646,72 @@ namespace {
         }
     }
 
+    // ================= 27: ExitedFrame 으로 치는 변 (GRAPH_EXIT_EDGES=lr|all) =================
+    // A 의 박스는 항상 위·아래 변에 닿아 있다(y 0, h 720 — 문간 카메라의 서 있는 사람).
+    // x 600 에 정착(입장 구간) → 40 px 씩 x_end 까지 걷고 → 사라진다.
+    struct ExitEdgeRun {
+        int exited = 0, settled = 0, started = 0, ended = 0;
+    };
+    ExitEdgeRun runExitEdge(bool lr, int x_end, float dwell_sec = 1000.0f) {
+        auto p = baseParams();
+        p.exit_edges_lr = lr;
+        p.loiter_dwell_sec = dwell_sec;
+        graph::SpatioTemporalGraph g(kW, kH, p);
+        ExitEdgeRun r;
+        int ax = 600;
+        const int dir = x_end < ax ? -1 : 1;
+        bool gone = false;
+        int after = 0;
+        for (int i = 0; after < 8; ++i) {
+            std::vector<inference::Detection> d;
+            if (!gone) {
+                if (i >= 8 && ax != x_end) ax = dir < 0 ? std::max(x_end, ax - 40) : std::min(x_end, ax + 40);
+                d.push_back(det(ax, 0, 100, kH));
+            } else {
+                ++after;
+            }
+            for (auto& e : g.update(d, (i + 1) * kStep)) {
+                if (e.type == EventType::Transit) {
+                    const auto end = std::get<graph::TransitData>(e.payload).end;
+                    ++(end == graph::TransitEnd::ExitedFrame ? r.exited : r.settled);
+                } else if (e.type == EventType::Loitering) {
+                    ++(std::get<graph::LoiteringData>(e.payload).phase == graph::LoiterPhase::Started ? r.started : r.ended);
+                }
+            }
+            if (!gone && ax == x_end && i >= 8) gone = true;   // x_end 에서 한 프레임 관측한 뒤 사라짐
+        }
+        return r;
+    }
+
+    void testExitEdges() {
+        std::printf("[27] ExitedFrame only at the left/right edges (GRAPH_EXIT_EDGES)\n");
+        CHECK(graph::SpatioTemporalGraph::Params{}.exit_edges_lr, "27d: default is lr");
+        {   // a) 화면 가운데(x 300)에서 소멸: 박스는 위·아래 변에 닿아 있다
+            const ExitEdgeRun lr = runExitEdge(true, 300), all = runExitEdge(false, 300);
+            CHECK(lr.exited == 0, "27a: lr — lost touching only top/bottom -> no ExitedFrame (%d)", lr.exited);
+            CHECK(all.exited == 1, "27a: all — same loss is ExitedFrame as before (%d)", all.exited);
+        }
+        {   // b) 왼쪽 변(x 0)·오른쪽 변(x + w = 1280)에서 소멸
+            const ExitEdgeRun l_lr = runExitEdge(true, 0), l_all = runExitEdge(false, 0);
+            const ExitEdgeRun r_lr = runExitEdge(true, kW - 100), r_all = runExitEdge(false, kW - 100);
+            CHECK(l_lr.exited == 1 && l_all.exited == 1, "27b: left edge -> ExitedFrame in both modes (lr %d, all %d)",
+                  l_lr.exited, l_all.exited);
+            CHECK(r_lr.exited == 1 && r_all.exited == 1, "27b: right edge -> ExitedFrame in both modes (lr %d, all %d)",
+                  r_lr.exited, r_all.exited);
+        }
+        {   // b') 여백(exit_margin 10 px) 경계: 왼쪽에서 10 px 는 닿음, 20 px 는 아님
+            const ExitEdgeRun at10 = runExitEdge(true, 10), at20 = runExitEdge(true, 20);
+            CHECK(at10.exited == 1 && at20.exited == 0, "27b': lr uses exit_margin (x 10 -> %d want 1, x 20 -> %d want 0)",
+                  at10.exited, at20.exited);
+        }
+        {   // c) 머무는 중(STARTED 뒤) 위·아래에 닿은 채 제자리에서 소멸 → ENDED 로 닫히고 Transit 없음
+            const ExitEdgeRun lr = runExitEdge(true, 600, 0.5f);
+            CHECK(lr.started == 1 && lr.ended == 1 && lr.exited == 0,
+                  "27c: lr — open stay still closes with ENDED (started %d ended %d exited %d)", lr.started, lr.ended,
+                  lr.exited);
+        }
+    }
+
 }  // namespace
 
 int main() {
@@ -3673,6 +3742,7 @@ int main() {
     testFar2DMove();
     testFar2DMore();
     testUnknownScene();
+    testExitEdges();
 #ifdef USE_GRPC
     testMapper();
     testProfileChangeMapper();

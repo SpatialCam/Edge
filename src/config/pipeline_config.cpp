@@ -375,6 +375,13 @@ PipelineConfig PipelineConfig::from_env() {
     g.smooth_window_sec    = get_env_opt_float("GRAPH_SMOOTH_WINDOW_SEC",    0.05f, 10.0f);
     g.smooth_min_samples   = get_env_opt_int  ("GRAPH_SMOOTH_MIN_SAMPLES",   1, 64);
     g.exit_margin_px       = get_env_opt_int  ("GRAPH_EXIT_MARGIN_PX",       0, 500);
+    // ExitedFrame 으로 치는 변: lr(기본) = 좌·우만, all = 네 변(예전 동작). 모르는 값은 warn 후 기본값.
+    if (const char* ee = std::getenv("GRAPH_EXIT_EDGES"); ee && *ee) {
+        const std::string s(ee);
+        if (s == "lr") g.exit_edges_lr = true;
+        else if (s == "all") g.exit_edges_lr = false;
+        else spdlog::warn("GRAPH_EXIT_EDGES='{}' is not lr|all -> ignored (default lr)", s);
+    }
     g.fall_aspect_standing = get_env_opt_float("GRAPH_FALL_ASPECT_STANDING", 0.1f, 10.0f);
     g.fall_aspect_fallen   = get_env_opt_float("GRAPH_FALL_ASPECT_FALLEN",   0.1f, 10.0f);
     g.fall_window_sec      = get_env_opt_float("GRAPH_FALL_WINDOW_SEC",      0.1f, 10.0f);
