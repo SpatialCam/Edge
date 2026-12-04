@@ -43,8 +43,9 @@ namespace edge::transmit {
      *               dead-letter 에는 DeadLetterFilter 를 거친 사본을 넣는다(다시 보내지 않을 레코드에서 장면 사진을 뺌).
      *               큰 레코드 안전망: 같은 레코드가 big_record_bytes 보다 크고 RESOURCE_EXHAUSTED 를
      *               big_record_max_exhausted 번 잇달아 받으면 그 레코드만 dead-letter 로 옮기고 다음으로 진행한다
-     *               (서버·프록시 수신 상한보다 큰 메시지는 재시도해도 같고, 맨 앞을 막으면 뒤가 전부 멈춘다).
-     *               그보다 작은 레코드의 RESOURCE_EXHAUSTED 는 과부하로 보고 지금처럼 계속 재시도한다.
+     *               (수신 쪽이 못 받는 크기의 메시지는 재시도해도 같고, 맨 앞을 막으면 뒤가 전부 멈춘다).
+     *               그보다 작은 레코드의 RESOURCE_EXHAUSTED 는 과부하·rate limit 로 보고 지금처럼 계속 재시도한다.
+     *               지금 배포에서 이 코드가 오는 경로(12-04 확인)는 Params::big_record_bytes 주석 참고.
      *   Unauthorized → 보관 유지, auth backoff(30 s → ×2 → 10 min) 후 같은 레코드부터 재시도.
      *               기기 자격 증명 문제라 모든 레코드가 같은 결과 — 레코드를 버리면 backlog 전체가 사라진다.
      *               간격이 긴 이유: 실패마다 TLS 연결 + 서버 bcrypt 검증 비용이 든다(즉시 실패 경로 없음).
@@ -96,7 +97,15 @@ namespace edge::transmit {
             // 큰 레코드 안전망(사용자 결정 12-04, scene_jpeg 크기 상한을 없앤 대신). 직렬화 크기가 big_record_bytes 를
             // 넘는 같은 레코드가 RESOURCE_EXHAUSTED 를 big_record_max_exhausted 번 잇달아 받으면 dead-letter.
             // 횟수는 맨 앞 레코드가 바뀌거나 다른 결과(Ok·다른 Transient·Unauthorized·Permanent)가 오면 0 으로.
-            // big_record_bytes 0 = 끔. 1 MiB = nginx client_max_body_size 기본값.
+            // big_record_bytes 0 = 끔.
+            // 지금 배포(12-04 확인)에서 RESOURCE_EXHAUSTED(grpc-status 8)가 오는 경로:
+            //   - 서버 gRPC 수신 상한 16 MiB 초과 → 8. 같은 레코드는 몇 번을 보내도 같다 = 이 안전망이 푸는 경우.
+            //   - nginx limit_req 의 429 → grpc-status 8 로 매핑된다. 즉 8 은 rate limit 일 수도 있다(레코드 잘못 아님).
+            //   - nginx 본문 상한(edge 블록 600m) 초과의 413 은 grpc-status 로 바뀌지 않는다 → 8 이 아니라 Permanent
+            //     경로로 가서 바로 dead-letter 된다(이 안전망과 무관).
+            // 그래서 1 MiB 는 "수신 상한"이 아니라 "정상 레코드(수 KB–110 KB)보다 확실히 큰 것"을 가르는 값이다:
+            // rate limit 의 8 을 받아도 1 MiB 이하 레코드는 세지 않는다. 1 MiB 를 넘는 레코드가 rate limit 로 5 번을
+            // 잇달아 받으려면 backoff(200 ms → ×2) 약 3 s 동안 계속 제한에 걸려야 한다 — 드물다. 동작은 그대로다.
             std::size_t big_record_bytes = 1024 * 1024;
             int big_record_max_exhausted = 5;
         };

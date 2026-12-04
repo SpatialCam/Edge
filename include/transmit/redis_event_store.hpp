@@ -49,6 +49,8 @@ namespace edge::transmit {
             // 실제 이벤트 구성(Unknown 은 사람당 1건)에서는 수십 MB 아래다.
             std::int64_t max_pending = 10000;
             // dead-letter 의 Unknown 은 장면을 빼고 들어간다(EventForwarder 의 dead-letter 필터) → 1000 × 25 KB ≈ 25 MB.
+            // 한계(AOF): 그것은 Redis 메모리의 값만 바꾼다. 원본(장면 포함)은 append 때 이미 AOF 에 기록됐고, 다음
+            // AOF rewrite 까지 디스크에 남는다(전송 뒤 지운 레코드도 같다). Jetson Redis 6.0.16.
             std::int64_t max_dead_letter = 1000;
             std::chrono::milliseconds connect_timeout{500};
             std::chrono::milliseconds command_timeout{500};

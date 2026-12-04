@@ -24,14 +24,19 @@
 // 이미지는 엣지의 파일·로그에 쓰지 않는다(로그는 크기만). 직렬화된 레코드에 실려 보낼 때까지 Redis outbox 에
 // 머물고(Redis 의 AOF 가 디스크에 쓴다), 서버가 받으면 지워진다. dead-letter 로 가는 레코드에서는 장면을 뺀다
 // (transmit::stripSceneForDeadLetter).
+// 한계(AOF): 원본 bytes 는 append 때 이미 AOF 에 기록된다. 전송 뒤 제거·dead-letter 로 옮기며 장면을 빼는 것은
+// Redis 의 메모리(자료구조)에서만 지우는 것이고, AOF 파일에는 다음 AOF rewrite(BGREWRITEAOF, 또는
+// auto-aof-rewrite-percentage/min-size 조건)까지 그 bytes 가 남는다. Jetson 의 Redis 는 6.0.16(단일 AOF 파일).
+// 디스크에서 확실히 없애려면 rewrite 가 돌아야 한다 — 운영 설정의 몫(Redis 설정은 이 코드가 바꾸지 않는다).
 namespace edge::transmit {
 
     // 대표 이미지·장면 JPEG 품질. 640x360 에서 대략 30–80 KB.
     inline constexpr int kFrameJpegQuality = 80;
 
     // scene_jpeg 에 크기 상한은 없다(사용자 결정 12-04): 장면을 비우는 경우는 프레임 없음·인코딩 실패뿐이다.
-    // 크기는 CLIP_WIDTH/HEIGHT 가 정한다(640x360 에서 30–110 KB). 서버 수신 상한(gRPC 기본 4 MiB, nginx
-    // client_max_body_size)을 넘는 레코드는 RESOURCE_EXHAUSTED 로 돌아온다 → 전송 쪽에서 다룬다(EventForwarder).
+    // 크기는 CLIP_WIDTH/HEIGHT 가 정한다(640x360 에서 30–110 KB). 수신 쪽 상한(12-04 확인): 서버 gRPC 16 MiB —
+    // 넘으면 RESOURCE_EXHAUSTED 가 돌아오고 EventForwarder 의 큰 레코드 안전망이 다룬다. nginx edge 블록은 600m —
+    // 넘으면 413 이고 grpc-status 로 바뀌지 않아 Permanent(바로 dead-letter)가 된다.
 
     // 클립 해상도 안에 비율 유지 축소(원본보다 키우지 않음). 결과는 새 버퍼라 원본 프레임(display 가 그 위에
     // 박스를 그림)과 공유하지 않는다. 빈 입력·잘못된 크기 → 빈 Mat.
