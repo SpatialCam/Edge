@@ -12,6 +12,8 @@
 //   j) post-freeze V5 D(판정 시각 기준·합집합 창·끝 + tol 대기, tol 2.5 s, C 켬): 같은 도착의 SETTLED+STARTED → 1 클립(시작 = SETTLED
 //      PRE 8 s, 끝 = STARTED, 대표 = STARTED), STARTED+Fall 같은 순간 → 1 클립(시작 = Fall PRE 8 s, 대표 = Fall), 두 사람이 1.7 s 차로
 //      나감(EXITED, 소멸 2 s 뒤 요청) → 1 클립, 판정 차 2.6 s → 따로, 혼자인 클립의 마감은 끝 + tol(내용은 끝까지), 기본 tol 2.5 s
+//   k) S1: 병합 대기 중 flush·입력 재시작·stall(tick) 마감 — 패킷이 끝까지 있으면 truncated 아님(끝 뒤는 잘라냄),
+//      끝 전에 닫히면 truncated, 병합 끔에서 끝 전 flush 도 truncated(그대로)
 #include "clip/clip_recorder.hpp"
 
 #include <spdlog/spdlog.h>
@@ -264,6 +266,90 @@ int main() {
             CHECK(r.done.size() == 1 && r.done[0].req.event_id == "settled" &&
                       r.done[0].extra_event_ids == std::vector<std::string>{"exit"} && r.done[0].req.keyframe_jpeg == "jpeg",
                   "j6 primary = the request with a keyframe: '%s'", r.done.empty() ? "-" : r.done[0].req.event_id.c_str());
+        }
+    }
+    std::printf("[k] S1: closing during the merge hold -> truncated only if the packets stop before the end\n");
+    {
+        // 끝 = 19.0 + POST 2 = 21.0, 병합 대기는 23.5 까지
+        {   // 대기 중(22.0) flush: 내용은 끝까지 있다 → truncated 아님, 끝 뒤 패킷은 잘라냄
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            r.rec.request(req("done", 17.0, 19.0));
+            r.feedUntil(22 * kSec);
+            const bool open = r.done.empty();
+            r.rec.flush();
+            const bool one = r.done.size() == 1;
+            CHECK(open && one && !r.done[0].truncated && endSec(r.done[0]) >= 21.0 - 0.04 && endSec(r.done[0]) <= 21.0 + 0.07,
+                  "k1 flush during the hold, clip complete: open before %d, truncated %d (want 0), ends %.2f s (21.0)",
+                  open, one ? r.done[0].truncated : -1, one ? endSec(r.done[0]) : -1.0);
+            CHECK(r.rec.stats().truncated == 0 && r.rec.stats().completed == 1, "k1: stats truncated %llu completed %llu",
+                  (unsigned long long)r.rec.stats().truncated, (unsigned long long)r.rec.stats().completed);
+        }
+        {   // 끝 전(20.5) flush → truncated
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            r.rec.request(req("cut", 17.0, 19.0));
+            r.feedUntil(20.5 * kSec);
+            r.rec.flush();
+            const bool one = r.done.size() == 1;
+            CHECK(one && r.done[0].truncated && endSec(r.done[0]) < 21.0 - 0.3 && r.rec.stats().truncated == 1,
+                  "k2 flush before the end: truncated %d (want 1), ends %.2f s (< 21.0)", one ? r.done[0].truncated : -1,
+                  one ? endSec(r.done[0]) : -1.0);
+        }
+        {   // 경계: 마지막 패킷의 표시 구간이 끝에 닿으면(PTS + duration == 끝) 완성, 한 프레임 모자라면 truncated.
+            // 끝을 패킷 격자(kFrame 배수)에 정확히 맞춘다: 끝 = 630 프레임(약 21.0 s)
+            const std::uint64_t until = 630 * kFrame;
+            auto edge = [&](const std::string& id) {
+                auto q = req(id, 17.0, 19.0);
+                q.judged_ts_ns = until - 2 * kSec;   // 끝 = 판정 + POST 2 s
+                return q;
+            };
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            r.rec.request(edge("edge"));
+            r.feedUntil(until - kFrame);                 // 마지막 PTS + duration == 끝
+            r.rec.flush();
+            Rig q(params(true));
+            q.feedUntil(20 * kSec);
+            q.rec.request(edge("edge2"));
+            q.feedUntil(until - 2 * kFrame);             // 한 프레임 모자람
+            q.rec.flush();
+            CHECK(r.done.size() == 1 && q.done.size() == 1 && r.done[0].end_ns() == until && !r.done[0].truncated &&
+                      q.done[0].end_ns() == until - kFrame && q.done[0].truncated,
+                  "k3 boundary: last packet ends exactly at the end -> truncated %d (want 0), one frame short -> truncated %d (want 1)",
+                  r.done.empty() ? -1 : r.done[0].truncated, q.done.empty() ? -1 : q.done[0].truncated);
+        }
+        {   // 대기 중 입력 재시작·stall(tick): 완성된 클립은 truncated 아님
+            Rig r(params(true));
+            r.feedUntil(20 * kSec);
+            r.rec.request(req("restart", 17.0, 19.0));
+            r.feedUntil(22 * kSec);
+            r.rec.onInputRestart();
+            Rig q(params(true));
+            q.feedUntil(20 * kSec);
+            q.rec.request(req("stall", 17.0, 19.0));
+            q.feedUntil(21.5 * kSec);                    // 끝은 지났고 그 뒤 패킷이 끊김(EOS)
+            q.rec.tick(30 * kSec);                       // 끝 + tol + stall 3 s 지남
+            Rig z(params(true));
+            z.feedUntil(20 * kSec);
+            z.rec.request(req("stall-cut", 17.0, 19.0));
+            z.feedUntil(20.3 * kSec);                    // 끝 전에 끊김
+            z.rec.tick(30 * kSec);
+            CHECK(r.done.size() == 1 && !r.done[0].truncated && endSec(r.done[0]) <= 21.0 + 0.07,
+                  "k4 input restart during the hold, clip complete: truncated %d (want 0)",
+                  r.done.empty() ? -1 : r.done[0].truncated);
+            CHECK(q.done.size() == 1 && !q.done[0].truncated && z.done.size() == 1 && z.done[0].truncated,
+                  "k4 stall close: complete clip truncated %d (want 0), cut clip truncated %d (want 1)",
+                  q.done.empty() ? -1 : q.done[0].truncated, z.done.empty() ? -1 : z.done[0].truncated);
+        }
+        {   // 병합 끔: 끝 전 flush 는 그대로 truncated
+            Rig r(params(false));
+            r.feedUntil(20 * kSec);
+            r.rec.request(req("off", 17.0, 19.0));
+            r.feedUntil(20.5 * kSec);
+            r.rec.flush();
+            CHECK(r.done.size() == 1 && r.done[0].truncated, "k5 merge off, flush before the end: truncated %d (want 1)",
+                  r.done.empty() ? -1 : r.done[0].truncated);
         }
     }
     std::printf("[i] per-request PRE (Loitering STARTED 3 s) vs Params.pre_ns 8 s (merge off)\n");

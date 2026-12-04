@@ -12,8 +12,18 @@ namespace edge::clip {
 
     void ClipRecorder::complete(Session& s, bool truncated, std::vector<RawClip>& out) {
         // 병합 대기(끝 + tol) 동안 받은 패킷은 끝 뒤로 잘라낸다 — 클립 = [시작, 끝]
-        while (s.clip.packets.size() > 1 && s.clip.packets.back()->pts_steady_ns > s.until_ns) s.clip.packets.pop_back();
-        s.clip.truncated = s.clip.truncated || truncated;
+        bool past_end = false;   // 끝을 넘은 패킷을 이미 받았다 = 끝까지의 패킷은 다 있다
+        while (s.clip.packets.size() > 1 && s.clip.packets.back()->pts_steady_ns > s.until_ns) {
+            s.clip.packets.pop_back();
+            past_end = true;
+        }
+        // 병합 대기 중에 닫히는 경우(flush·EOS·입력 재시작·stall)에도 내용이 끝까지 있으면 잘린 클립이 아니다.
+        // 기준: 끝을 넘은 패킷을 봤거나(정상 마감과 같은 패킷 목록), 마지막 패킷의 표시 구간이 끝에 닿았다
+        // (PTS + duration >= 끝 — 빠진 것은 많아야 PTS == 끝인 한 프레임, 시간으로는 [시작, 끝) 전부).
+        // duration 을 모르는 패킷(0)은 PTS 만으로 본다 → 끝 직전 프레임에서 닫히면 보수적으로 truncated.
+        // 시작 쪽이 모자란 것(링이 PRE 보다 짧음, s.clip.truncated)은 그대로 둔다.
+        const bool covered = past_end || (!s.clip.packets.empty() && s.clip.end_ns() >= s.until_ns);
+        s.clip.truncated = s.clip.truncated || (truncated && !covered);
         ++st_.completed;
         if (s.clip.truncated) ++st_.truncated;
         out.push_back(std::move(s.clip));
