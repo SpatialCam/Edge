@@ -242,6 +242,14 @@ namespace edge::clip {
                 spdlog::warn("clip stay: ring empty -> no recording for {}", s.episode_id);
                 return false;
             }
+            // 늦은 STARTED 가 이미 체류당 상한을 넘었다(링의 첫 패킷이 상한 시각 뒤): run 을 열어도 첫 패킷에서 capped 가 되어
+            // 조각 없이 바로 끝난다 → run 을 만들지 않고 거절한다(runs·stays_covered 에 세지 않는다. ENDED 는 모르는 체류로 false).
+            if (sl.packets.front()->pts_steady_ns > s.start_ns + p_.max_stay_ns) {
+                ++st_.stays_rejected;
+                spdlog::warn("clip stay: {} is already past the per-stay limit ({:.0f}s) -> no recording (its ENDED keeps its "
+                             "own clip)", s.episode_id, p_.max_stay_ns / 1e9);
+                return false;
+            }
             Run r;
             r.instance_id = s.instance_id;
             r.id = s.instance_id + "-r" + std::to_string(next_run_seq_++);

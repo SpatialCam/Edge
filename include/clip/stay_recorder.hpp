@@ -69,6 +69,7 @@ namespace edge::clip {
      *   늦게 온다) 열려 있던 조각의 첫 GOP 만 RunEnd 로 보낸다 — 앞 조각이 Continues 로 나갔으므로 다음 index 가 있어야 한다.
      * 체류당 상한(max_stay_ns, 체류 시작부터): 넘은 체류는 "capped" — episode_ids 와 열린 수에서 빠진다. capped 만 남으면
      *   run 이 그 시각에서 끝난다. capped 체류의 ENDED 는 onStayEnded 가 false 를 돌려준다(호출자가 원래의 ENDED 클립을 요청).
+     *   열린 run 이 없을 때 온 STARTED 가 이미 상한을 넘었으면(링의 첫 패킷이 상한 시각 뒤) run 을 열지 않고 거절한다.
      * 키프레임 없음: 열린 조각이 3 × segment_ns 가 되도록 자를 키프레임이 없으면 그 조각을 Interrupted + truncated 로 닫고
      *   run 을 끝낸다. 체류는 열린 채로 남고, 다음 키프레임에서 새 run(index 0)이 시작한다(그 사이 패킷은 버린다).
      * run 보다 앞에서 끝난 체류(끝 + POST <= run 첫 패킷): 그 run 에 한 프레임도 없다 → onStayEnded 는 false.
@@ -119,8 +120,8 @@ namespace edge::clip {
             std::uint64_t stamp_ts_ns = 0;
             std::int64_t stamp_wall_ms = 0;
         };
-        // Loitering STARTED 수용. true = 이 체류는 조각으로 덮인다. false = 덮지 못함(링 비어 있음·체류 상한 초과) →
-        // 그 체류의 onStayEnded 도 false.
+        // Loitering STARTED 수용. true = 이 체류는 조각으로 덮인다. false = 덮지 못함(링 비어 있음·체류 상한 초과·
+        // run 을 열기 전에 이미 체류당 상한을 넘음) → 그 체류의 onStayEnded 도 false.
         bool onStayStarted(const StayStart& s);
         // Loitering ENDED 수용. end_ns = 마지막 반경 내 시각(Event.timestamp_ns).
         // true = 조각으로 덮였다 → 호출자는 ENDED 클립을 요청하지 않는다. false = 모르는 체류·capped·조각에 한 프레임도
@@ -138,7 +139,7 @@ namespace edge::clip {
             // runs = 조각을 냈거나 열려 있는 run(조각 없이 버린 run 은 세지 않는다)
             std::uint64_t runs = 0, segments = 0, run_end = 0, interrupted = 0;
             std::uint64_t stays_covered = 0;   // onStayStarted 가 true
-            std::uint64_t stays_capped = 0, stays_rejected = 0;   // rejected = 링 비어 있음·상한
+            std::uint64_t stays_capped = 0, stays_rejected = 0;   // rejected = 링 비어 있음·상한·이미 체류당 상한을 넘은 늦은 STARTED
             std::uint64_t stays_evicted = 0;   // 추적 상한이 차서 내보낸 capped 체류(ENDED 를 잃은 것)
             std::uint64_t ended_covered = 0, ended_uncovered = 0;
             std::uint64_t episode_ids_dropped = 0;   // 조각 하나에 16 개를 넘어 적지 못한 체류(누계)

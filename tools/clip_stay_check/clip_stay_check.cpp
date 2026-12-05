@@ -295,6 +295,38 @@ namespace {
                   "the new run's segments do not list the capped stay");
             CHECK(!r.end("ep1", 49000), "the capped stay's ENDED is still not covered");
         }
+        {
+            // 늦은 STARTED 가 이미 상한을 넘었다(상한 5 s: 6.5 + 5 = 11.5 s < 링의 첫 패킷 20.0 s): run 을 열어도 조각 없이
+            // 바로 끝난다 → 거절이다. run 도, 덮은 체류도 세지 않는다
+            clip::StayRecorder::Params sp;
+            sp.max_stay_ns = 5 * kSec;
+            Rig r(sp);
+            r.t = ms(20000);
+            r.feedUntil(25000);
+            const bool accepted = r.start("ep1", 6500);
+            const auto st = r.stay.stats();
+            CHECK(!accepted && !st.run_open && r.segs.empty(), "late STARTED already past the per-stay limit: not covered, no run");
+            CHECK(st.runs == 0 && st.stays_covered == 0 && st.stays_rejected == 1 && st.stays_capped == 0 && st.open_stays == 0,
+                  "counted as rejected, not as a run or a covered stay (runs %llu, covered %llu, rejected %llu)",
+                  static_cast<unsigned long long>(st.runs), static_cast<unsigned long long>(st.stays_covered),
+                  static_cast<unsigned long long>(st.stays_rejected));
+            CHECK(!r.end("ep1", 24000) && r.stay.stats().ended_uncovered == 1 && r.segs.empty(),
+                  "its ENDED is not covered -> it requests its own clip");
+            CHECK(r.start("ep2", 23000) && r.stay.stats().runs == 1 && r.stay.stats().run_open && r.stay.stats().stays_covered == 1,
+                  "a stay still inside its limit opens a run as usual");
+            // 경계: 링의 첫 패킷이 정확히 상한 시각(15.0 + 5 = 20.0 s) → 아직 상한 안이다. 그 한 프레임을 담고 끝난다
+            Rig q(sp);
+            q.t = ms(20000);
+            q.feedUntil(25000);
+            CHECK(q.start("ep1", 15000) && q.stay.stats().runs == 1 && q.stay.stats().stays_rejected == 0 &&
+                      q.stay.stats().stays_capped == 1 && q.segs.size() == 1,
+                  "ring start exactly at the limit time: accepted, the run holds that frame and ends at the limit (%zu segments)",
+                  q.segs.size());
+            if (q.segs.size() == 1)
+                CHECK(q.segs[0].end == End::RunEnd && q.segs[0].packets.size() == 1 && q.segs[0].start_ns == ms(20000) &&
+                          episodes(q.segs[0], {id("ep1")}),
+                      "RUN_END with the one frame at 20.0 s, lists the stay");
+        }
     }
 
     void testInterrupt() {
