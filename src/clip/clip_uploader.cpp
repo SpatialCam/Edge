@@ -194,6 +194,7 @@ namespace edge::clip {
                 streak_since_ = now;
                 streak_accept_at_.reset();
                 streak_per_accept_ = 0;
+                streak_accepts_ = 0;
             }
             ++streak_count_;
             // 앞을 막는 클립: 서버가 닿는다고 확인된 동안의 실패만 센다 = 이 연속이 시작된 뒤의 accept(공유 게이트 —
@@ -208,6 +209,7 @@ namespace edge::clip {
                     if (!streak_accept_at_ || *streak_accept_at_ != *ok_at) {
                         streak_accept_at_ = ok_at;
                         streak_per_accept_ = 0;
+                        ++streak_accepts_;
                     }
                     if (streak_per_accept_ < stuckPerAcceptCap(p_.stuck_max_transient)) {
                         ++streak_per_accept_;
@@ -221,11 +223,11 @@ namespace edge::clip {
                     ++dead_;
                     ++stuck_dead_;
                     spdlog::warn("clip upload: {} failed {} times in a row over {}s, {} of them while other requests reached "
-                                 "the server ({}) -> dead-letter, moving on (spool pending={}); no further stuck dead-letter "
-                                 "until one upload succeeds",
+                                 "the server (backed by {} different accepts; {}) -> dead-letter, moving on (spool "
+                                 "pending={}); no further stuck dead-letter until one upload succeeds",
                                  item->name, streak_count_,
                                  std::chrono::duration_cast<std::chrono::seconds>(now - streak_since_).count(),
-                                 streak_reachable_, r.detail, spool_.stats().pending);
+                                 streak_reachable_, streak_accepts_, r.detail, spool_.stats().pending);
                     streak_name_.clear();
                     stuck_latched_ = true;   // 업로드 하나가 성공할 때까지 다시 버리지 않는다
                     stuck_latch_warned_ = false;

@@ -177,6 +177,7 @@ namespace edge::clip {
         // 지금 세고 있는 accept(시각으로 구분)와 그 accept 로 센 실패 수 — stuckPerAcceptCap 까지. 연속과 함께 지운다.
         std::optional<std::chrono::steady_clock::time_point> streak_accept_at_;
         int streak_per_accept_ = 0;
+        int streak_accepts_ = 0;     // 이 연속에서 실패를 뒷받침한 서로 다른 accept 수(로그용)
         // 앞을 막는 클립을 한 번 버린 뒤의 잠금: 업로드 하나가 성공(Ok)할 때까지 다시 버리지 않는다.
         bool stuck_latched_ = false;
         bool stuck_latch_warned_ = false;   // 잠금 중 조건이 다시 찼다는 warn 은 잠금마다 한 번

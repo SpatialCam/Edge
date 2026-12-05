@@ -2247,39 +2247,43 @@ namespace {
             PerClipSender s;
             s.bad = name(0);
             auto up = params(gate);
-            up.backoff_base = up.backoff_max = std::chrono::milliseconds(60000);   // notify 없이는 60 s 에 한 번
+            up.backoff_base = up.backoff_max = std::chrono::milliseconds(5000);   // notify 없이는 5 s 에 한 번
             clip::ClipUploader u(up, spool, s);
             fill(spool, 2);
-            // 전송 중에 온 notify(대기 전에 이미 서 있다): 다음 대기를 건너뛴다 — 건너뛰지 않으면 step 하나가 60 s 걸린다
+            // 전송 중에 온 notify(대기 전에 이미 서 있다): 다음 대기를 건너뛴다 — 건너뛰지 않으면 step 하나가 5 s 걸린다.
+            // 한도 4 s(< backoff 한 번): 대기를 한 번이라도 다 채우면 넘는다. 넘으면 더 돌리지 않는다(깨졌을 때 5 s × 21 을
+            // 기다리지 않고 한 번의 대기로 끝나게).
+            const auto limit = std::chrono::milliseconds(4000);
             const auto t0 = std::chrono::steady_clock::now();
             u.notify();
             u.step();                    // 첫 실패
             gate.accept(Clock::now());   // 그 뒤의 accept 하나
-            for (int i = 0; i < 5 * N; ++i) {
+            for (int i = 0; i < 5 * N && std::chrono::steady_clock::now() - t0 < limit; ++i) {
                 u.notify();
                 u.step();
             }
             const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
-            CHECK(took < std::chrono::milliseconds(30000) && u.stats().transient == 1u + 5u * N && u.stats().dead == 0 &&
+            CHECK(took < limit && u.stats().transient == 1u + 5u * N && u.stats().dead == 0 &&
                       spool.stats().pending == 2,
-                  "23j: a notify before each wait skips the 60 s backoff (%d failures in %lld ms) and one accept still does "
-                  "not dead-letter (dead %llu)", 1 + 5 * N, static_cast<long long>(took.count()), ull(u.stats().dead));
+                  "23j: a notify before each wait skips the 5 s backoff (%llu of %d failures in %lld ms) and one accept still "
+                  "does not dead-letter (dead %llu)", ull(u.stats().transient), 1 + 5 * N,
+                  static_cast<long long>(took.count()), ull(u.stats().dead));
             // 워커 스레드로도 같다(같은 연속이 이어진다 — accept 는 위의 하나뿐)
             const auto base = u.stats().transient;
             u.start();
-            const bool first = waitUntil([&] { return u.stats().transient >= base + 1; }, std::chrono::milliseconds(5000));
+            const bool first = waitUntil([&] { return u.stats().transient >= base + 1; }, std::chrono::milliseconds(4000));
             // 전송 중이든 대기 중이든 계속 notify: 전송 중에 온 것은 남아서 다음 대기를 건너뛰게 한다
             const bool many = waitUntil(
                 [&] {
                     u.notify();
                     return u.stats().transient >= base + 1u + 5u * N || u.stats().dead > 0;
                 },
-                std::chrono::milliseconds(10000));
+                std::chrono::milliseconds(4000));   // < backoff 한 번: 대기를 다 채우면 5 s 에 한 번이라 닿지 못한다
             const auto st = u.stats();
             u.stop();
             CHECK(first && many && st.transient >= base + 1u + 5u * N && st.dead == 0 && st.sent == 0 &&
                       spool.stats().pending == 2 && spool.stats().dead == 0,
-                  "23j: with the worker running, notify cuts every backoff wait (%llu failures against a 60 s backoff); still "
+                  "23j: with the worker running, notify cuts every backoff wait (%llu failures against a 5 s backoff); still "
                   "the one accept -> kept (dead %llu)", ull(st.transient - base), ull(st.dead));
         }
         {   // l) 작은 값: 1 은 accept 한 번 뒤의 실패 한 번으로 찬다(상한 1). 2·3 은 서로 다른 accept 가 둘 필요하다
