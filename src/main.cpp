@@ -136,6 +136,21 @@ namespace {
 
     std::uint64_t secToNs(float s) { return static_cast<std::uint64_t>(static_cast<double>(s) * 1e9); }
 
+    // 로그용 이벤트 이름: 타입과 phase(Loitering STARTED/ENDED, Transit SETTLED/EXITED).
+    const char* eventLabel(const graph::Event& ev) {
+        switch (ev.type) {
+            case graph::EventType::Fall: return "Fall";
+            case graph::EventType::UnknownDetected: return "UnknownDetected";
+            case graph::EventType::Loitering:
+                return std::get<graph::LoiteringData>(ev.payload).phase == graph::LoiterPhase::Started ? "Loitering STARTED"
+                                                                                                    : "Loitering ENDED";
+            case graph::EventType::Transit:
+                return std::get<graph::TransitData>(ev.payload).end == graph::TransitEnd::Settled ? "Transit SETTLED"
+                                                                                               : "Transit EXITED";
+        }
+        return "?";
+    }
+
     // CLIP_EVENT_TYPES 이름(config) → 이벤트 종류. config 가 graph 헤더를 모르게 이름으로 받는다.
     bool clipWanted(const std::set<std::string>& names, graph::EventType t) {
         switch (t) {
@@ -1222,6 +1237,10 @@ int main() {
                 // 판정 시각으로 본다: Fall·STARTED·Settled 는 발생 시각이 판정보다 이르지만(lead) 이 프레임에서 판정됐다.
                 // UnknownDetected 는 클립 대상이 아니어도 같은 축소본을 장면(scene_jpeg)으로 싣는다.
                 attachFrames(ev, best->frame, best->timestamp_ns, clip_frames, cfg);
+                // 진단: 발행한 이벤트의 타입·phase·track 한 줄(서버 표·클립 로그와 대조용). 신원은 종류만 적는다.
+                spdlog::info("event: {} trk={} identity={} event time {:.2f}s before judged", eventLabel(ev), ev.track_id,
+                             ev.profile_id.empty() ? "unresolved" : ev.profile_known ? "known" : "unknown",
+                             (static_cast<double>(ev.judgedNs()) - static_cast<double>(ev.timestamp_ns)) / 1e9);
                 event_queue.push(std::move(ev));
             }
 

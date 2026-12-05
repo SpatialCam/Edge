@@ -1883,6 +1883,25 @@ namespace edge::graph {
                 ev->judged_ns = ts_ns;
                 fs.fired = true;
                 fs.fired_ns = ts_ns;
+                {
+                    // 진단: 판정 근거 한 줄(동작과 무관). 가까이 선 사람의 잘린 박스가 종횡비를 뒤집는 경우를 로그로 가려낸다.
+                    // edges = 판정 박스가 닿은 프레임 변(2px 안), upright = window 안의 직립 표본 수 / 전체 표본 수.
+                    constexpr int kEdgePx = 2;
+                    std::string edges;
+                    if (trk.box.x <= kEdgePx) edges += 'L';
+                    if (trk.box.y <= kEdgePx) edges += 'T';
+                    if (trk.box.x + trk.box.width >= frame_width_ - kEdgePx) edges += 'R';
+                    if (trk.box.y + trk.box.height >= frame_height_ - kEdgePx) edges += 'B';
+                    const auto upright = std::count_if(fs.hist.begin(), fs.hist.end(), [&](const FallSample& h) {
+                        return h.aspect >= fall_aspect_standing_;
+                    });
+                    spdlog::info("graph: Fall judged trk={} aspect {:.2f} -> {:.2f} descent={:.3f} transition={:.2f}s "
+                                 "Z {:.2f} -> {:.2f} depth_confirmed={} box={}x{}+{}+{} of {}x{} edges={} upright={}/{}",
+                                 trk.track_id, d.aspect_before, d.aspect_after, d.descent_ratio, d.transition_sec,
+                                 it->has_position ? it->position.z : -1.0f, trk.has_position ? trk.position.z : -1.0f,
+                                 d.depth_confirmed, trk.box.width, trk.box.height, trk.box.x, trk.box.y, frame_width_,
+                                 frame_height_, edges.empty() ? "none" : edges.c_str(), upright, fs.hist.size());
+                }
                 break;
             }
         }
