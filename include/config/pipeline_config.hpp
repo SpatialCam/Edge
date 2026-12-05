@@ -189,6 +189,7 @@ struct PipelineConfig
         std::optional<float> fall_aspect_standing;
         std::optional<float> fall_aspect_fallen;
         std::optional<float> fall_window_sec;
+        std::optional<float> fall_transition_min_sec;     // GRAPH_FALL_TRANSITION_MIN_SEC (0 = 끔)
         std::optional<float> lead_loiter_sec;     // EVENT_LEAD_LOITER_SEC
         std::optional<float> lead_fall_sec;       // EVENT_LEAD_FALL_SEC
         std::optional<float> lead_transit_depart_sec;   // EVENT_LEAD_TRANSIT_DEPART_SEC: Transit 시각 = 출발 − 이 값

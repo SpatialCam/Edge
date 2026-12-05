@@ -170,6 +170,7 @@ namespace edge::graph {
           fall_aspect_fallen_(params.fall_aspect_fallen),
           fall_window_ns_(toNs(params.fall_window_sec)),
           fall_transit_suppress_ns_(toNs(std::max(0.0f, params.fall_transit_suppress_sec))),
+          fall_transition_min_ns_(toNs(std::max(0.0f, params.fall_transition_min_sec))),
           lead_loiter_ns_(toNs(params.lead_loiter_sec)),
           lead_fall_ns_(toNs(params.lead_fall_sec)),
           lead_transit_depart_ns_(toNs(std::max(0.0f, params.lead_transit_depart_sec))),
@@ -1831,8 +1832,44 @@ namespace edge::graph {
         return e;
     }
 
+    namespace {
+        // 진단 로그용: 박스가 닿은 프레임 변(2px 안). 없으면 "none".
+        std::string touchedEdges(const cv::Rect& b, int frame_w, int frame_h) {
+            constexpr int kEdgePx = 2;
+            std::string edges;
+            if (b.x <= kEdgePx) edges += 'L';
+            if (b.y <= kEdgePx) edges += 'T';
+            if (b.x + b.width >= frame_w - kEdgePx) edges += 'R';
+            if (b.y + b.height >= frame_h - kEdgePx) edges += 'B';
+            return edges.empty() ? std::string("none") : edges;
+        }
+    }
+
+    // 너무 빠른 전이로 거절한 Fall 의 통계·진단 로그. 통계는 직립 표본당 한 번(같은 표본은 누워 있는 내내 매 프레임 다시
+    // 거절된다), info 로그는 거기에 더해 트랙당 1 s 에 한 줄(직립↔넘어짐을 오가는 흔들림이 로그를 채우지 않게 — 나머지는 debug).
+    void SpatioTemporalGraph::logFallRejected(const Track& trk, FallState& fs, const FallSample& upright,
+                                              std::uint64_t ts_ns, std::uint64_t gate_ns, float aspect,
+                                              float descent) {
+        if (fs.reject_logged && fs.rejected_upright_ns == upright.ts_ns) return;   // 이 직립 표본은 이미 셈
+        fs.rejected_upright_ns = upright.ts_ns;
+        ++settle_stats_.fall_too_fast;
+        const bool quiet = fs.reject_logged && ts_ns >= fs.reject_logged_ns &&
+                           ts_ns - fs.reject_logged_ns < 1'000'000'000ULL;
+        const auto n_upright = std::count_if(fs.hist.begin(), fs.hist.end(), [&](const FallSample& h) {
+            return h.aspect >= fall_aspect_standing_;
+        });
+        spdlog::log(quiet ? spdlog::level::debug : spdlog::level::info,
+                    "graph: Fall rejected trk={} transition={:.2f}s < {:.2f}s aspect {:.2f} -> {:.2f} descent={:.3f} "
+                    "box={}x{}+{}+{} of {}x{} edges={} upright={}/{}",
+                    trk.track_id, static_cast<float>(gate_ns) / 1e9f, static_cast<float>(fall_transition_min_ns_) / 1e9f,
+                    upright.aspect, aspect, descent, trk.box.width, trk.box.height, trk.box.x, trk.box.y, frame_width_,
+                    frame_height_, touchedEdges(trk.box, frame_width_, frame_height_), n_upright, fs.hist.size());
+        if (!quiet) fs.reject_logged_ns = ts_ns;
+        fs.reject_logged = true;
+    }
+
     std::optional<Event> SpatioTemporalGraph::checkFall(
-        const Track& trk, FallState& fs, std::uint64_t ts_ns) const {
+        const Track& trk, FallState& fs, std::uint64_t ts_ns) {
         if (trk.box.width <= 0 || trk.box.height <= 0) return std::nullopt;
 
         const float aspect = static_cast<float>(trk.box.height) /
@@ -1855,12 +1892,26 @@ namespace edge::graph {
         }
         else if (aspect <= fall_aspect_fallen_) {
             // window 안에서 "서 있던" 가장 최근 표본 → transition 최소로 측정.
+            // first_fallen_ns = 그 직립 표본 뒤 첫 넘어짐 표본의 시각(hist 에 없으면 이번 프레임). 전이 최소 시간은 이 값으로
+            // 잰다 — 누워 있는 동안 늘지 않아야 빠른 전이가 몇 프레임 뒤에 따라 나가지 않는다(Params::fall_transition_min_sec).
+            std::uint64_t first_fallen_ns = ts_ns;
             for (auto it = fs.hist.rbegin(); it != fs.hist.rend(); ++it) {
-                if (it->aspect < fall_aspect_standing_) continue;
+                if (it->aspect < fall_aspect_standing_) {
+                    if (it->aspect <= fall_aspect_fallen_) first_fallen_ns = it->ts_ns;
+                    continue;
+                }
 
                 const float descent = (cy - it->cy) /
                                       static_cast<float>(frame_height_);
                 if (descent < fall_descent_min_) break; // 최근 직립 표본 기준 미달 → 낙하 아님
+
+                // 전이 최소 시간: 직립 → 첫 넘어짐이 너무 빠르면 박스 흔들림 → Fall 아님. fired 는 세우지 않는다(다시 서서
+                // 보통 속도로 넘어지면 나간다). ts 역전(first_fallen < 직립)은 0 으로 본다.
+                const std::uint64_t gate_ns = first_fallen_ns >= it->ts_ns ? first_fallen_ns - it->ts_ns : 0;
+                if (fall_transition_min_ns_ > 0 && gate_ns < fall_transition_min_ns_) {
+                    logFallRejected(trk, fs, *it, ts_ns, gate_ns, aspect, descent);
+                    break;
+                }
 
                 FallData d;
                 d.aspect_before = it->aspect;
@@ -1886,12 +1937,7 @@ namespace edge::graph {
                 {
                     // 진단: 판정 근거 한 줄(동작과 무관). 가까이 선 사람의 잘린 박스가 종횡비를 뒤집는 경우를 로그로 가려낸다.
                     // edges = 판정 박스가 닿은 프레임 변(2px 안), upright = window 안의 직립 표본 수 / 전체 표본 수.
-                    constexpr int kEdgePx = 2;
-                    std::string edges;
-                    if (trk.box.x <= kEdgePx) edges += 'L';
-                    if (trk.box.y <= kEdgePx) edges += 'T';
-                    if (trk.box.x + trk.box.width >= frame_width_ - kEdgePx) edges += 'R';
-                    if (trk.box.y + trk.box.height >= frame_height_ - kEdgePx) edges += 'B';
+                    const std::string edges = touchedEdges(trk.box, frame_width_, frame_height_);
                     const auto upright = std::count_if(fs.hist.begin(), fs.hist.end(), [&](const FallSample& h) {
                         return h.aspect >= fall_aspect_standing_;
                     });
@@ -1900,7 +1946,7 @@ namespace edge::graph {
                                  trk.track_id, d.aspect_before, d.aspect_after, d.descent_ratio, d.transition_sec,
                                  it->has_position ? it->position.z : -1.0f, trk.has_position ? trk.position.z : -1.0f,
                                  d.depth_confirmed, trk.box.width, trk.box.height, trk.box.x, trk.box.y, frame_width_,
-                                 frame_height_, edges.empty() ? "none" : edges.c_str(), upright, fs.hist.size());
+                                 frame_height_, edges, upright, fs.hist.size());
                 }
                 break;
             }

@@ -453,6 +453,22 @@ namespace edge::graph {
             // 서 있던 관측 → 현재 까지 허용 시간. 천천히 눕기(> window)와 구분.
             // ~5fps(MX450) 샘플링에서 0.6s 는 표본 2~3개뿐이라 1.0s 로 둠. 실측 튜닝.
             float fall_window_sec = 1.0f;
+            // 전이 최소 시간 (GRAPH_FALL_TRANSITION_MIN_SEC, 사용자 결정 12-05). 직립(h/w ≥ standing) → 넘어짐(h/w ≤ fallen)이
+            // 이 시간보다 빠르면 박스 흔들림으로 보고 Fall 을 내지 않는다. 0 = 끔(기존 동작).
+            // 근거(실측 영상 8개, "Fall judged" 로그): 실제 넘어짐 7건의 전이 0.33–0.83 s, 오탐 1건(카메라 바로 앞에서 일어서는
+            // 사람 — 박스가 위쪽 변에 잘림, 964x703)은 0.07 s 에 직립 표본 2/30.
+            //  - 재는 값 = (가장 최근 직립 표본 뒤 "첫" 넘어짐 표본의 시각) − (그 직립 표본의 시각). 누워 있는 동안 늘지 않는다
+            //    → 빠른 전이는 그 직립 표본이 window 에 남아 있는 내내 거절된다(늦게 따라 나가지 않음).
+            //    FallData::transition_sec(판정 프레임 − 직립 표본)과 다르다: 하강량이 뒤늦게 차서 몇 프레임 뒤 판정되는
+            //    Fall 은 transition_sec 가 더 크지만 여기서는 첫 넘어짐 프레임으로 잰다. 사이 표본(fallen < h/w < standing)은
+            //    직립도 넘어짐도 아니라 건너뛴다(천천히 숙였다 넘어지면 그만큼 길게 잰다).
+            //  - 경계: 전이 ≥ 값이면 Fall(값과 같으면 나감).
+            //  - 거절은 fired 를 세우지 않는다: 다시 서서(새 직립 표본) 보통 속도로 넘어지면 나간다. 직립↔넘어짐을 빠르게
+            //    오가는 흔들림은 매번 새 빠른 전이라 매번 거절된다.
+            //  - 한계: 넘어짐 직전 프레임만 흔들림으로 직립(그 앞은 사이 값)이면 실제 넘어짐도 그 표본 기준으로 재어 거절될 수
+            //    있다. 보통은 계속 서 있다 넘어지므로 가장 최근 직립 표본이 곧 넘어지기 시작한 때다.
+            //  - window 이상이면 어떤 Fall 도 나갈 수 없다(시작 때 경고, main.cpp).
+            float fall_transition_min_sec = 0.15f;
             // 발생 시각 앞당김(초, EVENT_LEAD_*_SEC). 판정(관측) 프레임에서 고정으로 당긴다(사용자 결정 12-03) — 클립 마커·창이
             // 행동 직전 상황부터 보이게. box·keyframe·장면은 판정 프레임 그대로. Loitering ENDED 에는 쓰지 않는다.
             //   Loitering STARTED = 판정 − (loiter_dwell_sec + lead_loiter_sec)   기본 3.5 s
@@ -608,6 +624,7 @@ namespace edge::graph {
             long long far_2d_single = 0;       // 정착 구간의 첫 먼 프레임(아직 1 관측) — 이 규칙으로는 끝내지 않은 수
             long long transit_2d_rejected = 0; // F1: 3D 거리는 넘었지만 2D 거리 미달로 Transit 아님
             long long transit_after_fall = 0;  // Fall 직후(일어서기 전, fall_transit_suppress_sec 안)라 내지 않은 Transit
+            long long fall_too_fast = 0;       // 전이가 fall_transition_min_sec 보다 빨라 내지 않은 Fall (직립 표본당 1)
             long long occlusion_held = 0;      // A: 가려진 채 소멸 → ENDED 를 보류
             long long occlusion_carried = 0;   // A: 보류 중 새 트랙이 같은 자리에 정착 → episode 를 이어받음
             long long occlusion_expired = 0;   // A: 보류 시간 초과 → ENDED
@@ -771,6 +788,10 @@ namespace edge::graph {
             std::deque<FallSample> hist;          // window 내 관측 이력
             bool fired = false;                   // 일어설 때까지(aspect 회복) 재발생 금지
             std::uint64_t fired_ns = 0;           // 그 Fall 의 판정 프레임 시각 (fired 일 때만 의미 — Transit 억제 기준)
+            // 전이가 너무 빨라 거절한 직립 표본의 시각(통계·로그를 표본당 한 번만) 과 마지막 거절 로그 시각(트랙당 1 s 에 한 줄).
+            std::uint64_t rejected_upright_ns = 0;
+            std::uint64_t reject_logged_ns = 0;
+            bool reject_logged = false;
         };
 
         // 트랙별 이벤트 상태. tracker 의 트랙 생애와 동기화(소멸 시 제거).
@@ -809,8 +830,11 @@ namespace edge::graph {
         std::optional<spatial::Point3D> smoothPosition(const Track& trk,
                                                        std::deque<PosSample>& hist,
                                                        std::uint64_t ts_ns) const;
+        // non-const: 너무 빠른 전이로 거절한 수(settle_stats_.fall_too_fast)를 센다.
+        void logFallRejected(const Track& trk, FallState& fs, const FallSample& upright, std::uint64_t ts_ns,
+                             std::uint64_t gate_ns, float aspect, float descent);
         std::optional<Event> checkFall(const Track& trk, FallState& fs,
-                                       std::uint64_t ts_ns) const;
+                                       std::uint64_t ts_ns);
         // non-const: Started 에 episode_seq 를 부여(next_episode_seq_ 증가).
         SettleResult checkSettle(const Track& trk, SettleState& ss, std::uint64_t ts_ns,
                                  const std::optional<spatial::Point3D>& s3);
@@ -923,6 +947,7 @@ namespace edge::graph {
         float fall_aspect_fallen_;
         std::uint64_t fall_window_ns_;
         std::uint64_t fall_transit_suppress_ns_;   // 0 = 끔
+        std::uint64_t fall_transition_min_ns_;     // 0 = 끔
         // 이 트랙이 at_ns 에 "넘어진 직후"인가: 아직 일어서지 않았고(fired) Fall 판정 뒤 억제 시간 안.
         bool fallSuppressesTransit(const FallState& fs, std::uint64_t at_ns) const;
         std::uint64_t lead_loiter_ns_, lead_fall_ns_, lead_transit_depart_ns_, transit_back_max_ns_;

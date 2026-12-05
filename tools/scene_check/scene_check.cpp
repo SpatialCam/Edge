@@ -88,6 +88,12 @@
 //  32) 늦게 내는 Loitering ENDED(트랙 소멸·F2 보류)의 동반 정체성: 스냅샷(마지막 반경 내 관측) 때 미해석이던 동반이 그 뒤
 //      해석되면 내보낼 때 채운다(박스·목록은 스냅샷 그대로, 주체는 그대로 빈 값). 동반 트랙이 소멸했으면 스냅샷 값 그대로.
 //      a) 체류 중 소멸 b) 보류 중 소멸 c) 보류 시간 초과 — b·c 는 동반이 남은 경우 / 해석 뒤 소멸한 대조군
+//  34) Fall 전이 최소 시간(GRAPH_FALL_TRANSITION_MIN_SEC, 기본 0.15): 직립 → 첫 넘어짐 표본이 이보다 빠르면 Fall 아님.
+//      a) 0.07 s → 없음, 1.5 s 누워 있어도 뒤늦게 나가지 않음(통계 1, 로그 1줄) b) 0.33 s(사이 표본 둘) → Fall c) 경계: 0.150 s 는
+//      나감, 0.149 s 는 아님 d) 끔(0) → 한 프레임(33 ms)에 뒤집혀도 나감 e) 거절 뒤 일어섰다 보통 속도로 넘어짐 → 그 Fall 만
+//      f) 직립↔넘어짐 반복 → 매번 거절(통계 = 횟수, info 로그는 트랙당 1 s 에 한 줄) g) 하강량이 늦게 참: 첫 넘어짐 표본
+//      기준으로 잰다(0.2 s → 나가고 transition_sec 는 판정 프레임 기준 0.3, 0.07 s → 거절) h) 한계: 넘어짐 직전 한 프레임만
+//      직립(흔들림)이면 실제 넘어짐도 거절 i) 기본값
 //  33) 가림으로 끊긴 체류 이어받기(GRAPH_OCCLUSION_COVER_MIN, 기본 0.3). 기본 Params: A 가 머무는 중(STARTED 뒤) B 가 앞을
 //      지나가고 A 는 가려진 채(마지막 박스의 0.4 가 B 에 덮임) 사라진다.
 //      a) 소멸 뒤 새 트랙이 같은 자리에 정착 → episode 하나(ENDED·둘째 STARTED 없음, 같은 episode_seq·시작, Transit 없음)
@@ -1629,6 +1635,10 @@ namespace {
                 for (int i = 0; i < 110; ++i) {
                     std::vector<inference::Detection> d;
                     if (fall_at >= 0 && i >= fall_at) d.push_back(det(550, 230, 200, 120));   // 넘어짐 (IoU 0.32)
+                    // 넘어지기 한 프레임 전은 숙임(140x200, h/w 1.43, 중심은 그대로 → 정착 판정에 영향 없음, 넘어진 박스와 IoU
+                    // 0.34): 직립(프레임 f−2) → 넘어짐이 0.2 s 가 되어 전이 최소 시간(기본 0.15 s, [34])을 넘긴다. 한 프레임
+                    // (0.1 s)에 뒤집히면 Fall 이 아니다.
+                    else if (fall_at >= 0 && i == fall_at - 1) d.push_back(det(walkX(i, 40, 100, 600) - 20, 125, 140, 200));
                     else d.push_back(det(walkX(i, 40, 100, 600), 100, 100, 250));
                     for (auto& e : g.update(d, (i + 1) * kStep)) all.emplace_back(i, std::move(e));
                 }
@@ -4216,6 +4226,168 @@ namespace {
         return nullptr;
     }
 
+    // ================= 34: Fall 전이 최소 시간 (GRAPH_FALL_TRANSITION_MIN_SEC) =================
+    // 박스: 직립 U(100x250, h/w 2.5) · 사이 M(140x200, 1.43) · 넘어짐 F(200x120, 0.6, 중심 하강 65 px = 0.09) ·
+    // 넘어짐 모양이지만 하강이 모자란 L(200x120, 하강 25 px = 0.035 < 0.05). U–F · U–L IoU 0.32(같은 트랙).
+    struct FallStep {
+        int ms;        // 첫 프레임부터의 시각
+        char kind;     // 'U' 'M' 'F' 'L'
+    };
+    struct FallMinRun {
+        std::vector<int> fall_ms;          // Fall 이 판정된 프레임의 시각
+        std::vector<float> transition;     // 그 Fall 의 transition_sec
+        long long too_fast = 0;            // settleStats().fall_too_fast
+        std::size_t info_lines = 0;        // info 로 찍힌 "Fall rejected" 줄 수
+    };
+    FallMinRun runFallMin(float min_sec, const std::vector<FallStep>& steps) {
+        auto p = baseParams();
+        p.fall_transition_min_sec = min_sec;
+        LogCapture cap;
+        spdlog::default_logger()->set_level(spdlog::level::info);   // "Fall rejected" 는 info (throttle 된 것은 debug)
+        graph::SpatioTemporalGraph g(kW, kH, p);
+        FallMinRun r;
+        constexpr std::uint64_t kBase = 1'000'000'000ULL;
+        for (const auto& s : steps) {
+            cv::Rect b(400, 100, 100, 250);
+            if (s.kind == 'M') b = cv::Rect(380, 150, 140, 200);
+            else if (s.kind == 'F') b = cv::Rect(350, 230, 200, 120);
+            else if (s.kind == 'L') b = cv::Rect(350, 190, 200, 120);
+            std::vector<inference::Detection> d{det(b.x, b.y, b.width, b.height)};
+            for (auto& e : g.update(d, kBase + static_cast<std::uint64_t>(s.ms) * 1'000'000ULL)) {
+                if (e.type != EventType::Fall) continue;
+                r.fall_ms.push_back(s.ms);
+                r.transition.push_back(std::get<graph::FallData>(e.payload).transition_sec);
+            }
+        }
+        r.too_fast = g.settleStats().fall_too_fast;
+        r.info_lines = cap.count("info graph: Fall rejected");
+        return r;
+    }
+    // 직립 0 … 495 ms(33 ms 간격, 16 프레임). 마지막 직립 표본 = 495 ms.
+    std::vector<FallStep> uprightLead() {
+        std::vector<FallStep> v;
+        for (int i = 0; i < 16; ++i) v.push_back({i * 33, 'U'});
+        return v;
+    }
+    void hold(std::vector<FallStep>& v, char kind, int from_ms, int to_ms) {
+        for (int t = from_ms; t <= to_ms; t += 33) v.push_back({t, kind});
+    }
+
+    void testFallTransitionMin() {
+        std::printf("[34] Fall needs a minimum transition time (GRAPH_FALL_TRANSITION_MIN_SEC)\n");
+        constexpr int kU = 495;   // 마지막 직립 표본
+        CHECK(graph::SpatioTemporalGraph::Params{}.fall_transition_min_sec == 0.15f, "34i: default 0.15 s");
+
+        {   // a) 0.07 s 에 뒤집힘 → 없음. 그대로 1.5 s 누워 있어도(직립 표본이 window 에 남은 1 s 내내 다시 판정) 나가지 않는다.
+            auto v = uprightLead();
+            hold(v, 'F', kU + 70, kU + 70 + 1500);
+            const FallMinRun r = runFallMin(0.15f, v);
+            CHECK(r.fall_ms.empty(),
+                  "34a: a 0.07 s flip is not a Fall, and it does not fire later while lying (falls %zu, first at %d ms)",
+                  r.fall_ms.size(), r.fall_ms.empty() ? -1 : r.fall_ms[0]);
+            CHECK(r.too_fast == 1 && r.info_lines == 1,
+                  "34a: counted and logged once for the one upright sample (count %lld, info lines %zu)", r.too_fast,
+                  r.info_lines);
+        }
+        {   // b) 0.33 s: 직립 → 사이 표본 둘 → 넘어짐. 사이 표본은 건너뛴다(직립 표본 기준 0.33 s)
+            auto v = uprightLead();
+            v.push_back({kU + 110, 'M'});
+            v.push_back({kU + 220, 'M'});
+            hold(v, 'F', kU + 330, kU + 330 + 500);
+            const FallMinRun r = runFallMin(0.15f, v);
+            CHECK(r.fall_ms.size() == 1 && r.fall_ms[0] == kU + 330 &&
+                      std::fabs(r.transition[0] - 0.33f) < 0.001f && r.too_fast == 0,
+                  "34b: a 0.33 s transition fires on the first fallen frame (falls %zu at %d ms, transition %.3f)",
+                  r.fall_ms.size(), r.fall_ms.empty() ? -1 : r.fall_ms[0], r.transition.empty() ? -1.0f : r.transition[0]);
+        }
+        for (const int gap : {150, 149}) {   // c) 경계: 전이 ≥ 값이면 Fall
+            auto v = uprightLead();
+            hold(v, 'F', kU + gap, kU + gap + 1200);
+            const FallMinRun r = runFallMin(0.15f, v);
+            if (gap == 150)
+                CHECK(r.fall_ms.size() == 1 && r.fall_ms[0] == kU + 150 && r.too_fast == 0,
+                      "34c: exactly 0.150 s fires (falls %zu at %d ms)", r.fall_ms.size(),
+                      r.fall_ms.empty() ? -1 : r.fall_ms[0]);
+            else
+                CHECK(r.fall_ms.empty() && r.too_fast == 1, "34c: 0.149 s does not (falls %zu, count %lld)",
+                      r.fall_ms.size(), r.too_fast);
+        }
+        {   // d) 끔(0): 한 프레임(33 ms)에 뒤집혀도 그 프레임에 나간다(기존 동작)
+            auto v = uprightLead();
+            hold(v, 'F', kU + 33, kU + 33 + 500);
+            const FallMinRun r = runFallMin(0.0f, v);
+            CHECK(r.fall_ms.size() == 1 && r.fall_ms[0] == kU + 33 && r.too_fast == 0 && r.info_lines == 0,
+                  "34d: off -> a single-frame flip fires as before (falls %zu at %d ms)", r.fall_ms.size(),
+                  r.fall_ms.empty() ? -1 : r.fall_ms[0]);
+            const FallMinRun on = runFallMin(0.15f, v);
+            CHECK(on.fall_ms.empty() && on.too_fast == 1, "34d control: default -> no Fall (falls %zu)",
+                  on.fall_ms.size());
+        }
+        {   // e) 거절(0.07 s) → 0.5 s 누움 → 0.6 s 서 있음 → 사이 표본 하나 → 0.2 s 에 넘어짐: 뒤의 Fall 만 나간다
+            auto v = uprightLead();
+            hold(v, 'F', kU + 70, kU + 70 + 500);
+            const int up0 = kU + 70 + 500 + 33;
+            hold(v, 'U', up0, up0 + 594);          // 마지막 직립 표본 = up0 + 594
+            v.push_back({up0 + 594 + 100, 'M'});
+            hold(v, 'F', up0 + 594 + 200, up0 + 594 + 200 + 500);
+            const FallMinRun r = runFallMin(0.15f, v);
+            CHECK(r.fall_ms.size() == 1 && r.fall_ms[0] == up0 + 594 + 200 &&
+                      std::fabs(r.transition[0] - 0.2f) < 0.001f && r.too_fast == 1,
+                  "34e: rejected, then up again and a fall at normal speed fires (falls %zu at %d ms want %d, count %lld)",
+                  r.fall_ms.size(), r.fall_ms.empty() ? -1 : r.fall_ms[0], up0 + 594 + 200, r.too_fast);
+        }
+        {   // f) 직립↔넘어짐을 프레임마다 오감(0.9 s, 넘어짐 프레임 14 번): 매번 새 빠른 전이 → 매번 거절. info 로그는 1 s 에 한 줄
+            auto v = uprightLead();
+            int flips = 0;
+            for (int k = 0; k < 28; ++k) {
+                v.push_back({kU + 33 * (k + 1), k % 2 == 0 ? 'F' : 'U'});
+                if (k % 2 == 0) ++flips;
+            }
+            const FallMinRun r = runFallMin(0.15f, v);
+            CHECK(r.fall_ms.empty() && r.too_fast == flips && r.info_lines == 1,
+                  "34f: repeated flips are each rejected, one info line per second (falls %zu, count %lld want %d, info "
+                  "lines %zu)", r.fall_ms.size(), r.too_fast, flips, r.info_lines);
+            // 대조(끔): 같은 트랙으로 이어져 있고(트랙이 갈려서 조용한 것이 아님) 뒤집힐 때마다 나간다
+            const FallMinRun off = runFallMin(0.0f, v);
+            CHECK(static_cast<int>(off.fall_ms.size()) == flips, "34f control: off -> every flip fires (falls %zu want %d)",
+                  off.fall_ms.size(), flips);
+        }
+        {   // g) 하강량이 늦게 차는 Fall: 넘어진 모양(h/w 0.6)이 먼저, 하강 0.05 는 0.1 s 뒤. 전이는 "첫" 넘어짐 표본으로 잰다
+            auto v = uprightLead();
+            v.push_back({kU + 100, 'M'});
+            v.push_back({kU + 200, 'L'});          // 넘어진 모양, 하강 미달 → 아직 판정 없음
+            hold(v, 'F', kU + 300, kU + 300 + 500);
+            const FallMinRun r = runFallMin(0.15f, v);
+            CHECK(r.fall_ms.size() == 1 && r.fall_ms[0] == kU + 300 &&
+                      std::fabs(r.transition[0] - 0.3f) < 0.001f && r.too_fast == 0,
+                  "34g: late descent still fires (gate 0.2 s from the first fallen sample; falls %zu at %d ms, "
+                  "transition_sec %.3f want 0.300 = judged frame)", r.fall_ms.size(), r.fall_ms.empty() ? -1 : r.fall_ms[0],
+                  r.transition.empty() ? -1.0f : r.transition[0]);
+            auto w = uprightLead();
+            w.push_back({kU + 70, 'L'});           // 0.07 s 에 뒤집힘(하강 미달) → 하강은 0.2 s 에 참
+            hold(w, 'F', kU + 200, kU + 200 + 1200);
+            const FallMinRun q = runFallMin(0.15f, w);
+            CHECK(q.fall_ms.empty() && q.too_fast == 1,
+                  "34g: a 0.07 s flip whose descent arrives at 0.2 s is still measured from the first fallen sample -> "
+                  "rejected (falls %zu, count %lld)", q.fall_ms.size(), q.too_fast);
+            const FallMinRun off = runFallMin(0.0f, w);
+            CHECK(off.fall_ms.size() == 1 && off.fall_ms[0] == kU + 200, "34g control: off -> fires at 0.2 s (falls %zu)",
+                  off.fall_ms.size());
+        }
+        {   // h) 한계(고정): 숙인 채(사이 값) 0.5 s → 흔들림으로 한 프레임만 직립 → 33 ms 뒤 넘어짐. 가장 최근 직립 표본
+            //    기준이라 실제 넘어짐이어도 거절된다(끔이면 나간다).
+            std::vector<FallStep> v;
+            for (int i = 0; i < 16; ++i) v.push_back({i * 33, 'M'});
+            v.push_back({528, 'U'});
+            hold(v, 'F', 561, 561 + 1200);
+            const FallMinRun r = runFallMin(0.15f, v);
+            const FallMinRun off = runFallMin(0.0f, v);
+            CHECK(r.fall_ms.empty() && r.too_fast == 1 && off.fall_ms.size() == 1,
+                  "34h: a single jittery upright sample right before the fall makes it too fast (falls %zu, off %zu)",
+                  r.fall_ms.size(), off.fall_ms.size());
+        }
+    }
+
     void testTransitDepartureTime() {
         std::printf("[30] Transit time = departure - lead, capped at judged - max\n");
         constexpr std::uint64_t kHalf = 500'000'000ULL;
@@ -5378,6 +5550,7 @@ int main() {
     testExitEdges();
     testMinSeen();
     testFallTransitSuppress();
+    testFallTransitionMin();
     testTransitDepartureTime();
     testDefaultParamsScenario();
     testCompanionIdentityRefresh();

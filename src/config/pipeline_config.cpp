@@ -398,6 +398,9 @@ PipelineConfig PipelineConfig::from_env() {
     g.fall_aspect_standing = get_env_opt_float("GRAPH_FALL_ASPECT_STANDING", 0.1f, 10.0f);
     g.fall_aspect_fallen   = get_env_opt_float("GRAPH_FALL_ASPECT_FALLEN",   0.1f, 10.0f);
     g.fall_window_sec      = get_env_opt_float("GRAPH_FALL_WINDOW_SEC",      0.1f, 10.0f);
+    // 직립 → 넘어짐 전이가 이 시간보다 빠르면 박스 흔들림으로 보고 Fall 을 내지 않는다. 0 = 끔. 범위 밖은 warn 후 기본값(0.15).
+    // window 이상이면 Fall 이 나갈 수 없다 — 두 값을 다 아는 main.cpp 가 시작 때 경고한다.
+    g.fall_transition_min_sec = get_env_opt_float("GRAPH_FALL_TRANSITION_MIN_SEC", 0.0f, 10.0f);
     g.lead_loiter_sec      = get_env_opt_float("EVENT_LEAD_LOITER_SEC",      0.0f, 3.0f);
     g.lead_fall_sec        = get_env_opt_float("EVENT_LEAD_FALL_SEC",        0.0f, 3.0f);
     // Transit 시각 = 출발(출발 구간의 마지막 반경 내 관측) − DEPART lead, 판정 − BACK_MAX 보다 이르지 않게.

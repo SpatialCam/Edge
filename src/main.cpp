@@ -367,6 +367,7 @@ int main() {
         overridden += override_if_set(graph_params.fall_aspect_standing, g.fall_aspect_standing);
         overridden += override_if_set(graph_params.fall_aspect_fallen,   g.fall_aspect_fallen);
         overridden += override_if_set(graph_params.fall_window_sec,      g.fall_window_sec);
+        overridden += override_if_set(graph_params.fall_transition_min_sec, g.fall_transition_min_sec);
         overridden += override_if_set(graph_params.lead_loiter_sec,      g.lead_loiter_sec);
         overridden += override_if_set(graph_params.lead_fall_sec,        g.lead_fall_sec);
         overridden += override_if_set(graph_params.lead_transit_depart_sec, g.lead_transit_depart_sec);
@@ -426,11 +427,16 @@ int main() {
                  graph_params.exit_margin_px, graph_params.exit_edges_lr ? "lr" : "all", graph_params.radius_box_k,
                  graph_params.radius_max_ratio,
                  graph_params.radius_box_f1_only ? "f1" : "all");
-    spdlog::info("graph fall: standing>={}, fallen<={}, window={}s, descent>={}, z_cons<={}, no Transit for {}s after "
-                 "a Fall (until up again; 0 = off)",
+    spdlog::info("graph fall: standing>={}, fallen<={}, window={}s, transition>={}s (upright -> first fallen; 0 = off), "
+                 "descent>={}, z_cons<={}, no Transit for {}s after a Fall (until up again; 0 = off)",
                  graph_params.fall_aspect_standing, graph_params.fall_aspect_fallen,
-                 graph_params.fall_window_sec, graph_params.fall_descent_min,
+                 graph_params.fall_window_sec, graph_params.fall_transition_min_sec, graph_params.fall_descent_min,
                  graph_params.fall_z_consistency, graph_params.fall_transit_suppress_sec);
+    // 전이 최소 시간 ≥ window 면 직립 표본이 window 를 벗어나기 전에 조건을 채울 수 없다 → Fall 이 전혀 나가지 않는다.
+    if (graph_params.fall_transition_min_sec >= graph_params.fall_window_sec)
+        spdlog::warn("GRAPH_FALL_TRANSITION_MIN_SEC={} >= GRAPH_FALL_WINDOW_SEC={}: no Fall can be judged "
+                     "(the upright sample leaves the window first). Lower it or set 0 to turn the check off.",
+                     graph_params.fall_transition_min_sec, graph_params.fall_window_sec);
     const float stamp_back_loiter = graph_params.loiter_dwell_sec + graph_params.lead_loiter_sec;
     const float stamp_back_fall = graph_params.fall_window_sec + graph_params.lead_fall_sec;
     spdlog::info("event time: Loitering STARTED = judged - {:.1f}s, Fall = judged - {:.1f}s, Transit = departure (last "
@@ -1600,6 +1606,8 @@ int main() {
             // F1·F2·A 효과 (파편화 비교용). endObservation 뒤에 낸다: 종료 때 닫힌 보류(lost, occlusion cut)까지 세어야
             // occlusion holds = carried over + expired + refused + cut 이 맞는다.
             const auto& ss = stgraph.settleStats();
+            spdlog::info("graph fall summary: rejected as too fast={} (transition < {}s)", ss.fall_too_fast,
+                         graph_params.fall_transition_min_sec);
             spdlog::info("graph settle summary: episodes merged={} ended(elsewhere={} expired={} lost={}) "
                          "z-only moves ignored={} far 2D moves={} far 2D leaves={} (single far frames ignored={}) "
                          "transits rejected by 2D={} suppressed after a Fall={} "
