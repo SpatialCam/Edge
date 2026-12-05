@@ -543,6 +543,60 @@ namespace {
               "stays that joined while waiting are measured from that keyframe: 49.0 s <= 50.0 s not covered, 51.0 s covered");
     }
 
+    void testInterruptedWithoutFrame() {
+        std::printf("[p] interrupted run: a stay with no frame in any segment is not covered\n");
+        // 키프레임을 기다리는 run 에 합류한 체류: 한 프레임도 담기지 않은 채 run 이 중단된다(입력 재시작 / flush)
+        for (const bool restart : {true, false}) {
+            const char* how = restart ? "input restart" : "flush";
+            Rig r;
+            r.no_key_from = ms(12000);
+            r.no_key_to = ms(50000);
+            r.feedUntil(10000);
+            r.start("ep1", 6500);
+            r.feedUntil(40000);
+            CHECK(r.segs.size() == 1 && r.stay.stats().run_open && r.stay.stats().segment_packets == 0 &&
+                      r.start("ep2", 35000) && r.stay.stats().open_stays == 2,
+                  "%s setup: INTERRUPTED at 33.0 s, a second stay joins while the run waits for a keyframe", how);
+            if (restart) {
+                r.rec.onInputRestart();
+                r.stay.onInputRestart();
+            } else {
+                r.stay.flush();
+            }
+            CHECK(r.segs.size() == 1 && !r.stay.stats().run_open && r.stay.stats().open_stays == 0,
+                  "%s while waiting: nothing to send, the run is gone (%zu segments)", how, r.segs.size());
+            bool listed = false;
+            for (const auto& s : r.segs)
+                for (const auto& e : s.episode_ids) listed = listed || e == id("ep2");
+            CHECK(!listed && !r.end("ep2", 36000) && r.stay.stats().ended_uncovered == 1 && r.stay.stats().ended_covered == 0,
+                  "%s: the stay that joined while waiting is in no segment -> its late ENDED is not covered (own clip)", how);
+            CHECK(r.end("ep1", 30000) && r.stay.stats().ended_covered == 1 && r.stay.stats().ended_uncovered == 1,
+                  "%s: the stay the first run held is still covered", how);
+            CHECK(!r.end("ep1", 30000) && r.segs.size() == 1, "%s: only once, and no segment comes of it", how);
+        }
+        // 늦은 STARTED 가 링의 시작에서 run 을 열었고 체류는 그보다 앞에서 끝났다 — ENDED 보다 중단이 먼저 온다
+        {
+            Rig r;
+            r.t = ms(20000);
+            r.feedUntil(25000);
+            r.start("ep1", 6500);
+            r.stay.flush();
+            CHECK(r.segs.size() == 1 && r.segs[0].end == End::Interrupted && r.segs[0].start_ns == ms(20000),
+                  "late STARTED: the run opened at the ring start (20.0 s) is interrupted before the ENDED");
+            CHECK(!r.end("ep1", 18000) && r.stay.stats().ended_uncovered == 1 && r.stay.stats().ended_covered == 0,
+                  "end + POST (20.0 s) <= run start: not covered although the run was interrupted");
+            CHECK(!r.end("ep1", 22000) && r.stay.stats().ended_uncovered == 2, "and the stay is forgotten after that");
+            Rig q;
+            q.t = ms(20000);
+            q.feedUntil(25000);
+            q.start("ep1", 6500);
+            q.rec.onInputRestart();
+            q.stay.onInputRestart();
+            CHECK(q.end("ep1", 18040) && q.stay.stats().ended_covered == 1 && q.stay.stats().ended_uncovered == 0,
+                  "end + POST one frame into the interrupted run: covered");
+        }
+    }
+
     void testLostEndedEviction() {
         std::printf("[n] capped stays whose ENDED was lost do not block new stays\n");
         clip::StayRecorder::Params sp;
@@ -734,6 +788,7 @@ int main() {
     testNoKeyframe();
     testEndedBeforeRun();
     testLateEndedAfterKeyframeGap();
+    testInterruptedWithoutFrame();
     testLostEndedEviction();
     testNewRunAfterEnd();
     testDuplicatesAndLimits();

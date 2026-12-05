@@ -77,7 +77,9 @@ namespace edge::clip {
      *   그 체류뿐이던 run(조각을 아직 내보내지 않았고 덮은 체류가 없음)은 조각 없이 버린다 — runs 에도 세지 않는다.
      *   이미 Continues 조각이 나간 run 은 닫는 조각이 있어야 하므로 평소대로 RunEnd 로 끝낸다.
      * 중단(flush·입력 재시작·끝을 기다리다 stall): 열린 조각을 Interrupted + truncated 로 닫는다. 그때 열려 있던 체류의
-     *   ENDED 는 여전히 "조각으로 덮임"(true)이다 — 끊기기 전까지는 조각에 있다.
+     *   ENDED 는 여전히 "조각으로 덮임"(true)이다 — 끊기기 전까지는 조각에 있다. 단 조각에 한 프레임도 없는 체류는
+     *   여기서도 덮이지 않은 것이다(false): 키프레임을 기다리는 run 에 합류한 채 중단된 체류, 끝 + POST 가 그 체류를
+     *   처음 담은 run 의 첫 패킷보다 앞인 체류(위 "run 보다 앞에서 끝난 체류"와 같은 기준).
      *
      * 시각: run 을 연 STARTED 의 스탬프(steady ↔ wall 한 쌍)를 기준으로 steady 간격만 옮긴다(RawClip::toWallMs 와 같은 식).
      *
@@ -117,7 +119,8 @@ namespace edge::clip {
         // 그 체류의 onStayEnded 도 false.
         bool onStayStarted(const StayStart& s);
         // Loitering ENDED 수용. end_ns = 마지막 반경 내 시각(Event.timestamp_ns).
-        // true = 조각으로 덮였다 → 호출자는 ENDED 클립을 요청하지 않는다. false = 모르는 체류·capped → 원래대로 요청.
+        // true = 조각으로 덮였다 → 호출자는 ENDED 클립을 요청하지 않는다. false = 모르는 체류·capped·조각에 한 프레임도
+        // 없는 체류(run 보다 앞에서 끝남, 중단된 run 포함) → 원래대로 요청.
         bool onStayEnded(const std::string& episode_id, std::uint64_t end_ns);
 
         void onPacket(const PacketPtr& pkt);
@@ -183,7 +186,9 @@ namespace edge::clip {
         mutable std::mutex m_;
         std::optional<Run> run_;
         std::vector<Stay> stays_;                // ENDED 를 아직 못 받은 체류 (capped 포함)
-        std::deque<std::string> interrupted_;    // run 이 중단될 때 열려 있던 체류 — ENDED 는 여전히 "덮임"
+        // run 이 중단될 때 열려 있던 체류 (id, 그 체류의 run_from_ns) — ENDED 는 여전히 "덮임"(끝 + POST 가 run_from_ns
+        // 보다 뒤일 때). 한 프레임도 담기지 않은 체류는 넣지 않는다.
+        std::deque<std::pair<std::string, std::uint64_t>> interrupted_;
         std::uint64_t next_run_seq_ = 1;
         Stats st_;
     };

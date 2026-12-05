@@ -167,10 +167,13 @@ namespace edge::clip {
             spdlog::info("clip stay: run {} interrupted ({}) after {} segment(s)", r.id, why, r.next_index);
             run_.reset();
         }
-        // 그때 열려 있던 체류: 끊기기 전까지는 조각에 있다 → 뒤늦게 오는 ENDED 도 "덮임"
+        // 그때 열려 있던 체류: 끊기기 전까지는 조각에 있다 → 뒤늦게 오는 ENDED 도 "덮임". 단 조각에 한 프레임이라도
+        // 담긴 체류만이다 — 처음 담은 run 의 첫 패킷(run_from_ns)을 같이 기억해 ENDED 에서 같은 규칙으로 잰다.
+        // 키프레임을 기다리는 run 에 합류해 한 프레임도 담기지 않은 체류(kNoFrameYet)는 기억하지 않는다
+        // → 그 ENDED 는 모르는 체류로 false(자기 클립).
         for (auto it = stays_.begin(); it != stays_.end();) {
             if (it->capped) { ++it; continue; }
-            interrupted_.push_back(std::move(it->id));
+            if (it->run_from_ns != kNoFrameYet) interrupted_.emplace_back(std::move(it->id), it->run_from_ns);
             it = stays_.erase(it);
         }
         while (interrupted_.size() > kInterruptedKeep) interrupted_.pop_front();
@@ -241,9 +244,19 @@ namespace edge::clip {
         std::lock_guard<std::mutex> lk(m_);
         const auto it = std::find_if(stays_.begin(), stays_.end(), [&](const Stay& x) { return x.id == episode_id; });
         if (it == stays_.end()) {
-            const auto in = std::find(interrupted_.begin(), interrupted_.end(), episode_id);
+            const auto in = std::find_if(interrupted_.begin(), interrupted_.end(),
+                                         [&](const auto& x) { return x.first == episode_id; });
             if (in != interrupted_.end()) {
+                // 중단된 run 의 체류도 아래와 같은 규칙: 끝 + POST 가 그 체류를 처음 담은 run 의 첫 패킷보다 앞이면
+                // 조각에 한 프레임도 없다(run 이 닫혔어도 덮이지 않은 것은 덮이지 않은 것이다)
+                const bool before_run = end_ns + p_.post_ns <= in->second;
                 interrupted_.erase(in);
+                if (before_run) {
+                    ++st_.ended_uncovered;
+                    spdlog::info("clip stay: {} ended before its interrupted run begins -> not covered (its ENDED keeps its "
+                                 "own clip)", episode_id);
+                    return false;
+                }
                 ++st_.ended_covered;
                 return true;
             }
