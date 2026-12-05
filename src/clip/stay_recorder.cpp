@@ -102,6 +102,15 @@ namespace edge::clip {
         if (r.seg.empty()) {
             if (!pkt->keyframe) return;   // 조각은 키프레임으로 시작한다(링 조각·자르기는 키프레임. 키프레임 없이 닫힌 뒤에는 기다린다)
             if (r.restart) {              // 키프레임 없이 닫힌 뒤의 새 run: 시간축 기준을 여기로 옮긴다
+                // 끝을 기다리던 중인데 첫 키프레임이 정확히 끝 시각(until_ns)에 왔다: 꼬리는 [.., 끝 + POST) 라 이 프레임에
+                // 걸친 체류가 없다(아래 tails 정리·lastStayClosed 와 같은 배타 기준). 그대로 두면 finishRun 의 포함 비교
+                // (<= until_ns)가 이 한 프레임을 episode_ids 없는 RunEnd 로 내보낸다 → 조각 없이 끝낸다.
+                // 이 run id 는 아직 세지 않았으므로(runs 는 바로 아래에서 센다) 통계는 건드리지 않는다.
+                if (r.closing && pts >= r.until_ns) {
+                    spdlog::info("clip stay: run {} dropped at its first keyframe (nothing left to cover, no segment sent)", r.id);
+                    run_.reset();
+                    return;
+                }
                 r.restart = false;
                 r.base_ns = pts;
                 r.seg_truncated = true;   // 체류의 앞부분은 앞 run 에 있다
@@ -167,7 +176,7 @@ namespace edge::clip {
         //     (until_ns == 0 만 보면 안 된다: 키프레임 없이 닫힌 뒤의 새 run 에는 앞 run 의 until_ns 가 남아 있다.)
         //   - 키프레임을 기다리는 중(restart — 담은 프레임 없음, last_pts = 앞 run 을 닫은 시각): until_ns 가 그 시각을
         //     넘지 않으면 버린다. 넘으면 기다린다 — 꼬리 안에 키프레임이 오면 그 꼬리만 적은 run 이 되고, 아니면
-        //     until_ns 를 넘는 첫 패킷에서 조각 없이 끝난다(append → finishRun).
+        //     until_ns 를 넘는 첫 패킷(또는 정확히 until_ns 에 온 첫 키프레임)에서 조각 없이 끝난다(append).
         //   이미 Continues 조각이 나간 run 은 닫는 조각이 있어야 하므로 버리지 않는다.
         const bool no_span = r.restart ? r.until_ns <= r.last_pts : (r.next_index == 0 && r.until_ns <= r.base_ns);
         if (no_span) {

@@ -77,7 +77,8 @@ namespace edge::clip {
      *   덮을 구간이 없는 run(조각을 아직 내보내지 않았고, 끝난 체류의 끝 + POST·capped 시각이 모두 run 첫 패킷 이전)은
      *   마지막 체류가 닫힐 때 조각 없이 버린다 — runs 에도 세지 않는다. 키프레임 없이 닫힌 뒤의 새 run 도 같다: 앞 run 이
      *   끝까지 덮은 체류와 새 run 보다 앞에서 끝난 체류만 있었으면 버리고, 앞 run 체류의 POST 꼬리가 새 run 안까지 오면
-     *   그 꼬리까지 RunEnd 로 낸다.
+     *   그 꼬리까지 RunEnd 로 낸다. 꼬리는 배타적이다: 새 run 의 첫 키프레임이 정확히 꼬리 끝(끝 + POST)에 오면 덮을
+     *   것이 없으므로 조각 없이 끝낸다(episode_ids 가 빈 한 프레임짜리 RunEnd 를 내지 않는다).
      *   이미 Continues 조각이 나간 run 은 닫는 조각이 있어야 하므로 평소대로 RunEnd 로 끝낸다.
      * 중단(flush·입력 재시작·끝을 기다리다 stall): 열린 조각을 Interrupted + truncated 로 닫는다. 그때 열려 있던 체류의
      *   ENDED 는 여전히 "조각으로 덮임"(true)이다 — 끊기기 전까지는 조각에 있다. 단 조각에 한 프레임도 없는 체류는

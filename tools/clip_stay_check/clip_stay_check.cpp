@@ -723,6 +723,35 @@ namespace {
                       "RUN_END 50.0 s .. 50.52 s, lists ep1 only");
         }
         {
+            // 기다리는 중, 꼬리가 정확히 다음 키프레임에서 끝난다(48.0 + POST = 50.0 s): 꼬리는 배타적이라 그 키프레임에 걸친
+            // 체류가 없다 → 새 run 은 조각 없이 끝난다(episode_ids 가 빈 한 프레임짜리 RunEnd 가 나가면 안 된다)
+            Rig r;
+            waiting(r, 49000);
+            CHECK(r.end("ep1", 48000) && r.stay.stats().run_open && r.stay.stats().runs == 1,
+                  "while waiting, ep1 ends with its tail up to exactly the next keyframe (50.0 s): the run keeps waiting");
+            r.feedUntil(50000);
+            CHECK(r.segs.size() == 1 && !r.stay.stats().run_open && r.stay.stats().segment_packets == 0,
+                  "the first keyframe exactly at the end of the tail starts nothing (%zu segments)", r.segs.size());
+            r.feedUntil(52000);
+            const auto st = r.stay.stats();
+            bool empty_ids = false;
+            for (const auto& s : r.segs) empty_ids = empty_ids || s.episode_ids.empty();
+            CHECK(r.segs.size() == 1 && !empty_ids && st.runs == 1 && st.segments == 1 && st.run_end == 0 && st.ended_covered == 1,
+                  "no one-frame RUN_END without episode ids, the run is not counted (%zu segments, runs %llu, run_end %llu)",
+                  r.segs.size(), u(st.runs), u(st.run_end));
+            resume(r, "q8");
+            // 한 프레임 더 긴 꼬리(50.04 s): 그 키프레임이 꼬리 안이다 → 그 꼬리를 적은 run
+            Rig k;
+            waiting(k, 49000);
+            k.end("ep1", 48040);
+            k.feedUntil(52000);
+            CHECK(k.segs.size() == 2 && k.stay.stats().runs == 2 && k.segs[1].end == End::RunEnd && k.segs[1].index == 0 &&
+                      k.segs[1].start_ns == ms(50000) && k.segs[1].end_ns == ms(50080) && k.segs[1].packets.size() == 2 &&
+                      episodes(k.segs[1], {id("ep1")}),
+                  "a tail one frame past that keyframe is recorded: RUN_END 50.0 s .. 50.08 s, lists ep1 (%zu segments)",
+                  k.segs.size());
+        }
+        {
             // 새 run 이 이미 Continues 조각을 내보냈으면 버리지 않는다: 덮을 구간이 없어도(until_ns 22.0 s, ep2 는 새 run 보다
             // 앞에서 끝남) 닫는 조각이 있어야 한다 → 열린 조각의 첫 GOP 를 RunEnd 로
             Rig r;
