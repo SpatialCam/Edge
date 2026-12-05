@@ -772,6 +772,8 @@ namespace {
             probe.run_base_ns = sg.run_base_ns;
             const bool fmp4_ok = clip::muxSegment(clip::SegmentFormat::Fmp4, probe).has_value();
             CHECK(made && !oparts.empty(), "640x360 packets for the init change test: %s", why.c_str());
+            // mux 가 안 되면 아래 시험이 통째로 건너뛰어진다 → 조용히 지나가지 않게 여기서 실패로 남긴다
+            CHECK(fmp4_ok, "the fmp4 mux works for the init change test (otherwise the checks below are skipped)");
             if (fmp4_ok && made && !oparts.empty()) {
                 clip::StayPackager::Params fp = kp;
                 fp.format = clip::SegmentFormat::Fmp4;

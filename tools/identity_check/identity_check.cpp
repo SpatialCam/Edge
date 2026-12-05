@@ -348,9 +348,10 @@ namespace {
     void t10b_staySpoolWarn() {
         std::printf("[10b] CLIP_STAY_SPOOL_MAX_GB below the largest segment warns only when stay recording is on\n");
         const char* needle = "CLIP_STAY_SPOOL_MAX_GB (";
-        // 50000 kbps × 10 s = 62.5 MB, 3 배 = 187.5 MB
+        // 50000 kbps × 10 s = 62.5 MB, 3 배 = 187.5 MB = 0.1746 GiB. 스풀 상한은 GiB 로 적용된다(main: × 2^30)
         ::setenv("CLIP_BITRATE_KBPS", "50000", 1);
         ::setenv("CLIP_STAY_SEGMENT_SEC", "10", 1);
+        ::setenv("CLIP_ENABLED", "1", 1);
         const auto warns = [&](const char* enabled, const char* spool_gb) {
             ::setenv("CLIP_STAY_ENABLED", enabled, 1);
             ::setenv("CLIP_STAY_SPOOL_MAX_GB", spool_gb, 1);
@@ -362,7 +363,28 @@ namespace {
         CHECK(warns("0", "0.01") == 0, "disabled: no warn (the segment spool is not used)");
         CHECK(warns("1", "0.1") == 1, "enabled, spool holds a normal segment but not a 3x one: warn");
         CHECK(warns("1", "0.2") == 0, "enabled, spool above the 3x segment: no warn");
-        for (const char* k : {"CLIP_BITRATE_KBPS", "CLIP_STAY_SEGMENT_SEC", "CLIP_STAY_ENABLED", "CLIP_STAY_SPOOL_MAX_GB"})
+        // 단위: 0.18 GiB = 193.3 MB 는 187.5 MB 를 담는다(십진 GB 로 재면 0.18 < 0.1875 라 잘못 경고한다)
+        CHECK(warns("1", "0.17") == 1 && warns("1", "0.18") == 0,
+              "the threshold is in GiB like the real cap: 0.17 warns, 0.18 (193 MB >= 187.5 MB) does not");
+        {
+            LogCapture cap;
+            ::setenv("CLIP_STAY_SPOOL_MAX_GB", "0.17", 1);
+            (void)config::PipelineConfig::from_env();
+            CHECK(cap.count("GiB) is smaller than the largest segment (about 0.175 GiB") == 1,
+                  "the message gives both sizes in GiB");
+        }
+        // CLIP_ENABLED=0: 녹화가 아예 돌지 않는다 → 스풀 크기 경고는 없고, 그 사실을 알리는 경고 하나만
+        ::setenv("CLIP_ENABLED", "0", 1);
+        {
+            ::setenv("CLIP_STAY_ENABLED", "1", 1);
+            ::setenv("CLIP_STAY_SPOOL_MAX_GB", "0.01", 1);
+            LogCapture cap;
+            (void)config::PipelineConfig::from_env();
+            CHECK(cap.count(needle) == 0 && cap.count("CLIP_STAY_ENABLED=1 but CLIP_ENABLED=0") == 1,
+                  "CLIP_ENABLED=0: no spool warn, only the warn that stay recording cannot run");
+        }
+        for (const char* k : {"CLIP_BITRATE_KBPS", "CLIP_STAY_SEGMENT_SEC", "CLIP_STAY_ENABLED", "CLIP_STAY_SPOOL_MAX_GB",
+                              "CLIP_ENABLED"})
             ::unsetenv(k);
     }
 
