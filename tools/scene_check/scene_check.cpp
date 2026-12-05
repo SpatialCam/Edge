@@ -4386,6 +4386,45 @@ namespace {
                   "34h: a single jittery upright sample right before the fall makes it too fast (falls %zu, off %zu)",
                   r.fall_ms.size(), off.fall_ms.size());
         }
+        {   // j) 거절(0.07 s) 뒤 사이 표본 몇 개를 거쳐 다시 넘어짐 모양(같은 직립 표본이 window 안): 첫 넘어짐 표본은 그대로라 계속 거절
+            auto v = uprightLead();
+            v.push_back({kU + 70, 'F'});
+            for (int t = kU + 103; t <= kU + 235; t += 33) v.push_back({t, 'M'});
+            hold(v, 'F', kU + 268, kU + 268 + 1200);
+            const FallMinRun r = runFallMin(0.15f, v);
+            CHECK(r.fall_ms.empty() && r.too_fast == 1,
+                  "34j: fallen at 0.07 s, in-between frames, fallen again inside the window -> still rejected (falls %zu, "
+                  "count %lld)", r.fall_ms.size(), r.too_fast);
+        }
+        {   // k) 한계(문서화): 직립 뒤 0.2 s 동안 관측이 없다가 넘어짐 모양 → 간격이 그대로 전이 시간이라 나간다(공백 낀 흔들림은 통과)
+            auto v = uprightLead();
+            hold(v, 'F', kU + 200, kU + 200 + 500);
+            const FallMinRun r = runFallMin(0.15f, v);
+            CHECK(r.fall_ms.size() == 1 && r.fall_ms[0] == kU + 200 && r.too_fast == 0,
+                  "34k: upright, a 0.2 s gap without observations, fallen -> fires (falls %zu at %d ms)", r.fall_ms.size(),
+                  r.fall_ms.empty() ? -1 : r.fall_ms[0]);
+        }
+        // l) 거절된 전이는 Fall 이 아니므로 Fall 뒤 Transit 억제(5 s)도 걸리지 않는다: [29] a 의 장면에서 프레임 6 의 숙인 박스를
+        //    직립 비율(120x190, h/w 1.58 — 추적이 이어지게 두 박스 사이에 둠)로 바꿔 한 프레임(0.1 s)에 뒤집히게 한다.
+        //    검사 끔(0)이면 Fall 이 나가고 옮겨 가 멈춘 자리의 SETTLED 는 억제된다. 기본값이면 Fall 이 없고 SETTLED 가 나간다.
+        for (const float min_sec : {0.0f, 0.15f}) {
+            constexpr int kSettledEnd = static_cast<int>(graph::TransitEnd::Settled);
+            auto p = baseParams();
+            p.fall_transit_suppress_sec = 5.0f;
+            p.fall_transition_min_sec = min_sec;
+            const SeenRun r = runSeen(p, 30, [](int i) {
+                const cv::Rect b = i == 6 ? cv::Rect(90, 170, 120, 190) : fallBox(i, 100, 40, 5);
+                return std::vector<inference::Detection>{det(b.x, b.y, b.width, b.height)};
+            });
+            const int falls = r.count(EventType::Fall), st = r.count(EventType::Transit, kSettledEnd);
+            if (min_sec == 0.0f)
+                CHECK(falls == 1 && st == 0, "34l control: check off -> Fall, and the Transit after it is suppressed (falls %d, "
+                      "settled %d)", falls, st);
+            else
+                CHECK(falls == 0 && st == 1,
+                      "34l: a rejected transition is not a Fall, so the Transit after it is not suppressed (falls %d, settled "
+                      "%d)", falls, st);
+        }
     }
 
     void testTransitDepartureTime() {

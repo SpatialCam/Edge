@@ -432,9 +432,10 @@ int main() {
                  graph_params.fall_aspect_standing, graph_params.fall_aspect_fallen,
                  graph_params.fall_window_sec, graph_params.fall_transition_min_sec, graph_params.fall_descent_min,
                  graph_params.fall_z_consistency, graph_params.fall_transit_suppress_sec);
-    // 전이 최소 시간 ≥ window 면 직립 표본이 window 를 벗어나기 전에 조건을 채울 수 없다 → Fall 이 전혀 나가지 않는다.
+    // 전이 최소 시간 ≥ window 면 직립 표본이 window 를 벗어나기 전에 조건을 채우기 어렵다 → Fall 이 사실상 나가지 않는다
+    // (정확히 같은 값이면 window 경계의 한 표본으로 나갈 수는 있다).
     if (graph_params.fall_transition_min_sec >= graph_params.fall_window_sec)
-        spdlog::warn("GRAPH_FALL_TRANSITION_MIN_SEC={} >= GRAPH_FALL_WINDOW_SEC={}: no Fall can be judged "
+        spdlog::warn("GRAPH_FALL_TRANSITION_MIN_SEC={} >= GRAPH_FALL_WINDOW_SEC={}: practically no Fall can be judged "
                      "(the upright sample leaves the window first). Lower it or set 0 to turn the check off.",
                      graph_params.fall_transition_min_sec, graph_params.fall_window_sec);
     const float stamp_back_loiter = graph_params.loiter_dwell_sec + graph_params.lead_loiter_sec;
@@ -1606,7 +1607,7 @@ int main() {
             // F1·F2·A 효과 (파편화 비교용). endObservation 뒤에 낸다: 종료 때 닫힌 보류(lost, occlusion cut)까지 세어야
             // occlusion holds = carried over + expired + refused + cut 이 맞는다.
             const auto& ss = stgraph.settleStats();
-            spdlog::info("graph fall summary: rejected as too fast={} (transition < {}s)", ss.fall_too_fast,
+            spdlog::info("graph fall summary: rejected as too fast={} per upright sample (transition < {}s)", ss.fall_too_fast,
                          graph_params.fall_transition_min_sec);
             spdlog::info("graph settle summary: episodes merged={} ended(elsewhere={} expired={} lost={}) "
                          "z-only moves ignored={} far 2D moves={} far 2D leaves={} (single far frames ignored={}) "
