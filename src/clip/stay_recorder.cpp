@@ -157,6 +157,30 @@ namespace edge::clip {
         run_.reset();
     }
 
+    void StayRecorder::lastStayClosed() {
+        Run& r = *run_;
+        // 이 run 이 덮을 구간이 없으면 조각 없이 버린다. finishRun 으로 가면 덮지 않는 체류(이 run 보다 앞에서 끝났거나 앞
+        // run 이 이미 끝까지 덮은 체류)를 episode_ids 에 적은 1-GOP RunEnd 조각이 나간다.
+        //   until_ns = 끝난·capped 체류를 덮으려면 받아야 하는 마지막 시각. 키프레임 없이 닫힌 뒤에도 지우지 않는다 —
+        //   앞 run 의 체류가 남긴 값이 새 run 의 첫 패킷보다 뒤이면(POST 꼬리가 틈을 넘김) 새 run 이 그 꼬리를 덮는다.
+        //   - 조각을 아직 내보내지 않았고(next_index 0) until_ns <= base_ns: 이 run 의 첫 패킷 뒤로 덮을 것이 없다.
+        //     (until_ns == 0 만 보면 안 된다: 키프레임 없이 닫힌 뒤의 새 run 에는 앞 run 의 until_ns 가 남아 있다.)
+        //   - 키프레임을 기다리는 중(restart — 담은 프레임 없음, last_pts = 앞 run 을 닫은 시각): until_ns 가 그 시각을
+        //     넘지 않으면 버린다. 넘으면 기다린다 — 꼬리 안에 키프레임이 오면 그 꼬리만 적은 run 이 되고, 아니면
+        //     until_ns 를 넘는 첫 패킷에서 조각 없이 끝난다(append → finishRun).
+        //   이미 Continues 조각이 나간 run 은 닫는 조각이 있어야 하므로 버리지 않는다.
+        const bool no_span = r.restart ? r.until_ns <= r.last_pts : (r.next_index == 0 && r.until_ns <= r.base_ns);
+        if (no_span) {
+            spdlog::info("clip stay: run {} discarded ({} packets, no stay to cover, no segment sent)", r.id, r.seg.size());
+            if (!r.restart) --st_.runs;   // 버린 run 은 세지 않는다(runs = 조각을 낸 run). restart 대기 중인 run id 는 아직 세지 않았다
+            run_.reset();
+            return;
+        }
+        r.closing = true;
+        // ENDED 는 늦게 온다(떠남 확정·F2 보류·소멸 판정) → 대개 끝 시각의 패킷이 이미 있다
+        if (r.last_pts > r.until_ns) finishRun();
+    }
+
     void StayRecorder::interruptRun(const char* why) {
         if (!run_) return;
         if (coveredToEnd()) {   // 끝까지 받았다 → 잘린 것이 아니다
@@ -278,20 +302,7 @@ namespace edge::clip {
             ++st_.ended_uncovered;
             spdlog::info("clip stay: {} ended before run {} begins -> not covered (its ENDED keeps its own clip)", episode_id,
                          run_->id);
-            if (openCount() == 0) {
-                Run& r = *run_;
-                if (r.next_index == 0 && r.until_ns == 0) {
-                    // 조각을 아직 하나도 내보내지 않았고(next_index 0) 이 run 이 덮은 체류도 없다(until_ns 0 = 덮인 채 끝났거나
-                    // capped 된 체류가 없음) → run 을 조각 없이 버린다. finishRun 으로 가면 덮지 않는다고 한 바로 그 체류를
-                    // episode_ids 에 적은 1-GOP RunEnd 조각이 나간다. 버린 run 은 runs 에 세지 않는다(runs = 조각을 낸 run).
-                    spdlog::info("clip stay: run {} discarded ({} packets, no stay to cover, no segment sent)", r.id, r.seg.size());
-                    if (!r.restart) --st_.runs;   // restart 대기 중인 새 run id 는 아직 세지 않았다
-                    run_.reset();
-                } else {
-                    r.closing = true;
-                    if (r.last_pts > r.until_ns) finishRun();
-                }
-            }
+            if (openCount() == 0) lastStayClosed();
             return false;
         }
         ++st_.ended_covered;
@@ -299,11 +310,7 @@ namespace edge::clip {
             Run& r = *run_;
             r.until_ns = std::max(r.until_ns, end_ns + p_.post_ns);
             r.tails.emplace_back(episode_id, end_ns + p_.post_ns);   // POST 꼬리가 걸친 다음 조각에도 적는다
-            if (openCount() == 0) {
-                r.closing = true;
-                // ENDED 는 늦게 온다(떠남 확정·F2 보류·소멸 판정) → 대개 끝 시각의 패킷이 이미 있다
-                if (r.last_pts > r.until_ns) finishRun();
-            }
+            if (openCount() == 0) lastStayClosed();
         }
         return true;
     }

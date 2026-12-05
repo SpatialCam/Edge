@@ -74,7 +74,10 @@ namespace edge::clip {
      * run 보다 앞에서 끝난 체류(끝 + POST <= run 첫 패킷): 그 run 에 한 프레임도 없다 → onStayEnded 는 false.
      *   run = 그 체류를 처음 담은 run. 키프레임 없이 닫힌 뒤의 새 run 은 더 늦게 시작하지만, 앞 run 이 덮은 체류의 늦은
      *   ENDED 는 여전히 true 다. 새 run 에 합류한 체류는 새 run 의 첫 패킷으로 잰다(기다리는 중 합류 → 그 키프레임).
-     *   그 체류뿐이던 run(조각을 아직 내보내지 않았고 덮은 체류가 없음)은 조각 없이 버린다 — runs 에도 세지 않는다.
+     *   덮을 구간이 없는 run(조각을 아직 내보내지 않았고, 끝난 체류의 끝 + POST·capped 시각이 모두 run 첫 패킷 이전)은
+     *   마지막 체류가 닫힐 때 조각 없이 버린다 — runs 에도 세지 않는다. 키프레임 없이 닫힌 뒤의 새 run 도 같다: 앞 run 이
+     *   끝까지 덮은 체류와 새 run 보다 앞에서 끝난 체류만 있었으면 버리고, 앞 run 체류의 POST 꼬리가 새 run 안까지 오면
+     *   그 꼬리까지 RunEnd 로 낸다.
      *   이미 Continues 조각이 나간 run 은 닫는 조각이 있어야 하므로 평소대로 RunEnd 로 끝낸다.
      * 중단(flush·입력 재시작·끝을 기다리다 stall): 열린 조각을 Interrupted + truncated 로 닫는다. 그때 열려 있던 체류의
      *   ENDED 는 여전히 "조각으로 덮임"(true)이다 — 끊기기 전까지는 조각에 있다. 단 조각에 한 프레임도 없는 체류는
@@ -177,6 +180,7 @@ namespace edge::clip {
         void emit(SegmentEnd end, std::uint64_t end_ns, bool truncated);   // 열린 조각을 내보내고 비운다
         std::uint64_t lastFrameEnd(std::size_t keep) const;   // 열린 조각의 앞 keep 개만 남길 때의 배타적 끝
         void finishRun();                                  // until_ns 에서 잘라 RunEnd, run 종료
+        void lastStayClosed();                             // 열린 체류가 없어짐: until_ns 까지 받고 끝내거나, 덮을 구간이 없으면 버림
         void interruptRun(const char* why);                // 끝까지 받았으면 RunEnd, 아니면 Interrupted
         bool coveredToEnd() const;                         // closing 이고 패킷이 until_ns 까지 있다
 

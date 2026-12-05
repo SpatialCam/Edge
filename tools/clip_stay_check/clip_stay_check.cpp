@@ -597,6 +597,96 @@ namespace {
         }
     }
 
+    void testDiscardAfterKeyframeGap() {
+        std::printf("[q] a restarted run with no span to cover is discarded\n");
+        // 공통: ep1 을 덮던 run 이 33.0 s 에 키프레임 없이 닫히고(INTERRUPTED), 40.0 s 까지 키프레임을 기다린다
+        const auto waiting = [](Rig& r, std::uint64_t until_ms) {
+            r.no_key_from = ms(12000);
+            r.no_key_to = ms(50000);
+            r.feedUntil(10000);
+            r.start("ep1", 6500);
+            r.feedUntil(until_ms);
+        };
+        const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+        {
+            // 새 run(50.0 s)이 담은 것: 앞 run 이 덮은 채 끝난 ep1(until_ns 22.0 s 가 남아 있다) + 새 run 보다 앞에서 끝난 ep2
+            Rig r;
+            waiting(r, 40000);
+            CHECK(r.start("ep2", 38000) && r.end("ep1", 20000), "setup: ep2 joins while waiting, ep1 (first run) ends covered");
+            r.feedUntil(55000);
+            CHECK(r.segs.size() == 1 && r.stay.stats().run_open && r.stay.stats().runs == 2 && r.stay.stats().segment_packets > 0,
+                  "setup: the new run starts at 50.0 s and holds ep2 only");
+            CHECK(!r.end("ep2", 47000), "ep2 ended before the new run (49.0 s <= 50.0 s): not covered");
+            const auto st = r.stay.stats();
+            CHECK(r.segs.size() == 1 && !st.run_open && st.runs == 1 && st.segments == 1 && st.run_end == 0,
+                  "the new run covers nothing -> discarded without a segment, not counted (%zu segments, runs %llu, run_end %llu)",
+                  r.segs.size(), u(st.runs), u(st.run_end));
+            r.feedUntil(62000);
+            CHECK(r.segs.size() == 1 && !r.stay.stats().run_open, "later packets send nothing");
+            CHECK(r.start("ep3", 60000) && r.stay.stats().runs == 2 && r.stay.stats().run_open, "the next stay opens a run as usual");
+        }
+        {
+            // 순서만 반대: ep2 가 먼저 덮이지 않은 채 끝나고, 마지막으로 앞 run 이 덮은 ep1 이 틈 안에서 끝난다
+            Rig r;
+            waiting(r, 40000);
+            r.start("ep2", 38000);
+            r.feedUntil(55000);
+            CHECK(!r.end("ep2", 47000) && r.stay.stats().run_open, "ep2 not covered; the run goes on for ep1");
+            CHECK(r.end("ep1", 40000), "ep1 ended in the gap (42.0 s <= 50.0 s): covered by the first run");
+            const auto st = r.stay.stats();
+            CHECK(r.segs.size() == 1 && !st.run_open && st.runs == 1 && st.run_end == 0 && st.ended_covered == 1 &&
+                      st.ended_uncovered == 1,
+                  "same result in the other order: the new run is discarded (%zu segments, runs %llu)", r.segs.size(), u(st.runs));
+        }
+        {
+            // 앞 run 체류의 POST 꼬리가 새 run 안까지 온다(until_ns 53.0 s > 50.0 s) → 버리지 않고 그 꼬리까지 RunEnd
+            Rig r;
+            waiting(r, 40000);
+            r.start("ep2", 38000);
+            r.feedUntil(55000);
+            CHECK(r.end("ep1", 51000) && !r.end("ep2", 47000), "ep1 ends inside the new run (covered), ep2 before it (not covered)");
+            const auto st = r.stay.stats();
+            CHECK(r.segs.size() == 2 && !st.run_open && st.runs == 2 && st.run_end == 1,
+                  "the new run covers ep1's end + POST -> kept (%zu segments, runs %llu)", r.segs.size(), u(st.runs));
+            if (r.segs.size() == 2) {
+                const auto& s = r.segs[1];
+                bool has1 = false;
+                for (const auto& e : s.episode_ids) has1 = has1 || e == id("ep1");
+                CHECK(s.end == End::RunEnd && s.index == 0 && s.start_ns == ms(50000) && s.end_ns == ms(53040) && has1,
+                      "RUN_END 50.0 s .. 53.04 s, lists the covered stay");
+            }
+        }
+        {
+            // 아직 키프레임을 기다리는 중: 담은 프레임이 없다 → 바로 버린다. 새 run id 는 세지 않았으므로 runs 는 그대로
+            Rig r;
+            waiting(r, 40000);
+            CHECK(r.start("ep2", 38000) && r.end("ep1", 20000) && !r.end("ep2", 39000),
+                  "while waiting: ep1 ends covered, ep2 (no frame yet) ends not covered");
+            CHECK(!r.stay.stats().run_open && r.stay.stats().runs == 1 && r.segs.size() == 1,
+                  "the waiting run is dropped at once, runs stays 1 (%llu)", u(r.stay.stats().runs));
+            r.feedUntil(62000);
+            CHECK(r.segs.size() == 1 && r.stay.stats().runs == 1 && !r.stay.stats().run_open,
+                  "the keyframe at 50.0 s starts nothing");
+        }
+        {
+            // 기다리는 중인데 앞 run 체류의 꼬리(50.5 s)가 아직 앞에 있다 → 기다린다. 꼬리 안에 키프레임(50.0 s)이 오면
+            // 그 꼬리만 적은 run 이 된다(덮이지 않은 ep2 는 적히지 않는다)
+            Rig r;
+            waiting(r, 49000);
+            CHECK(r.start("ep2", 45000) && r.end("ep1", 48500) && !r.end("ep2", 46000) && r.stay.stats().run_open,
+                  "while waiting with ep1's tail (50.5 s) still ahead: the run keeps waiting");
+            r.feedUntil(52000);
+            const auto st = r.stay.stats();
+            CHECK(r.segs.size() == 2 && !st.run_open && st.runs == 2 && st.run_end == 1,
+                  "a keyframe inside the tail: the new run records the tail and ends (%zu segments, runs %llu)", r.segs.size(),
+                  u(st.runs));
+            if (r.segs.size() == 2)
+                CHECK(r.segs[1].end == End::RunEnd && r.segs[1].start_ns == ms(50000) && r.segs[1].end_ns == ms(50520) &&
+                          episodes(r.segs[1], {id("ep1")}),
+                      "RUN_END 50.0 s .. 50.52 s, lists ep1 only");
+        }
+    }
+
     void testLostEndedEviction() {
         std::printf("[n] capped stays whose ENDED was lost do not block new stays\n");
         clip::StayRecorder::Params sp;
@@ -789,6 +879,7 @@ int main() {
     testEndedBeforeRun();
     testLateEndedAfterKeyframeGap();
     testInterruptedWithoutFrame();
+    testDiscardAfterKeyframeGap();
     testLostEndedEviction();
     testNewRunAfterEnd();
     testDuplicatesAndLimits();
