@@ -1954,13 +1954,15 @@ namespace {
             CHECK(cap.count("-> dead-letter") == 0, "23a: no dead-letter log");
             // 오래된 증거: 연속 실패 중에 성공이 있었지만 유효 시간이 지났다 → 여전히 보관
             auto old = params(gate);
-            old.stuck_evidence_max_age = std::chrono::milliseconds(30);
+            // 유효 시간은 넉넉하게: 아래 "새 증거" 단계에서 accept → 그 step 의 실패 판정까지가 이 안이어야 한다
+            // (부하가 걸린 장비에서 스풀 읽기 + 전송이 수십 ms 걸려도 흔들리지 않게). sleep_for 는 최소 시간을 보장한다.
+            old.stuck_evidence_max_age = std::chrono::milliseconds(500);
             clip::ClipSpool spool2(mk("spool23a2", true));
             clip::ClipUploader u2(old, spool2, s);
             fill(spool2, 2);
             u2.step();
             gate.accept(Clock::now());
-            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            std::this_thread::sleep_for(std::chrono::milliseconds(520));
             for (int i = 0; i < 2 * N; ++i) u2.step();
             CHECK(u2.stats().dead == 0 && u2.stats().sent == 0 && spool2.stats().pending == 2,
                   "23a: evidence older than its lifetime does not count (dead %llu)", ull(u2.stats().dead));

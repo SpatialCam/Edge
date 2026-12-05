@@ -271,6 +271,8 @@ namespace edge::clip {
         } else {
             // 늦은 STARTED 가 이미 체류당 상한을 넘었다(run 의 마지막 패킷이 상한 시각 뒤): 합류시켜도 다음 패킷에서 capped 가 될
             // 뿐이고, 그 사이 closing 이 풀려 다 받은 run 이 INTERRUPTED 로 나갈 수 있다 → 위의 !run_ 분기와 같이 거절한다
+            // (다시 시작해 키프레임을 기다리는 run 의 last_pts 는 앞 run 을 닫은 시각이라, 그 사이에 상한을 넘긴 STARTED 는
+            // 여기를 지나 합류할 수 있다 — 잃는 것은 없고 첫 패킷에서 capped 가 된다.)
             if (run_->last_pts > s.start_ns + p_.max_stay_ns) {
                 ++st_.stays_rejected;
                 spdlog::warn("clip stay: {} is already past the per-stay limit ({:.0f}s) -> not added to run {} (its ENDED keeps "
