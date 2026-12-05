@@ -940,13 +940,13 @@ int main() {
                      "(open={}, capped={}, not covered={}), ended covered={} / own clip={}, ids dropped={} | "
                      "packaged={} ({:.1f} MB, mux_failed={}, verify_failed={}, queue_dropped={}), mux max={:.0f}ms | "
                      "spool pending={} ({:.1f} MB, memory={}, dead={}, evicted={}, disk={}) | uploaded={} ({:.1f} MB), "
-                     "transient={}, unsupported={}, unauthorized={}, dead={}",
+                     "transient={}, unsupported={}, unauthorized={}, dead={} | init_changed={}",
                      tag, sr.runs, sr.run_open ? 1 : 0, sr.segments, sr.run_end, sr.interrupted, sr.stays_covered,
                      sr.open_stays, sr.stays_capped, sr.stays_rejected, sr.ended_covered, sr.ended_uncovered,
                      sr.episode_ids_dropped, sk.packaged, sk.bytes / 1e6, sk.mux_failed, sk.verify_failed, sk.queue_dropped,
                      sk.max_mux_ms, ss.pending, ss.pending_bytes / 1e6, ss.memory, ss.dead, ss.evicted,
                      ss.disk_ok ? "ok" : "DOWN", su.sent, su.sent_bytes / 1e6, su.transient, su.unsupported,
-                     su.unauthorized, su.dead);
+                     su.unauthorized, su.dead, sk.init_changed);
     };
 
     // ----------------------------------------------

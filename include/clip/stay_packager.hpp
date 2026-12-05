@@ -26,6 +26,9 @@ namespace edge::clip {
      * "그 구간 없음"으로 본다. error 로그 + mux_failed 통계.
      * 구조 검사(verifyMuxed): TS 는 verifyTsSegment, fMP4 는 verifyFmp4Segment(bytes, init_size) + 프레임 수 = 패킷 수.
      * 틀려도 보낸다(이벤트 클립과 같은 원칙, 두 형식 같음) — error 와 verify_failed.
+     * init 변화 감지(fMP4 만, 감지만): 서버는 EXT-X-MAP 을 run 마다 한 번 쓰고 segment_init_size 를 믿는다. 같은 run 안에서
+     * 조각의 init(앞 init_size 바이트 = 그 조각의 SPS/PPS 로 만든 ftyp + moov)이 앞 조각과 다르면(길이 또는 내용) warn 과
+     * init_changed. 조각은 그대로 보낸다. 직전 run 하나의 init 만 기억한다(run 은 섞이지 않는다 — run id 가 바뀌면 새로 기억).
      *
      * 스풀 키: event_id = "<run>-s<index>", 시각 = start_wall_ms → 스풀 이름순 = 시간순(FIFO 스풀이 오래된 조각부터 보낸다).
      * 종료: stop() 은 큐에 남은 조각을 전부 처리한 뒤 끝낸다 → recorder.flush() → stop() 순서면 마지막 조각까지 디스크에 남는다.
@@ -42,6 +45,7 @@ namespace edge::clip {
 
         struct Stats {
             std::uint64_t packaged = 0, mux_failed = 0, verify_failed = 0, queue_dropped = 0;
+            std::uint64_t init_changed = 0;   // fMP4: 같은 run 안에서 init 이 앞 조각과 달라진 횟수(조각은 보냈다)
             std::uint64_t spooled_disk = 0, spooled_memory = 0, spool_dropped = 0;
             std::uint64_t bytes = 0;
             double last_mux_ms = 0.0, max_mux_ms = 0.0;
@@ -83,8 +87,12 @@ namespace edge::clip {
         bool running_ = false;
         std::thread thread_;
 
+        // sm_ 이 지킨다: 통계와 "지금 run 의 init". process() 는 워커에서 돌지만, 시작 전·stop() 이 큐를 비우는 동안·종료
+        // 후의 submit 은 호출 스레드에서 동기로 돈다 → 두 스레드가 겹칠 수 있다.
         mutable std::mutex sm_;
         Stats st_;
+        std::string init_run_id_;   // init_ 을 기억한 run. 빈 값 = 아직 없음
+        std::string init_;          // 그 run 의 가장 최근 조각의 init bytes
     };
 
 }

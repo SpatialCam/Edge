@@ -16,6 +16,8 @@
 //      앞선 조각 거부, fmp4 는 형식 전환만 확인(내용은 fmp4_segment_check), 손상 거부(길이 / sync / continuity counter / 첫 프레임 non-IDR / 두 조각을 한 파일로)
 //   9) StayPackager: RawSegment → TS → 메모리 스풀. 스풀 키(<run>-s<index>, 시작 시각, .ts), run 기준 시간축, 메타(14–18,
 //      event_wall_ms = start, keyframe·extra 없음), 마감 사유·truncated 전달, mux 안 되는 형식은 버림, 워커 drain
+//      fMP4 init 변화 감지: 같은 run + 같은 init → 0, 같은 run + 다른 SPS(해상도) → 1(조각은 그대로 스풀), 새 run → 0,
+//      메타의 segment_init_size = 스풀된 조각의 실제 ftyp + moov 길이
 //
 // TMPDIR 은 시험 동안 mkdtemp 로 만든 디렉터리(0700, 내 소유)로 돌린다 → /tmp 를 건드리지 않고, 같은 기기에서 도는
 // edge_capture 의 임시 파일과 섞이지 않는다. 끝나면 지우고 TMPDIR 을 되돌린다.
@@ -31,6 +33,7 @@
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -111,10 +114,11 @@ namespace {
 
     // ---- 진짜 H.264 패킷 (카메라 없이) ----
     // tune=zerolatency 는 sliced-threads 라 프레임 1장이 slice NAL 여러 개일 수 있다(아래 non-IDR 시험이 전부 바꾸는 이유).
-    bool makePackets(std::vector<clip::PacketPtr>& out, std::string& why) {
+    bool makePackets(std::vector<clip::PacketPtr>& out, std::string& why, int width = 320, int height = 240) {
         const std::string desc =
             "videotestsrc num-buffers=" + std::to_string(kFrames) + " is-live=false "
-            "! video/x-raw,width=320,height=240,framerate=" + std::to_string(kFps) + "/1 "
+            "! video/x-raw,width=" + std::to_string(width) + ",height=" + std::to_string(height) +
+            ",framerate=" + std::to_string(kFps) + "/1 "
             "! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=30 bframes=0 "
             "! video/x-h264,stream-format=byte-stream,alignment=au "
             "! appsink name=sink sync=false";
@@ -754,6 +758,88 @@ namespace {
                 CHECK(!clip::StayPackager::verifyMuxed(clip::SegmentFormat::Fmp4, *mx, n + 1, &why) && contains(why, "count"),
                       "a sample count mismatch fails the check");
                 CHECK(!clip::StayPackager::verifyMuxed(clip::SegmentFormat::Ts, *mx, n), "fmp4 bytes do not pass as TS");
+            }
+        }
+        // fMP4 init 변화 감지(감지만): 같은 run 안에서 init(SPS/PPS 로 만든 ftyp + moov)이 달라지면 warn + init_changed,
+        // 조각은 그대로 스풀에 들어간다. run 이 바뀌면 비교하지 않는다.
+        {
+            std::vector<clip::PacketPtr> other;   // 다른 해상도 = 다른 SPS → 다른 init
+            std::string why;
+            const bool made = makePackets(other, why, 640, 360);
+            const auto oparts = made ? splitAtKeyframes(other) : std::vector<std::vector<clip::PacketPtr>>{};
+            clip::SegmentMuxRequest probe;
+            probe.packets = &sg.packets;
+            probe.run_base_ns = sg.run_base_ns;
+            const bool fmp4_ok = clip::muxSegment(clip::SegmentFormat::Fmp4, probe).has_value();
+            CHECK(made && !oparts.empty(), "640x360 packets for the init change test: %s", why.c_str());
+            if (fmp4_ok && made && !oparts.empty()) {
+                clip::StayPackager::Params fp = kp;
+                fp.format = clip::SegmentFormat::Fmp4;
+                const auto seg = [&](const std::vector<clip::PacketPtr>& pkts, const char* run, int index) {
+                    clip::RawSegment x = sg;
+                    x.run_id = run;
+                    x.index = index;
+                    x.packets = pkts;
+                    x.start_ns = pkts.front()->pts_steady_ns;
+                    x.end_ns = pkts.back()->pts_steady_ns + 1'000'000'000ULL / kFps;
+                    return x;
+                };
+                const auto initOf = [](const std::optional<clip::ClipSpool::Item>& it) -> std::size_t {
+                    if (!it) return 0;
+                    std::size_t n = 0;   // ftyp + moov
+                    for (const auto& t : topBoxes(it->payload)) {
+                        if (t.type != "ftyp" && t.type != "moov") break;
+                        n += t.size;
+                    }
+                    return n;
+                };
+                clip::ClipSpool sp4(clip::ClipSpool::Params{});
+                MetaCapture enc4;
+                clip::StayPackager pi(fp, sp4, enc4, [] {});
+                const auto n = [&] { return pi.stats().init_changed; };
+                pi.process(seg(parts[0], "run-a", 0));
+                pi.process(seg(parts[1], "run-a", 1));
+                pi.process(seg(parts[2], "run-a", 2));
+                CHECK(n() == 0 && pi.stats().packaged == 3, "same run, same init: no init change (%llu)",
+                      static_cast<unsigned long long>(n()));
+                pi.process(seg(oparts[0], "run-a", 3));
+                CHECK(n() == 1, "same run, different SPS: one init change (%llu)", static_cast<unsigned long long>(n()));
+                CHECK(pi.stats().packaged == 4 && pi.stats().verify_failed == 0 && sp4.stats().memory == 4 &&
+                          enc4.metas.size() == 4 && enc4.metas[3].event_id == "run-a-s3" &&
+                          enc4.metas[3].segment_init_size != enc4.metas[2].segment_init_size,
+                      "the segment with the new init is still packaged and spooled, with its own init size");
+                if (oparts.size() > 1) {
+                    pi.process(seg(oparts[1], "run-a", 4));
+                    CHECK(n() == 1, "the new init is remembered: the next segment with it is not counted again (%llu)",
+                          static_cast<unsigned long long>(n()));
+                }
+                pi.process(seg(parts[0], "run-a", 5));
+                CHECK(n() == 2, "changing back inside the run counts once more (%llu)", static_cast<unsigned long long>(n()));
+                pi.process(seg(oparts[0], "run-b", 0));
+                pi.process(seg(parts[0], "run-c", 0));
+                CHECK(n() == 2, "a new run with a different init is not a change (%llu)", static_cast<unsigned long long>(n()));
+                pi.process(seg(parts[1], "run-c", 1));
+                CHECK(n() == 2 && pi.stats().mux_failed == 0, "and the new run compares against its own init");
+                // 메타의 segment_init_size = 스풀된 조각의 실제 init 길이(서버는 이 값으로 init 을 떼어 낸다)
+                bool sizes = enc4.metas.size() == sp4.stats().memory;
+                std::size_t seen = 0;
+                for (; sizes && seen < enc4.metas.size(); ++seen) {
+                    const auto it = sp4.next();
+                    if (!it) { sizes = false; break; }
+                    const auto mt = std::find_if(enc4.metas.begin(), enc4.metas.end(),
+                                                 [&](const clip::ClipMeta& x) { return x.event_id == it->event_id; });
+                    sizes = mt != enc4.metas.end() && mt->segment_init_size > 0 && mt->segment_init_size == initOf(it);
+                    sp4.done(*it);
+                }
+                CHECK(sizes && seen == enc4.metas.size(), "meta segment_init_size = ftyp + moov bytes of each spooled segment (%zu)",
+                      seen);
+                // TS: init 이 없다 → 세지 않는다
+                clip::ClipSpool sp5(clip::ClipSpool::Params{});
+                MetaCapture enc5;
+                clip::StayPackager pt(kp, sp5, enc5, [] {});
+                pt.process(seg(parts[0], "run-a", 0));
+                pt.process(seg(oparts[0], "run-a", 1));
+                CHECK(pt.stats().init_changed == 0 && pt.stats().packaged == 2, "TS segments have no init: never counted");
             }
         }
         // 워커 경로: submit → stop(drain) 뒤 스풀에 있다

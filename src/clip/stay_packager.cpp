@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <exception>
+#include <string_view>
 #include <utility>
 
 namespace edge::clip {
@@ -156,6 +157,30 @@ namespace edge::clip {
         if (verify_failed)
             spdlog::error("clip stay: {} {} structure check failed ({}; {} packets)", s.eventId(),
                           segmentFormatName(p_.format), why, s.packets.size());
+
+        // fMP4: 같은 run 안에서 init 이 바뀌었나(감지만 — 조각은 그대로 보낸다). 바뀐 init 을 새로 기억해 변화마다 한 번 센다.
+        if (muxed->init_size > 0 && muxed->init_size <= muxed->bytes.size()) {
+            const std::string_view init(muxed->bytes.data(), muxed->init_size);
+            std::size_t old_size = 0;
+            bool changed = false;
+            {
+                std::lock_guard<std::mutex> sl(sm_);
+                const bool same_run = init_run_id_ == s.run_id;
+                changed = same_run && init_ != init;
+                if (changed) {
+                    old_size = init_.size();
+                    ++st_.init_changed;
+                }
+                if (!same_run || changed) {
+                    init_run_id_ = s.run_id;
+                    init_.assign(init);
+                }
+            }
+            if (changed)
+                spdlog::warn("clip stay: run {} segment {} has a different init than the segments before it ({} -> {} bytes) -> "
+                             "sent as it is; a player that keeps the run's first init may not decode it",
+                             s.run_id, s.index, old_size, init.size());
+        }
 
         const ClipMeta m = makeMeta(p_, s, *muxed);
         const std::size_t bytes = muxed->bytes.size();
