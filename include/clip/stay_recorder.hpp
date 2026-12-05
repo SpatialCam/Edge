@@ -72,6 +72,8 @@ namespace edge::clip {
      * 키프레임 없음: 열린 조각이 3 × segment_ns 가 되도록 자를 키프레임이 없으면 그 조각을 Interrupted + truncated 로 닫고
      *   run 을 끝낸다. 체류는 열린 채로 남고, 다음 키프레임에서 새 run(index 0)이 시작한다(그 사이 패킷은 버린다).
      * run 보다 앞에서 끝난 체류(끝 + POST <= run 첫 패킷): 그 run 에 한 프레임도 없다 → onStayEnded 는 false.
+     *   run = 그 체류를 처음 담은 run. 키프레임 없이 닫힌 뒤의 새 run 은 더 늦게 시작하지만, 앞 run 이 덮은 체류의 늦은
+     *   ENDED 는 여전히 true 다. 새 run 에 합류한 체류는 새 run 의 첫 패킷으로 잰다(기다리는 중 합류 → 그 키프레임).
      *   그 체류뿐이던 run(조각을 아직 내보내지 않았고 덮은 체류가 없음)은 조각 없이 버린다 — runs 에도 세지 않는다.
      *   이미 Continues 조각이 나간 run 은 닫는 조각이 있어야 하므로 평소대로 RunEnd 로 끝낸다.
      * 중단(flush·입력 재시작·끝을 기다리다 stall): 열린 조각을 Interrupted + truncated 로 닫는다. 그때 열려 있던 체류의
@@ -144,6 +146,9 @@ namespace edge::clip {
             std::string id;
             std::uint64_t start_ns = 0;
             bool capped = false;
+            // 이 체류를 처음 담은 run 의 첫 패킷 PTS — "run 보다 앞에서 끝났나"의 기준. 키프레임 없이 닫힌 뒤의 새 run 으로
+            // 넘어가도 바뀌지 않는다(run 의 base_ns 만 옮겨진다). 키프레임을 기다리는 중에 합류했으면 그 키프레임의 PTS.
+            std::uint64_t run_from_ns = 0;
         };
         struct Run {
             std::string id;

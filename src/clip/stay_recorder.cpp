@@ -9,6 +9,8 @@ namespace edge::clip {
 
     namespace {
         constexpr std::size_t kInterruptedKeep = 256;   // 중단된 체류 id 기억 상한(ENDED 는 곧 온다 — 넘으면 오래된 것부터)
+        // Stay::run_from_ns: 키프레임을 기다리는 run 에 합류해 아직 한 프레임도 담기지 않은 체류
+        constexpr std::uint64_t kNoFrameYet = ~0ULL;
     }
 
     StayRecorder::StayRecorder(Params p, RingFrom ring_from, Sink sink)
@@ -103,6 +105,8 @@ namespace edge::clip {
                 r.restart = false;
                 r.base_ns = pts;
                 r.seg_truncated = true;   // 체류의 앞부분은 앞 run 에 있다
+                for (auto& s : stays_)    // 기다리는 동안 합류한 체류는 여기부터 담긴다(앞 run 에 있던 체류는 그대로)
+                    if (s.run_from_ns == kNoFrameYet) s.run_from_ns = pts;
                 ++st_.runs;
                 spdlog::info("clip stay: run {} started at the first keyframe after the gap", r.id);
             }
@@ -211,7 +215,7 @@ namespace edge::clip {
             r.seg_truncated = sl.truncated;
             run_ = std::move(r);
             ++st_.runs;
-            stays_.push_back({s.episode_id, s.start_ns, false});
+            stays_.push_back({s.episode_id, s.start_ns, false, run_->base_ns});
             spdlog::info("clip stay: run {} started for {} ({:.1f}s before the stay start{})", run_->id, s.episode_id,
                          (static_cast<double>(s.start_ns) - static_cast<double>(run_->base_ns)) / 1e9,
                          sl.truncated ? ", ring shorter than PRE -> truncated" : "");
@@ -223,7 +227,7 @@ namespace edge::clip {
         } else {
             // 열린 run 에 합류. 끝을 기다리던 중이면 다시 이어 간다.
             run_->closing = false;
-            stays_.push_back({s.episode_id, s.start_ns, false});
+            stays_.push_back({s.episode_id, s.start_ns, false, run_->restart ? kNoFrameYet : run_->base_ns});
             if (!run_->seg.empty() &&
                 std::find(run_->seg_episodes.begin(), run_->seg_episodes.end(), s.episode_id) == run_->seg_episodes.end())
                 run_->seg_episodes.push_back(s.episode_id);
@@ -253,7 +257,9 @@ namespace edge::clip {
         }
         // 체류의 끝 + POST 가 run 의 첫 패킷보다 앞: 이 run 은 그 체류를 한 프레임도 담지 않았다(STARTED 가 링이 닿는
         // 범위보다 늦게 수용됨) → 덮이지 않은 것이다. ENDED 가 자기 클립을 요청한다.
-        const bool before_run = run_ && end_ns + p_.post_ns <= run_->base_ns;
+        // 기준은 그 체류를 처음 담은 run 의 첫 패킷(run_from_ns)이다 — 지금 run 의 base_ns 가 아니다. 키프레임 없이 닫힌
+        // 뒤의 새 run 은 base_ns 가 뒤로 옮겨지므로, 앞 run 이 덮은 체류의 늦은 ENDED 를 base_ns 로 재면 "덮이지 않음"이 된다.
+        const bool before_run = run_ && (it->run_from_ns == kNoFrameYet || end_ns + p_.post_ns <= it->run_from_ns);
         stays_.erase(it);
         if (before_run) {
             ++st_.ended_uncovered;

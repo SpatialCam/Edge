@@ -502,6 +502,47 @@ namespace {
         }
     }
 
+    void testLateEndedAfterKeyframeGap() {
+        std::printf("[o] late ENDED after a run was closed without a keyframe\n");
+        // 앞 run(3.0 s ~ 33.0 s)이 덮은 체류의 ENDED 가 새 run(50.0 s 부터)이 시작한 뒤에 온다
+        Rig r;
+        r.no_key_from = ms(12000);
+        r.no_key_to = ms(50000);
+        r.feedUntil(10000);
+        r.start("ep1", 6500);
+        r.feedUntil(62000);
+        CHECK(r.segs.size() == 2 && r.segs[0].end == End::Interrupted && r.segs[1].run_base_ns == ms(50000) &&
+                  r.stay.stats().runs == 2,
+              "setup: INTERRUPTED at 33.0 s, the new run starts at 50.0 s (%zu segments)", r.segs.size());
+        // 새 run 에 합류한 체류는 새 run 의 첫 패킷으로 잰다: 그 앞(패킷을 버린 구간)에서 끝났으면 덮이지 않았다
+        CHECK(r.start("ep2", 40000) && !r.end("ep2", 45000) && r.stay.stats().ended_uncovered == 1,
+              "a stay that joined the new run and ended before it began (47.0 s <= 50.0 s): not covered");
+        CHECK(r.end("ep1", 40000),
+              "the first run covered ep1: its late ENDED (end + POST 42.0 s <= new run start 50.0 s) is still covered");
+        CHECK(r.stay.stats().ended_covered == 1 && r.stay.stats().ended_uncovered == 1 && r.stay.stats().open_stays == 0,
+              "counted as covered, not as an own clip (covered %llu, own clip %llu)",
+              static_cast<unsigned long long>(r.stay.stats().ended_covered),
+              static_cast<unsigned long long>(r.stay.stats().ended_uncovered));
+        CHECK(r.segs.size() == 3 && r.segs.back().end == End::RunEnd && r.segs.back().index == 1 && !r.stay.stats().run_open,
+              "the new run closes with its RUN_END segment (%zu segments)", r.segs.size());
+        // 키프레임을 기다리는 동안: 앞 run 의 체류는 덮임, 그 사이 합류해 끝난 체류는 한 프레임도 없다
+        Rig q;
+        q.no_key_from = ms(12000);
+        q.no_key_to = ms(50000);
+        q.feedUntil(10000);
+        q.start("ep1", 6500);
+        q.feedUntil(40000);
+        CHECK(q.segs.size() == 1 && q.stay.stats().run_open && q.stay.stats().runs == 1, "setup: waiting for a keyframe");
+        CHECK(q.start("ep2", 35000) && !q.end("ep2", 36000), "joined while waiting and ended before any frame: not covered");
+        CHECK(q.start("ep3", 38000) && q.start("ep4", 39000), "two more stays join while waiting");
+        CHECK(q.end("ep1", 20000) && q.stay.stats().ended_covered == 1, "ENDED of the first run's stay while waiting: covered");
+        q.feedUntil(62000);
+        CHECK(q.segs.size() == 2 && q.segs[1].run_base_ns == ms(50000) && episodes(q.segs[1], {id("ep3"), id("ep4")}),
+              "the new run starts at 50.0 s and lists the stays that are still open");
+        CHECK(!q.end("ep4", 47000) && q.end("ep3", 49000),
+              "stays that joined while waiting are measured from that keyframe: 49.0 s <= 50.0 s not covered, 51.0 s covered");
+    }
+
     void testLostEndedEviction() {
         std::printf("[n] capped stays whose ENDED was lost do not block new stays\n");
         clip::StayRecorder::Params sp;
@@ -692,6 +733,7 @@ int main() {
     testRingLimits();
     testNoKeyframe();
     testEndedBeforeRun();
+    testLateEndedAfterKeyframeGap();
     testLostEndedEviction();
     testNewRunAfterEnd();
     testDuplicatesAndLimits();
