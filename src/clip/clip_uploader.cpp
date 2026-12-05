@@ -136,6 +136,7 @@ namespace edge::clip {
             sent_bytes_ += item->payload.size();
             const std::int64_t lag = wallNowMs() - item->wall_ms;
             last_lag_ms_ = lag;
+            stuck_latched_ = false;   // 업로드가 통한다 → 앞을 막는 클립 dead-letter 를 다시 허용
             if (server_down_) {
                 spdlog::info("clip upload: server reachable again (spool pending={})", spool_.stats().pending);
                 server_down_ = false;
@@ -189,30 +190,50 @@ namespace edge::clip {
             if (item->name != streak_name_) {
                 streak_name_ = item->name;
                 streak_count_ = 0;
+                streak_reachable_ = 0;
                 streak_since_ = now;
             }
             ++streak_count_;
-            // 앞을 막는 클립: 연속 N 번 실패 + 그 사이 다른 RPC 가 통했다는 최근 증거(공유 게이트의 accept).
-            // 증거가 없으면 단절일 수 있다 → 몇 번이든 보관·재시도(헤더 주석).
-            if (p_.stuck_max_transient > 0 && streak_count_ >= p_.stuck_max_transient) {
+            // 앞을 막는 클립: 서버가 닿는다고 확인된 동안의 실패만 센다 = 이 연속이 시작된 뒤의 accept(공유 게이트 —
+            // 이벤트 전송·이벤트 클립)가 지금부터 유효 시간 안에 있다. 증거보다 앞선 실패·증거 없는 실패는 세지 않는다
+            // (단절일 수 있다 → 몇 번이든 보관·재시도. 헤더 주석).
+            if (p_.stuck_max_transient > 0) {
                 const auto ok_at = gate_->lastAccept();
-                if (ok_at && *ok_at > streak_since_ && now - *ok_at <= p_.stuck_evidence_max_age) {
+                if (ok_at && *ok_at > streak_since_ && now - *ok_at <= p_.stuck_evidence_max_age) ++streak_reachable_;
+            }
+            if (p_.stuck_max_transient > 0 && streak_reachable_ >= p_.stuck_max_transient) {
+                if (!stuck_latched_) {
                     spool_.dead(*item);
                     ++dead_;
                     ++stuck_dead_;
-                    spdlog::warn("clip upload: {} failed {} times in a row over {}s ({}) while other requests reached the "
-                                 "server -> dead-letter, moving on (spool pending={})",
+                    spdlog::warn("clip upload: {} failed {} times in a row over {}s, {} of them while other requests reached "
+                                 "the server ({}) -> dead-letter, moving on (spool pending={}); no further stuck dead-letter "
+                                 "until one upload succeeds",
                                  item->name, streak_count_,
-                                 std::chrono::duration_cast<std::chrono::seconds>(now - streak_since_).count(), r.detail,
-                                 spool_.stats().pending);
+                                 std::chrono::duration_cast<std::chrono::seconds>(now - streak_since_).count(),
+                                 streak_reachable_, r.detail, spool_.stats().pending);
                     streak_name_.clear();
-                    if (item->name == last_failed_name_) {   // 로그 상태: 막힌 클립이 사라졌다
+                    stuck_latched_ = true;   // 업로드 하나가 성공할 때까지 다시 버리지 않는다
+                    stuck_latch_warned_ = false;
+                    // 로그 상태: 서버는 닿고 막힌 클립은 사라졌다 → 끊김 상태·집계 창을 닫는다
+                    // (다음 성공에 "server reachable again" 이 찍히거나 다음 요약에 이 클립의 실패가 섞이지 않게).
+                    server_down_ = false;
+                    if (item->name == last_failed_name_) {
                         last_failed_name_.clear();
                         other_ok_since_fail_ = false;
                     }
+                    if (last_failed_name_.empty()) fail_window_count_ = 0;
                     blocked_ = 0;               // 서버는 닿는다 — 유예 종료를 "미도달"로 끝내지 않는다
                     delay_ = p_.backoff_base;   // 다음 클립은 바로, 새 backoff 로
                     break;
+                }
+                if (!stuck_latch_warned_) {
+                    // 잠금 중: 이벤트는 받는데 클립 경로가 죽은 서버일 수 있다 → 조각을 차례로 버리지 않는다.
+                    spdlog::warn("clip upload: {} also failed {} times while other requests reached the server ({}), but a "
+                                 "stuck clip was already dead-lettered and no upload has succeeded since -> keeping it "
+                                 "(spool pending={}). The server's clip path may be down",
+                                 item->name, streak_reachable_, r.detail, spool_.stats().pending);
+                    stuck_latch_warned_ = true;
                 }
             }
             spool_.retry(*item);
@@ -288,7 +309,7 @@ namespace edge::clip {
     void ClipUploader::run() {
         spdlog::info("worker[clip_upload] started (backoff={}..{}ms, unsupported_retry={}s, stuck dead-letter={})",
                      p_.backoff_base.count(), p_.backoff_max.count(), p_.unsupported_retry.count() / 1000,
-                     p_.stuck_max_transient > 0 ? fmt::format("after {} transient in a row", p_.stuck_max_transient)
+                     p_.stuck_max_transient > 0 ? fmt::format("after {} transient in a row while the server is reachable", p_.stuck_max_transient)
                                                 : std::string("off"));
         while (running_.load()) {
             if (!step()) waitFor(p_.idle_tick);

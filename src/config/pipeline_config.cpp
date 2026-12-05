@@ -551,7 +551,7 @@ PipelineConfig PipelineConfig::from_env() {
     cs.segment_sec  = get_env_opt_float("CLIP_STAY_SEGMENT_SEC",  2.0f, 60.0f).value_or(cs.segment_sec);
     cs.max_sec      = get_env_opt_float("CLIP_STAY_MAX_SEC",      10.0f, 86400.0f).value_or(cs.max_sec);
     cs.spool_max_gb = get_env_opt_float("CLIP_STAY_SPOOL_MAX_GB", 0.01f, 10000.0f).value_or(cs.spool_max_gb);
-    // 앞을 막는 조각 dead-letter 기준(연속 Transient 횟수, 0 = 끔). 근거는 pipeline_config.hpp.
+    // 앞을 막는 조각 dead-letter 기준(서버가 닿는 동안의 연속 Transient 횟수, 0 = 끔). 근거는 pipeline_config.hpp.
     cs.stuck_max_transient = get_env_opt_int("CLIP_STAY_STUCK_MAX_TRANSIENT", 0, 10000).value_or(cs.stuck_max_transient);
     if (const char* f = std::getenv("CLIP_STAY_FORMAT"); f && *f) {
         std::string name = f;
@@ -570,7 +570,7 @@ PipelineConfig PipelineConfig::from_env() {
                  "stuck segment dead-letter={}",
                  cs.enabled, cs.format, cs.segment_sec, cs.max_sec, cfg.clip_spool_dir, cs.spool_max_gb,
                  cs.stuck_max_transient > 0
-                     ? fmt::format("after {} transient failures in a row while other requests reach the server",
+                     ? fmt::format("after {} transient failures of one segment while other requests reach the server",
                                    cs.stuck_max_transient)
                      : std::string("off"));
     // 조각 하나의 어림 크기 = 클립 bitrate × 조각 길이. 스풀 상한이 그보다 작으면 조각 하나도 못 담는다.

@@ -40,8 +40,10 @@
 //  22) 녹화 조각 스풀(ClipSpool::Params::fifo): .ts 확장자로 저장·복구, 오래된 것부터 전송(재시도한 조각이 자리를 지킴),
 //      상한을 넘으면 오래된 조각부터 버림, dead 상한에서 .ts 도 지움. 기본(이벤트 클립) 스풀은 새 것 먼저 그대로
 //  23) 앞을 막는 조각(ClipUploader::Params::stuck_max_transient + 공유 AuthGate): 다른 RPC 가 통했다는 증거가 없으면
-//      (조용한 구간·옛 성공·오래된 증거) 몇 번을 실패해도 보관, 증거가 있으면 N 번째 실패에 dead-letter 하고 다음 조각 진행,
-//      성공으로 끊긴 연속은 새로 셈(자기 성공은 증거가 아님), Permanent 는 그대로, 0 = 끔
+//      (조용한 구간·옛 성공·오래된 증거) 몇 번을 실패해도 보관, 증거 뒤의 실패가 N 번이면 dead-letter 하고 다음 조각 진행
+//      (단절로 길어진 연속 + 복구 뒤 실패 한 번으로는 버리지 않음), 성공으로 끊긴 연속은 새로 셈(자기 성공은 증거가 아님),
+//      Permanent 는 그대로, 0 = 끔, 한 번 버린 뒤에는 업로드 하나가 성공할 때까지 다시 버리지 않음(이벤트만 받는 서버),
+//      Unauthorized 는 연속을 끊음
 //  15) 클립 스풀 권한(가족 영상): umask 022 에서도 디렉터리 0700 · 파일 0600, 열린 기존 디렉터리·0644 파일은 좁혀서
 //      그대로 복구, 하위 디렉터리가 심볼릭 링크면 디스크를 쓰지 않음
 //
@@ -1962,9 +1964,17 @@ namespace {
             for (int i = 0; i < 2 * N; ++i) u2.step();
             CHECK(u2.stats().dead == 0 && u2.stats().sent == 0 && spool2.stats().pending == 2,
                   "23a: evidence older than its lifetime does not count (dead %llu)", ull(u2.stats().dead));
-            gate.accept(Clock::now());   // 새 증거 → 이미 N 번을 넘었으므로 다음 실패에 바로
+            // 새 증거: 그 앞의 실패(증거가 없던 것)는 세지 않는다 → 증거 뒤의 실패가 N 번이 돼야 한다
+            for (int i = 0; i < N - 1; ++i) {
+                gate.accept(Clock::now());
+                u2.step();
+            }
+            const bool not_yet = u2.stats().dead == 0;
+            gate.accept(Clock::now());
             u2.step();
-            CHECK(u2.stats().dead == 1 && u2.stats().stuck_dead == 1, "23a: fresh evidence after the count is reached -> dead-letter at the next failure");
+            CHECK(not_yet && u2.stats().dead == 1 && u2.stats().stuck_dead == 1,
+                  "23a: failures without fresh evidence are not counted; %d failures after fresh evidence -> dead-letter "
+                  "(held %d, dead %llu)", N, not_yet, ull(u2.stats().dead));
         }
         {   // b) 서버 도달 확인 + N 번 실패 → dead-letter, 다음 조각 진행
             LogCapture cap;
@@ -1977,23 +1987,26 @@ namespace {
             fill(spool, 3);
             u.step();                    // 첫 실패
             gate.accept(Clock::now());   // 그 뒤 다른 RPC(이벤트 전송·이벤트 클립)가 성공
-            for (int i = 1; i < N - 1; ++i) u.step();
+            for (int i = 1; i < N; ++i) u.step();   // 증거 뒤 N-1 번(첫 실패는 증거보다 앞이라 세지 않는다)
             const auto before = u.stats();
-            const bool kept = before.transient == static_cast<std::uint64_t>(N - 1) && before.dead == 0 && spool.stats().pending == 3;
-            u.step();                    // N 번째 실패
+            const bool kept = before.transient == static_cast<std::uint64_t>(N) && before.dead == 0 && spool.stats().pending == 3;
+            u.step();                    // 증거 뒤 N 번째 실패
             const auto at = u.stats();
             struct stat d0{};
-            CHECK(kept && at.transient == static_cast<std::uint64_t>(N) && at.dead == 1 && at.stuck_dead == 1 && at.sent == 0 &&
+            CHECK(kept && at.transient == static_cast<std::uint64_t>(N + 1) && at.dead == 1 && at.stuck_dead == 1 && at.sent == 0 &&
                       spool.stats().pending == 2 && spool.stats().dead == 1 &&
                       ::stat((sp.root + "/dead/0000000001000_cam-r1-s0.ts").c_str(), &d0) == 0,
-                  "23b: kept for %d failures, dead-lettered at failure %d into dead/ (transient %llu, dead %llu, pending %zu)",
-                  N - 1, N, ull(at.transient), ull(at.dead), spool.stats().pending);
+                  "23b: kept for %d failures, dead-lettered at failure %d after the evidence into dead/ (transient %llu, dead %llu, "
+                  "pending %zu)", N, N, ull(at.transient), ull(at.dead), spool.stats().pending);
             while (u.step()) {}
-            CHECK(u.stats().sent == 2 && u.stats().dead == 1 && spool.stats().pending == 0 && s.calls.load() == N + 2,
+            CHECK(u.stats().sent == 2 && u.stats().dead == 1 && spool.stats().pending == 0 && s.calls.load() == N + 3,
                   "23b: the segments behind it go out (sent %llu, calls %d)", ull(u.stats().sent), s.calls.load());
-            CHECK(cap.count("warning clip upload: 0000000001000_cam-r1-s0 failed 4 times in a row") == 1 &&
+            CHECK(cap.count("warning clip upload: 0000000001000_cam-r1-s0 failed 5 times in a row") == 1 &&
+                      cap.count(", 4 of them while other requests reached the server") == 1 &&
                       cap.count("-> dead-letter, moving on") == 1,
-                  "23b: one warn names the segment and the count");
+                  "23b: one warn names the segment and both counts");
+            // 로그 상태 정리: 버린 뒤의 성공은 복구가 아니다(서버는 계속 닿았다)
+            CHECK(cap.count("server reachable again") == 0, "23b: no 'server reachable again' after a stuck dead-letter");
         }
         {   // c) 성공으로 끊긴 연속은 새로 센다
             transmit::AuthGate gate;
@@ -2026,8 +2039,9 @@ namespace {
             u2.step();                                    // 새 클립이 먼저 나가 성공(자기 accept)
             const bool ok1 = u2.stats().sent == 1;
             for (int i = 0; i < 2 * N; ++i) u2.step();   // ev-bad 가 다시 N 번 넘게 실패 — 연속 시작 뒤의 증거가 없다
-            const bool held = u2.stats().dead == 0 && evs.stats().pending == 1;
             gate2.accept(Clock::now());
+            for (int i = 0; i < N - 1; ++i) u2.step();   // 증거 뒤 N-1 번
+            const bool held = u2.stats().dead == 0 && evs.stats().pending == 1;
             u2.step();
             CHECK(ok1 && held && u2.stats().dead == 1 && u2.stats().stuck_dead == 1,
                   "23c: the count restarts after another clip's success and the uploader's own success is not evidence "
@@ -2059,6 +2073,109 @@ namespace {
             }
             CHECK(u2.stats().dead == 0 && u2.stats().sent == 0 && spool2.stats().pending == 2,
                   "23d: 0 = off (the event clip uploader's default): kept however often it fails");
+        }
+        {   // e) 긴 단절로 연속이 이미 길다 → 서버가 돌아오고 실패 한 번으로는 버리지 않는다(증거 뒤의 실패만 센다)
+            transmit::AuthGate gate;
+            clip::ClipSpool spool(mk("spool23e", true));
+            PerClipSender s;
+            s.all_bad = true;
+            clip::ClipUploader u(params(gate), spool, s);
+            fill(spool, 2);
+            for (int i = 0; i < 5 * N; ++i) u.step();   // 단절: accept 없음
+            gate.accept(Clock::now());                   // 복구: 이벤트 하나가 받아들여졌다
+            u.step();                                    // 그 뒤 실패 한 번
+            const auto one = u.stats();
+            CHECK(one.transient == 5u * N + 1 && one.dead == 0 && spool.stats().pending == 2 && spool.stats().dead == 0,
+                  "23e: a streak of %d built during an outage + one failure after recovery -> kept (dead %llu)", 5 * N,
+                  ull(one.dead));
+            for (int i = 0; i < N - 2; ++i) u.step();   // 증거 뒤 N-1 번까지
+            const bool held = u.stats().dead == 0;
+            s.all_bad = false;
+            while (u.step()) {}                          // 조각 경로도 돌아왔다 → 그대로 나간다
+            CHECK(held && u.stats().dead == 0 && u.stats().sent == 2 && spool.stats().pending == 0,
+                  "23e: %d failures after recovery are still kept and the segment goes out once the server takes it (sent %llu)",
+                  N - 1, ull(u.stats().sent));
+        }
+        {   // f) 이벤트는 받는데 조각 경로만 죽은 서버: 버리는 것은 조각 하나까지. g) 업로드 하나가 성공하면 잠금 해제
+            LogCapture cap;
+            transmit::AuthGate gate;
+            clip::ClipSpool spool(mk("spool23f", true));
+            PerClipSender s;
+            s.all_bad = true;
+            clip::ClipUploader u(params(gate), spool, s);
+            fill(spool, 5);
+            for (int i = 0; i < 10 * N; ++i) {
+                gate.accept(Clock::now());   // 이벤트 accept 가 계속 온다
+                u.step();
+            }
+            const auto st = u.stats();
+            CHECK(st.transient == 10u * N && st.dead == 1 && st.stuck_dead == 1 && st.sent == 0 && spool.stats().pending == 4 &&
+                      spool.stats().dead == 1,
+                  "23f: events keep being accepted while every segment fails -> one dead-letter only (dead %llu, pending %zu)",
+                  ull(st.dead), spool.stats().pending);
+            CHECK(cap.count("-> dead-letter, moving on") == 1 && cap.count("already dead-lettered and no upload has succeeded") == 1,
+                  "23f: one dead-letter warn, then one warn that the next segment is kept");
+            // g) 조각 하나(s1)가 올라간다 → 잠금 해제. 그 뒤의 나쁜 조각(s2)은 다시 증거 뒤 N 번에 버린다
+            s.all_bad = false;
+            s.bad = name(2);
+            u.step();
+            const bool sent1 = u.stats().sent == 1 && u.stats().dead == 1;
+            u.step();                                    // s2 첫 실패
+            for (int i = 0; i < N - 1; ++i) {
+                gate.accept(Clock::now());
+                u.step();
+            }
+            const bool held = u.stats().dead == 1;
+            gate.accept(Clock::now());
+            u.step();                                    // 증거 뒤 N 번째
+            const bool dead2 = u.stats().dead == 2 && u.stats().stuck_dead == 2;
+            while (u.step()) {}
+            CHECK(sent1 && held && dead2 && u.stats().sent == 3 && spool.stats().pending == 0 && spool.stats().dead == 2,
+                  "23g: one successful upload releases the latch, the next stuck segment is dead-lettered again "
+                  "(sent1 %d, held %d, dead %llu, sent %llu)", sent1, held, ull(u.stats().dead), ull(u.stats().sent));
+            CHECK(cap.count("server reachable again") == 1,
+                  "23g: 'server reachable again' once, for the real recovery of the clip path (%d)",
+                  static_cast<int>(cap.count("server reachable again")));
+        }
+        {   // h) Unauthorized 는 연속을 끊는다: 그 앞의 실패는 이어 세지 않고, 잠금도 풀지 않는다
+            transmit::AuthGate gate(transmit::AuthGate::Params{transmit::AuthGate::kMinBase, transmit::AuthGate::kMinBase,
+                                                               std::chrono::milliseconds(600000)});
+            clip::ClipSpool spool(mk("spool23h", true));
+            PerClipSender s;
+            s.bad = name(0);
+            clip::ClipUploader u(params(gate), spool, s);
+            fill(spool, 2);
+            u.step();
+            for (int i = 0; i < N - 1; ++i) {
+                gate.accept(Clock::now());
+                u.step();                                // 증거 뒤 N-1 번
+            }
+            s.forced.push_back(clip::ClipOutcome::Unauthorized);
+            u.step();                                    // 인증 거부 → 보류
+            const bool rejected = u.stats().unauthorized == 1 && !u.step();
+            for (int i = 0; i < N; ++i) {
+                gate.accept(Clock::now());               // 다른 워커가 받아들여짐 → 보류 해제 + 증거
+                u.step();                                // 새 연속: 첫 실패는 증거보다 뒤라 세지 않는다 → N-1 번
+            }
+            const auto mid = u.stats();
+            const bool held = mid.dead == 0 && mid.transient == 2u * N && spool.stats().pending == 2;
+            gate.accept(Clock::now());
+            u.step();
+            CHECK(rejected && held && u.stats().dead == 1 && u.stats().stuck_dead == 1,
+                  "23h: Unauthorized ends the streak, the count starts again after it (rejected %d, held %d, transient %llu, "
+                  "dead %llu)", rejected, held, ull(mid.transient), ull(u.stats().dead));
+            // 잠금 중 Unauthorized 는 잠금을 풀지 않는다(성공한 업로드가 아니다)
+            s.bad.clear();
+            s.all_bad = true;
+            u.step();
+            s.forced.push_back(clip::ClipOutcome::Unauthorized);
+            u.step();
+            for (int i = 0; i < 3 * N; ++i) {
+                gate.accept(Clock::now());
+                u.step();
+            }
+            CHECK(u.stats().unauthorized == 2 && u.stats().dead == 1 && spool.stats().pending == 1,
+                  "23h: Unauthorized does not release the latch (dead %llu)", ull(u.stats().dead));
         }
     }
 
