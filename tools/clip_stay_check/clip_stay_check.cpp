@@ -327,6 +327,39 @@ namespace {
                           episodes(q.segs[0], {id("ep1")}),
                       "RUN_END with the one frame at 20.0 s, lists the stay");
         }
+        {
+            // 열린 run 에 합류하려는 늦은 STARTED 도 같다(상한 5 s: 6.5 + 5 = 11.5 s < run 의 마지막 패킷 27.0 s): 거절이고,
+            // 끝을 기다리던 run 을 되살리지 않으며 조각에 적히지 않는다
+            clip::StayRecorder::Params sp;
+            sp.max_stay_ns = 5 * kSec;
+            Rig r(sp);
+            r.t = ms(20000);
+            r.feedUntil(25000);
+            CHECK(r.start("ep1", 23000) && r.stay.stats().run_open, "a stay inside its limit opens the run");
+            r.feedUntil(27000);
+            CHECK(r.end("ep1", 26500) && r.stay.stats().run_open, "its ENDED is covered, the run waits for the tail");
+            const bool accepted = r.start("ep2", 6500);
+            const auto st = r.stay.stats();
+            CHECK(!accepted && st.runs == 1 && st.stays_covered == 1 && st.stays_rejected == 1 && st.stays_capped == 0 &&
+                      st.open_stays == 0,
+                  "late STARTED past the per-stay limit does not join the open run (covered %llu, rejected %llu, open %llu)",
+                  static_cast<unsigned long long>(st.stays_covered), static_cast<unsigned long long>(st.stays_rejected),
+                  static_cast<unsigned long long>(st.open_stays));
+            r.feedUntil(31000);
+            CHECK(!r.stay.stats().run_open && !r.segs.empty() && r.segs.back().end == End::RunEnd &&
+                      r.stay.stats().interrupted == 0,
+                  "the run still closes with RUN_END at its own stay's tail");
+            for (const auto& sg : r.segs) CHECK(episodes(sg, {id("ep1")}), "segments list the covered stay only");
+            CHECK(!r.end("ep2", 28000), "the rejected stay's ENDED is not covered");
+            // 경계: run 의 마지막 패킷이 정확히 상한 시각(21.0 + 5 = 26.0 s) → 아직 상한 안이라 합류한다
+            Rig q(sp);
+            q.t = ms(20000);
+            q.feedUntil(25000);
+            CHECK(q.start("ep1", 23000), "boundary rig: the run opens");
+            q.feedUntil(26000);
+            CHECK(q.start("ep2", 21000) && q.stay.stats().stays_rejected == 0 && q.stay.stats().stays_covered == 2,
+                  "last packet exactly at the limit time: the stay joins the run");
+        }
     }
 
     void testInterrupt() {

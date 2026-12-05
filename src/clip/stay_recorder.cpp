@@ -269,6 +269,14 @@ namespace edge::clip {
                 append(pk);
             }
         } else {
+            // 늦은 STARTED 가 이미 체류당 상한을 넘었다(run 의 마지막 패킷이 상한 시각 뒤): 합류시켜도 다음 패킷에서 capped 가 될
+            // 뿐이고, 그 사이 closing 이 풀려 다 받은 run 이 INTERRUPTED 로 나갈 수 있다 → 위의 !run_ 분기와 같이 거절한다
+            if (run_->last_pts > s.start_ns + p_.max_stay_ns) {
+                ++st_.stays_rejected;
+                spdlog::warn("clip stay: {} is already past the per-stay limit ({:.0f}s) -> not added to run {} (its ENDED keeps "
+                             "its own clip)", s.episode_id, p_.max_stay_ns / 1e9, run_->id);
+                return false;
+            }
             // 열린 run 에 합류. 끝을 기다리던 중이면 다시 이어 간다.
             run_->closing = false;
             stays_.push_back({s.episode_id, s.start_ns, false, run_->restart ? kNoFrameYet : run_->base_ns});
