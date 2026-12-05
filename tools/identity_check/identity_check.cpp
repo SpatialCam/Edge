@@ -344,6 +344,28 @@ namespace {
         CHECK(!exists("/tmp/old.seq"), "no seq file created");
     }
 
+    // 조각 스풀 상한 경고: 녹화가 켜져 있을 때만, 가장 큰 조각(키프레임 없이 닫히는 3 × 조각 길이) 기준
+    void t10b_staySpoolWarn() {
+        std::printf("[10b] CLIP_STAY_SPOOL_MAX_GB below the largest segment warns only when stay recording is on\n");
+        const char* needle = "CLIP_STAY_SPOOL_MAX_GB (";
+        // 50000 kbps × 10 s = 62.5 MB, 3 배 = 187.5 MB
+        ::setenv("CLIP_BITRATE_KBPS", "50000", 1);
+        ::setenv("CLIP_STAY_SEGMENT_SEC", "10", 1);
+        const auto warns = [&](const char* enabled, const char* spool_gb) {
+            ::setenv("CLIP_STAY_ENABLED", enabled, 1);
+            ::setenv("CLIP_STAY_SPOOL_MAX_GB", spool_gb, 1);
+            LogCapture cap;
+            (void)config::PipelineConfig::from_env();
+            return cap.count(needle);
+        };
+        CHECK(warns("1", "0.01") == 1, "enabled, spool below one segment: one warn");
+        CHECK(warns("0", "0.01") == 0, "disabled: no warn (the segment spool is not used)");
+        CHECK(warns("1", "0.1") == 1, "enabled, spool holds a normal segment but not a 3x one: warn");
+        CHECK(warns("1", "0.2") == 0, "enabled, spool above the 3x segment: no warn");
+        for (const char* k : {"CLIP_BITRATE_KBPS", "CLIP_STAY_SEGMENT_SEC", "CLIP_STAY_ENABLED", "CLIP_STAY_SPOOL_MAX_GB"})
+            ::unsetenv(k);
+    }
+
     // 설정 단위 시험이 이미 여기 있어(t10) 같이 둔다: VIDEO_SOURCE=file 파이프라인이 플랫폼(nvvidconv 유무)에 맞나
     void t12_filePipeline() {
         std::printf("[12] VIDEO_SOURCE=file pipeline: nvvidconv after decodebin only when available\n");
@@ -1426,6 +1448,7 @@ int main(int argc, char** argv) {
     t8_evict();
     t9_durable();
     t10_seqKeys();
+    t10b_staySpoolWarn();
     t11_generatorFailures();
     t12_filePipeline();
     t13_touchAndDefaults();
