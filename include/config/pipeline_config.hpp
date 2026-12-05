@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <optional>
 #include <set>
 #include <string>
@@ -87,6 +88,10 @@ struct PipelineConfig
         // 녹화가 끝난다. 그 체류의 ENDED 는 원래대로 자기 이벤트 클립을 받는다. 하루 종일 앉아 있는 사람이 스풀·서버를
         // 채우지 않게(1200 kbps × 2 h ≈ 1.1 GB [계산]).
         float max_sec = 7200.0f;
+        // spool_max_gb(아래)를 바이트로 — 단위는 GiB(2^30). 스풀 상한(main)과 설정 경고(from_env)가 같은 식을 쓴다.
+        std::uint64_t spool_max_bytes() const {
+            return static_cast<std::uint64_t>(spool_max_gb * (1024.0 * 1024.0 * 1024.0));
+        }
         // 조각 스풀(<CLIP_SPOOL_DIR>/stay)의 pending 상한. 넘으면 가장 오래된 조각부터 버린다(서버는 빠진 index 를
         // "그 구간 없음"으로 본다). 이벤트 클립 스풀(CLIP_SPOOL_MAX_GB)과 따로 센다. 2 GiB ≈ 1200 kbps 로 약 3.7 h [계산].
         float spool_max_gb = 2.0f;

@@ -567,12 +567,12 @@ PipelineConfig PipelineConfig::from_env() {
                  cs.enabled, cs.format, cs.segment_sec, cs.max_sec, cfg.clip_spool_dir, cs.spool_max_gb);
     // 조각 하나의 어림 크기 = 클립 bitrate × 조각 길이. 스풀 상한이 그보다 작으면 조각 하나도 못 담는다.
     // 가장 큰 조각으로 잰다: 자를 키프레임이 없으면 조각은 3 × 조각 길이에서 Interrupted 로 닫힌다(StayRecorder).
-    // 단위는 실제 상한과 같다: main 이 CLIP_STAY_SPOOL_MAX_GB × 2^30 바이트(GiB)를 스풀 상한으로 쓴다 → 바이트로 비교한다.
+    // 단위는 실제 상한과 같다: main 이 쓰는 스풀 상한과 같은 값(ClipStay::spool_max_bytes — GiB, 2^30)으로 비교한다.
     // 녹화가 꺼져 있거나 클립 분기가 꺼져 있으면(CLIP_ENABLED=0 — 바로 아래에서 따로 경고) 조각 스풀을 쓰지 않으므로
     // 경고하지 않는다.
     constexpr double kStayGiB = 1024.0 * 1024.0 * 1024.0;
     if (const double seg_bytes = static_cast<double>(c.bitrate_kbps) * 1000.0 / 8.0 * 3.0 * cs.segment_sec;
-        cs.enabled && c.enabled && static_cast<double>(static_cast<std::uint64_t>(cs.spool_max_gb * kStayGiB)) < seg_bytes)
+        cs.enabled && c.enabled && static_cast<double>(cs.spool_max_bytes()) < seg_bytes)
         spdlog::warn("CLIP_STAY_SPOOL_MAX_GB ({:.3f} GiB) is smaller than the largest segment (about {:.3f} GiB = {} kbps x "
                      "3 x {:.0f}s: a segment with no keyframe to cut at is closed at 3x its length) -> "
                      "the recording spool may not hold a single segment",

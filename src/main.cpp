@@ -815,7 +815,7 @@ int main() {
             clip::ClipSpool::Params ssp2;
             // 이벤트 클립 스풀 아래 하위 디렉터리(부모 = 방금 만든 0700 스풀 root). 스풀 경로가 비면 메모리만(그대로).
             ssp2.root = cfg.clip_spool_dir.empty() ? std::string() : cfg.clip_spool_dir + "/stay";
-            ssp2.max_bytes = static_cast<std::uint64_t>(cs.spool_max_gb * kGiB);
+            ssp2.max_bytes = cs.spool_max_bytes();
             ssp2.min_free_bytes = spool_free;   // 파일시스템 여유 하한은 같은 값(CLIP_SPOOL_MIN_FREE_GB)
             ssp2.max_dead = 20;                 // 거부된 조각은 조금만 남긴다(진단용 — 조각 하나가 약 1.6 MB)
             ssp2.fifo = true;                   // 오래된 조각부터 보내고, 차면 오래된 조각부터 버린다
