@@ -1,0 +1,9 @@
+# Example drop-in for the packaged alloy.service:
+#   /etc/systemd/system/alloy.service.d/override.conf
+# /etc/spatialcam/alloy.env (root:root, mode 600) holds three lines:
+#   GRAFANA_PROM_URL=...   GRAFANA_PROM_USER=...   GRAFANA_PROM_TOKEN=...
+[Service]
+EnvironmentFile=/etc/spatialcam/alloy.env
+Nice=10
+CPUQuota=20%
+MemoryMax=256M

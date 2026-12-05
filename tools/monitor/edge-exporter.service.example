@@ -1,0 +1,23 @@
+# Example unit. Not installed by the build. Copy to /etc/systemd/system/edge-exporter.service
+# and fill the four <...> values. The pipeline does not depend on this unit.
+[Unit]
+Description=edge_capture metrics exporter (127.0.0.1:9477)
+After=network.target
+
+[Service]
+User=<user that can read the log and the spool>
+ExecStart=/usr/bin/python3 <repo>/tools/monitor/edge_exporter.py \
+    --log <log file or directory> --camera <camera label> \
+    --spool <CLIP_SPOOL_DIR> --redis-prefix edge:<CAMERA_ID>
+Restart=on-failure
+RestartSec=5
+Nice=10
+CPUQuota=10%
+MemoryMax=64M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
