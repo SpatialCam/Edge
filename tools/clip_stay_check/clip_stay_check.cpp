@@ -564,6 +564,40 @@ namespace {
             for (const auto& e : s.episode_ids) has2 = has2 || e == id("ep2");
             CHECK(s.end == End::RunEnd && s.index == 0 && s.start_ns == ms(20000) && s.end_ns == ms(25040) && has2,
                   "RUN_END 20.0 s .. 25.04 s, lists the covered stay");
+            CHECK(episodes(s, {id("ep2")}), "and not the stay that was reported not covered (%zu ids)", s.episode_ids.size());
+        }
+        // 덮이지 않은 체류를 뺀 뒤 run 이 중단돼도 같다: Interrupted 조각에 그 체류가 없다
+        for (const bool restart : {true, false}) {
+            Rig x;
+            x.t = ms(20000);
+            x.feedUntil(25000);
+            x.start("ep1", 6500);
+            x.start("ep2", 22000);
+            CHECK(!x.end("ep1", 18000) && x.segs.empty() && x.stay.stats().run_open, "ep1 not covered, the run goes on for ep2");
+            if (restart) {
+                x.rec.onInputRestart();
+                x.stay.onInputRestart();
+            } else {
+                x.stay.flush();
+            }
+            CHECK(x.segs.size() == 1 && x.segs[0].end == End::Interrupted && episodes(x.segs[0], {id("ep2")}),
+                  "%s: the INTERRUPTED segment lists the open stay only, not the one reported not covered (%zu segments)",
+                  restart ? "input restart" : "flush", x.segs.size());
+        }
+        // 이미 보낸 조각은 그대로, 열린 조각에서만 뺀다. 그 체류뿐이던 run 은 episode_ids 가 빈 RunEnd 로 닫힌다
+        // (Continues 가 나간 run 은 닫는 조각이 있어야 한다)
+        {
+            Rig x;
+            x.t = ms(20000);
+            x.feedUntil(25000);
+            x.start("ep1", 6500);
+            x.feedUntil(32000);
+            CHECK(x.segs.size() == 1 && x.segs[0].end == End::Continues && episodes(x.segs[0], {id("ep1")}),
+                  "setup: a CONTINUES segment [20,30) listing ep1 is already sent");
+            CHECK(!x.end("ep1", 18000), "ep1 ended before the run: not covered");
+            CHECK(x.segs.size() == 2 && episodes(x.segs[0], {id("ep1")}) && x.segs[1].end == End::RunEnd && x.segs[1].index == 1 &&
+                      x.segs[1].episode_ids.empty() && !x.stay.stats().run_open,
+                  "the sent segment keeps its list, the closing RUN_END lists no stay (%zu segments)", x.segs.size());
         }
     }
 
@@ -590,6 +624,9 @@ namespace {
               static_cast<unsigned long long>(r.stay.stats().ended_uncovered));
         CHECK(r.segs.size() == 3 && r.segs.back().end == End::RunEnd && r.segs.back().index == 1 && !r.stay.stats().run_open,
               "the new run closes with its RUN_END segment (%zu segments)", r.segs.size());
+        CHECK(episodes(r.segs.back(), {id("ep1")}),
+              "that segment does not list ep2, which joined it and was reported not covered (%zu ids)",
+              r.segs.back().episode_ids.size());
         // 키프레임을 기다리는 동안: 앞 run 의 체류는 덮임, 그 사이 합류해 끝난 체류는 한 프레임도 없다
         Rig q;
         q.no_key_from = ms(12000);
@@ -606,6 +643,9 @@ namespace {
               "the new run starts at 50.0 s and lists the stays that are still open");
         CHECK(!q.end("ep4", 47000) && q.end("ep3", 49000),
               "stays that joined while waiting are measured from that keyframe: 49.0 s <= 50.0 s not covered, 51.0 s covered");
+        CHECK(q.segs.size() == 3 && episodes(q.segs[1], {id("ep3"), id("ep4")}) && q.segs[2].end == End::RunEnd &&
+                  episodes(q.segs[2], {id("ep3")}),
+              "the sent segment [50,60) keeps ep4, the closing RUN_END lists ep3 only (%zu segments)", q.segs.size());
     }
 
     void testInterruptedWithoutFrame() {
@@ -740,6 +780,7 @@ namespace {
                 for (const auto& e : s.episode_ids) has1 = has1 || e == id("ep1");
                 CHECK(s.end == End::RunEnd && s.index == 0 && s.start_ns == ms(50000) && s.end_ns == ms(53040) && has1,
                       "RUN_END 50.0 s .. 53.04 s, lists the covered stay");
+                CHECK(episodes(s, {id("ep1")}), "and not ep2, which was reported not covered (%zu ids)", s.episode_ids.size());
             }
         }
         {
@@ -836,6 +877,10 @@ namespace {
                 CHECK(s.end == End::RunEnd && s.index == 1 && s.run_id == r.segs[1].run_id && s.start_ns == ms(60000) &&
                           s.end_ns == ms(61000) && s.packets.size() == 25,
                       "RUN_END index 1 of the same run, first GOP only [60,61) (%zu packets)", s.packets.size());
+                // 열린 조각에 적힌 것은 덮이지 않은 ep2 뿐이었다 → 닫는 조각의 episode_ids 는 비어 있다. 이미 나간
+                // [50,60) 은 ep2 를 적은 그대로다(보류 없이 보내므로 되돌리지 않는다)
+                CHECK(episodes(r.segs[1], {id("ep2")}) && s.episode_ids.empty(),
+                      "the sent CONTINUES segment keeps ep2, the closing RUN_END lists no stay (%zu ids)", s.episode_ids.size());
                 checkShape(std::vector<clip::RawSegment>(r.segs.begin() + 1, r.segs.end()), "q7");
             }
         }

@@ -325,6 +325,11 @@ namespace edge::clip {
         stays_.erase(it);
         if (before_run) {
             ++st_.ended_uncovered;
+            // 덮지 않는다고 답한 체류를 열린 조각에 적은 채 내보내지 않는다(run 을 연 조각·합류한 조각·키프레임 없이 닫힌
+            // 뒤의 새 run 의 조각 어디에 적혔든 지금 열린 조각에서 뺀다). 이미 나간 조각은 그대로다. 꼬리(tails)에는
+            // 넣지 않으므로 다음 조각에도 적히지 않는다. 다른 체류가 없던 조각이면 episode_ids 가 빈 채로 나갈 수 있다(헤더 주석).
+            auto& listed = run_->seg_episodes;
+            listed.erase(std::remove(listed.begin(), listed.end(), episode_id), listed.end());
             spdlog::info("clip stay: {} ended before run {} begins -> not covered (its ENDED keeps its own clip)", episode_id,
                          run_->id);
             if (openCount() == 0) lastStayClosed();

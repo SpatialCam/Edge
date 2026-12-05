@@ -63,6 +63,12 @@ namespace edge::clip {
      *   넘치는 쪽: ENDED 는 체류 끝보다 늦게 수용된다(떠남 확정·F2 보류·소멸 판정). 그 사이에 녹화한 조각은 이미 그 체류를
      *     적고 나갔거나 적은 채 열려 있다 — 보류 없이 보내므로 되돌리지 않는다. 서버는 연결의 끝을
      *     min(ENDED + POST, 그 체류가 적힌 마지막 조각의 끝)으로 잡으므로 넘친 표기는 연결을 늘리지 않는다.
+     *   덮이지 않은 체류: onStayEnded 가 "run 보다 앞에서 끝났다"(아래)며 false 를 돌려준 체류는 그때 열려 있는 조각의
+     *     목록에서 뺀다 — 그 ENDED 는 자기 클립을 받으므로 조각에 적어 둘 이유가 없다. 이미 보낸 조각은 되돌리지 않는다
+     *     (보류 없이 보내므로 — 위 "넘치는 쪽"과 같다). 그 체류만 적혀 있던 조각은 episode_ids 가 빈 채로 나갈 수 있다:
+     *     Continues 조각이 이미 나간 run 은 닫는 조각이 있어야 하기 때문이다(조각을 내지 않은 run 은 조각 없이 버린다).
+     *     capped 체류는 빼지 않는다: 상한을 넘긴 그 조각에는 상한 전까지의 장면이 실제로 있고, 그 뒤 조각에는 처음부터
+     *     적히지 않는다.
      *   상한 kMaxSegmentEpisodes(16): 상한 전 열린 체류가 이미 16 개면 새 체류는 덮지 않는다(onStayStarted false → 그 체류의
      *     ENDED 는 원래의 클립). 그래도 한 조각 안에서 끝남·합류가 겹쳐 16 을 넘으면 먼저 적힌 16 개만 남기고 warn 한다.
      * 마지막 조각: RunEnd 는 끝 시각 뒤 패킷을 잘라낸다. 끝 시각이 이미 보낸 조각 안이면(ENDED 는 떠남 확정·F2 보류만큼
@@ -125,7 +131,8 @@ namespace edge::clip {
         bool onStayStarted(const StayStart& s);
         // Loitering ENDED 수용. end_ns = 마지막 반경 내 시각(Event.timestamp_ns).
         // true = 조각으로 덮였다 → 호출자는 ENDED 클립을 요청하지 않는다. false = 모르는 체류·capped·조각에 한 프레임도
-        // 없는 체류(run 보다 앞에서 끝남, 중단된 run 포함) → 원래대로 요청.
+        // 없는 체류(run 보다 앞에서 끝남, 중단된 run 포함) → 원래대로 요청. run 보다 앞에서 끝난 체류는 열린 조각의
+        // episode_ids 에서도 뺀다(이미 보낸 조각은 그대로).
         bool onStayEnded(const std::string& episode_id, std::uint64_t end_ns);
 
         void onPacket(const PacketPtr& pkt);
