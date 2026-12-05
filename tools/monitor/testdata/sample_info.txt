@@ -1,0 +1,183 @@
+# Statistic lines taken from two real info-level runs. Ids removed: every track id is 0, thread ids are 1.
+# No path, address, camera id, profile id or event id is in these line types.
+[2026-12-05 21:36:30.081] [info] [t1] logger initialized (level=debug)
+[2026-12-05 21:36:31.227] [info] [t1] depth: inferred=10, depth_frame_q=1, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:36:31.938] [info] [t1] yolo: inferred=30, fps=21.10, yolo_frame_q=0, drop_yolo_frame=4, yolo_q=1, drop_yolo_q=0
+[2026-12-05 21:36:31.969] [info] [t1] orchestrator: joined=30, miss=3, stale=0, best_diff=33ms, yolo_q=0, depth_q=0, detection_q=1
+[2026-12-05 21:36:31.969] [info] [t1] orchestrator: reid calls=0, ok=0, failed=0, completed=0, mean=0.00ms, max=0.00ms, max_in_frame=0, enabled=true | identity known=0, seen_before=0, new_unknown=0, overlap_skipped=0, observe_skipped=0
+[2026-12-05 21:36:34.704] [info] [t1] event: Transit SETTLED trk=0 identity=unresolved event time 2.23s before judged
+[2026-12-05 21:36:35.203] [info] [t1] depth: inferred=130, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:36:35.556] [info] [t1] clip: 1196 kbps, 29.0 pkt/s, avg 5.0 KB/pkt, gop=1.00s, keyframes=5, age frame=0.1ms packet=-82.1ms
+[2026-12-05 21:36:36.704] [info] [t1] event: Loitering STARTED trk=0 identity=unknown event time 3.50s before judged
+[2026-12-05 21:36:39.201] [info] [t1] depth: inferred=250, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:36:40.276] [info] [t1] event: UnknownDetected trk=0 identity=unknown event time 4.60s before judged
+[2026-12-05 21:36:40.560] [info] [t1] clip: 1161 kbps, 30.0 pkt/s, avg 4.7 KB/pkt, gop=1.00s, keyframes=10, age frame=0.2ms packet=-82.3ms
+[2026-12-05 21:36:43.202] [info] [t1] depth: inferred=370, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:36:43.937] [info] [t1] yolo: inferred=390, fps=29.06, yolo_frame_q=0, drop_yolo_frame=4, yolo_q=1, drop_yolo_q=0
+[2026-12-05 21:36:43.970] [info] [t1] orchestrator: joined=390, miss=3, stale=0, best_diff=33ms, yolo_q=0, depth_q=0, detection_q=1
+[2026-12-05 21:36:43.970] [info] [t1] orchestrator: reid calls=3, ok=3, failed=0, completed=1, mean=5.34ms, max=6.89ms, max_in_frame=1, enabled=true | identity known=0, seen_before=0, new_unknown=1, overlap_skipped=0, observe_skipped=0
+[2026-12-05 21:36:45.565] [info] [t1] clip: 1242 kbps, 30.2 pkt/s, avg 5.0 KB/pkt, gop=1.00s, keyframes=15, age frame=0.1ms packet=-82.0ms
+[2026-12-05 21:36:47.201] [info] [t1] depth: inferred=490, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:36:50.569] [info] [t1] clip: 1198 kbps, 30.0 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=20, age frame=0.1ms packet=-82.0ms
+[2026-12-05 21:36:51.202] [info] [t1] depth: inferred=610, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:36:55.201] [info] [t1] depth: inferred=730, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:36:55.573] [info] [t1] clip: 1199 kbps, 30.0 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=25, age frame=0.1ms packet=-82.0ms
+[2026-12-05 21:36:55.936] [info] [t1] yolo: inferred=750, fps=29.50, yolo_frame_q=0, drop_yolo_frame=4, yolo_q=1, drop_yolo_q=0
+[2026-12-05 21:36:55.970] [info] [t1] orchestrator: joined=750, miss=3, stale=0, best_diff=33ms, yolo_q=0, depth_q=0, detection_q=1
+[2026-12-05 21:36:55.970] [info] [t1] orchestrator: reid calls=3, ok=3, failed=0, completed=1, mean=5.34ms, max=6.89ms, max_in_frame=1, enabled=true | identity known=0, seen_before=0, new_unknown=1, overlap_skipped=0, observe_skipped=0
+[2026-12-05 21:36:59.202] [info] [t1] depth: inferred=850, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:37:00.578] [info] [t1] clip pipeline: clip requested=2, completed=1, truncated=1, no_data=0, busy=0, open=0, merged=1, dup=0, ring=27.8s/4109 KB | packaged=1 (raw=0, verify_failed=0), mux max=16ms | spool pending=0 (0.0 MB, memory=0, dead=0, evicted=0, disk=ok) | uploaded=1 (1.5 MB), transient=0, unsupported=0, unauthorized=0, dead=0, last_lag=10.24s
+[2026-12-05 21:37:00.578] [info] [t1] clip: 1203 kbps, 30.0 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=30, age frame=0.1ms packet=-82.0ms
+[2026-12-05 21:37:03.202] [info] [t1] depth: inferred=970, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:37:05.584] [info] [t1] clip: 1201 kbps, 30.0 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=35, age frame=0.1ms packet=-82.1ms
+[2026-12-05 21:37:07.201] [info] [t1] depth: inferred=1090, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:37:07.937] [info] [t1] yolo: inferred=1110, fps=29.66, yolo_frame_q=0, drop_yolo_frame=4, yolo_q=1, drop_yolo_q=0
+[2026-12-05 21:37:07.969] [info] [t1] orchestrator: joined=1110, miss=3, stale=0, best_diff=33ms, yolo_q=0, depth_q=0, detection_q=1
+[2026-12-05 21:37:07.969] [info] [t1] orchestrator: reid calls=3, ok=3, failed=0, completed=1, mean=5.34ms, max=6.89ms, max_in_frame=1, enabled=true | identity known=0, seen_before=0, new_unknown=1, overlap_skipped=0, observe_skipped=0
+[2026-12-05 21:37:10.589] [info] [t1] clip: 1211 kbps, 30.0 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=40, age frame=0.1ms packet=-82.3ms
+[2026-12-05 21:37:11.202] [info] [t1] depth: inferred=1210, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:37:14.935] [info] [t1] event: Loitering ENDED trk=0 identity=unknown event time 0.00s before judged
+[2026-12-05 21:37:14.935] [info] [t1] event: Transit EXITED trk=0 identity=unknown event time 1.30s before judged
+[2026-12-05 21:37:15.202] [info] [t1] depth: inferred=1330, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:37:15.593] [info] [t1] clip: 1135 kbps, 30.0 pkt/s, avg 4.6 KB/pkt, gop=1.00s, keyframes=45, age frame=0.1ms packet=-82.2ms
+[2026-12-05 21:37:19.202] [info] [t1] depth: inferred=1450, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:37:19.869] [info] [t1] event: Transit SETTLED trk=0 identity=unresolved event time 3.10s before judged
+[2026-12-05 21:37:19.938] [info] [t1] yolo: inferred=1470, fps=29.74, yolo_frame_q=0, drop_yolo_frame=4, yolo_q=1, drop_yolo_q=0
+[2026-12-05 21:37:19.969] [info] [t1] orchestrator: joined=1470, miss=3, stale=0, best_diff=33ms, yolo_q=0, depth_q=0, detection_q=1
+[2026-12-05 21:37:19.969] [info] [t1] orchestrator: reid calls=5, ok=5, failed=0, completed=1, mean=4.86ms, max=6.89ms, max_in_frame=1, enabled=true | identity known=0, seen_before=0, new_unknown=1, overlap_skipped=0, observe_skipped=0
+[2026-12-05 21:37:20.598] [info] [t1] clip: 1272 kbps, 30.2 pkt/s, avg 5.1 KB/pkt, gop=1.00s, keyframes=50, age frame=0.1ms packet=-82.1ms
+[2026-12-05 21:37:23.201] [info] [t1] depth: inferred=1570, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:37:24.336] [info] [t1] event: Loitering STARTED trk=0 identity=unknown event time 3.50s before judged
+[2026-12-05 21:37:25.602] [info] [t1] clip: 1186 kbps, 30.0 pkt/s, avg 4.8 KB/pkt, gop=1.00s, keyframes=55, age frame=0.1ms packet=-82.5ms
+[2026-12-05 21:37:27.203] [info] [t1] depth: inferred=1690, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:37:30.607] [info] [t1] clip: 1200 kbps, 30.0 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=60, age frame=0.1ms packet=-82.1ms
+[2026-12-05 21:37:31.201] [info] [t1] depth: inferred=1810, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:37:31.937] [info] [t1] yolo: inferred=1830, fps=29.79, yolo_frame_q=0, drop_yolo_frame=4, yolo_q=1, drop_yolo_q=0
+[2026-12-05 21:37:31.969] [info] [t1] orchestrator: joined=1830, miss=3, stale=0, best_diff=33ms, yolo_q=0, depth_q=0, detection_q=1
+[2026-12-05 21:37:31.969] [info] [t1] orchestrator: reid calls=6, ok=6, failed=0, completed=2, mean=4.67ms, max=6.89ms, max_in_frame=1, enabled=true | identity known=0, seen_before=1, new_unknown=1, overlap_skipped=0, observe_skipped=0
+[2026-12-05 21:37:33.137] [info] [t1] event: Fall trk=0 identity=unknown event time 2.00s before judged
+[2026-12-05 21:37:34.602] [info] [t1] event: Loitering ENDED trk=0 identity=unknown event time 0.00s before judged
+[2026-12-05 21:37:35.201] [info] [t1] depth: inferred=1930, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:37:35.612] [info] [t1] clip: 1205 kbps, 30.0 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=65, age frame=0.1ms packet=-82.0ms
+[2026-12-05 21:37:39.202] [info] [t1] depth: inferred=2050, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:37:40.619] [info] [t1] clip: 1209 kbps, 30.0 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=70, age frame=0.1ms packet=-82.2ms
+[2026-12-05 21:37:41.823] [info] [t1] event: UnknownDetected trk=0 identity=unknown event time 0.00s before judged
+[2026-12-05 21:37:41.858] [info] [t1] transmit: sent=10, store_pending=0, memory=0, event_q=0, drop_event_q=0, rpc p50=24.2ms p95=322.3ms max=322.3ms (last 10)
+[2026-12-05 21:37:43.202] [info] [t1] depth: inferred=2170, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:37:43.936] [info] [t1] yolo: inferred=2190, fps=29.83, yolo_frame_q=0, drop_yolo_frame=4, yolo_q=1, drop_yolo_q=0
+[2026-12-05 21:37:43.969] [info] [t1] orchestrator: joined=2190, miss=3, stale=0, best_diff=33ms, yolo_q=0, depth_q=0, detection_q=1
+[2026-12-05 21:37:43.969] [info] [t1] orchestrator: reid calls=9, ok=9, failed=0, completed=3, mean=4.34ms, max=6.89ms, max_in_frame=1, enabled=true | identity known=0, seen_before=1, new_unknown=2, overlap_skipped=0, observe_skipped=0
+[2026-12-05 21:37:46.536] [info] [t1] event: Transit SETTLED trk=0 identity=unknown event time 3.17s before judged
+[2026-12-05 21:37:47.202] [info] [t1] depth: inferred=2290, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:37:48.569] [info] [t1] event: Loitering STARTED trk=0 identity=unknown event time 3.50s before judged
+[2026-12-05 21:37:50.628] [info] [t1] clip: 1172 kbps, 30.0 pkt/s, avg 4.8 KB/pkt, gop=1.00s, keyframes=80, age frame=0.1ms packet=-82.0ms
+[2026-12-05 21:37:51.202] [info] [t1] depth: inferred=2410, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:37:52.102] [info] [t1] event: Loitering ENDED trk=0 identity=unknown event time 0.00s before judged
+[2026-12-05 21:37:52.102] [info] [t1] event: Transit EXITED trk=0 identity=unknown event time 1.17s before judged
+[2026-12-05 21:37:55.201] [info] [t1] depth: inferred=2530, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:37:55.633] [info] [t1] clip: 565 kbps, 30.2 pkt/s, avg 2.3 KB/pkt, gop=1.00s, keyframes=85, age frame=0.1ms packet=-82.8ms
+[2026-12-05 21:37:55.936] [info] [t1] yolo: inferred=2550, fps=29.85, yolo_frame_q=0, drop_yolo_frame=4, yolo_q=1, drop_yolo_q=0
+[2026-12-05 21:37:55.969] [info] [t1] orchestrator: joined=2550, miss=3, stale=0, best_diff=33ms, yolo_q=0, depth_q=0, detection_q=1
+[2026-12-05 21:37:55.969] [info] [t1] orchestrator: reid calls=9, ok=9, failed=0, completed=3, mean=4.34ms, max=6.89ms, max_in_frame=1, enabled=true | identity known=0, seen_before=1, new_unknown=2, overlap_skipped=0, observe_skipped=0
+[2026-12-05 21:37:59.202] [info] [t1] depth: inferred=2650, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:38:00.638] [info] [t1] clip: 13 kbps, 30.0 pkt/s, avg 0.1 KB/pkt, gop=1.00s, keyframes=90, age frame=0.1ms packet=-83.4ms
+[2026-12-05 21:38:03.202] [info] [t1] depth: inferred=2770, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:38:07.202] [info] [t1] depth: inferred=2890, depth_frame_q=0, drop_depth_frame=2, depth_q=0
+[2026-12-05 21:38:07.936] [info] [t1] yolo: inferred=2910, fps=29.87, yolo_frame_q=0, drop_yolo_frame=4, yolo_q=1, drop_yolo_q=0
+[2026-12-05 21:38:08.002] [info] [t1] orchestrator: joined=2910, miss=4, stale=0, best_diff=33ms, yolo_q=0, depth_q=0, detection_q=1
+[2026-12-05 21:38:08.002] [info] [t1] orchestrator: reid calls=9, ok=9, failed=0, completed=3, mean=4.34ms, max=6.89ms, max_in_frame=1, enabled=true | identity known=0, seen_before=1, new_unknown=2, overlap_skipped=0, observe_skipped=0
+[2026-12-05 21:38:11.201] [info] [t1] depth: inferred=3010, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 21:38:12.962] [info] [t1] transmit: totals accepted=14, sent=14, transient_failures=0, auth_failures=0, dead_lettered=0, rejected_dropped=0, memory_dropped=0, encode_failed=0, big_record_discarded=0, store_pending=0
+[2026-12-05 21:38:12.974] [info] [t1] totals: reid calls=9, ok=9, failed=0, completed=3, mean=4.34ms, max=6.89ms, max_in_frame=1, enabled=true | identity known=0, seen_before=1, new_unknown=2, overlap_skipped=0, observe_skipped=0
+[2026-12-05 21:38:12.974] [info] [t1] totals: clip requested=9, completed=6, truncated=1, no_data=0, busy=0, open=0, merged=3, dup=0, ring=27.0s/1076 KB | packaged=6 (raw=0, verify_failed=0), mux max=22ms | spool pending=0 (0.0 MB, memory=0, dead=0, evicted=0, disk=ok) | uploaded=6 (12.1 MB), transient=0, unsupported=0, unauthorized=0, dead=0, last_lag=10.40s
+[2026-12-05 21:38:12.974] [info] [t1] totals: clip stay runs=3 (open=0), segments=9 (run_end=3, interrupted=0), stays covered=3 (open=0, capped=0, not covered=0), ended covered=3 / own clip=0, ids dropped=0 | packaged=9 (10.5 MB, mux_failed=0, verify_failed=0, queue_dropped=0), mux max=16ms | spool pending=0 (0.0 MB, memory=0, dead=0, evicted=0, disk=ok) | uploaded=9 (10.5 MB), transient=0, unsupported=0, unauthorized=0, dead=0 | init_changed=0
+[2026-12-05 18:31:04.057] [info] [t1] logger initialized (level=info)
+[2026-12-05 18:31:05.194] [info] [t1] depth: inferred=10, depth_frame_q=1, drop_depth_frame=2, depth_q=1
+[2026-12-05 18:31:05.916] [info] [t1] yolo: inferred=30, fps=21.10, yolo_frame_q=0, drop_yolo_frame=4, yolo_q=1, drop_yolo_q=0
+[2026-12-05 18:31:05.947] [info] [t1] orchestrator: joined=30, miss=3, stale=0, best_diff=33ms, yolo_q=0, depth_q=0, detection_q=1
+[2026-12-05 18:31:05.947] [info] [t1] orchestrator: reid calls=0, ok=0, failed=0, completed=0, mean=0.00ms, max=0.00ms, max_in_frame=0, enabled=true | identity known=0, seen_before=0, new_unknown=0, overlap_skipped=0, observe_skipped=0
+[2026-12-05 18:31:09.533] [info] [t1] clip: 1206 kbps, 29.2 pkt/s, avg 5.0 KB/pkt, gop=1.00s, keyframes=5, age frame=0.1ms packet=-82.1ms
+[2026-12-05 18:31:11.647] [info] [t1] event: UnknownDetected trk=0 identity=unknown event time 0.00s before judged
+[2026-12-05 18:31:11.659] [warning] [t1] transmit: server unavailable (grpc 14: unavailable) -> keeping events, retry with backoff 200..10000ms
+[2026-12-05 18:31:12.230] [info] [t1] event: Transit SETTLED trk=0 identity=unknown event time 3.30s before judged
+[2026-12-05 18:31:14.538] [info] [t1] clip: 1182 kbps, 29.8 pkt/s, avg 4.8 KB/pkt, gop=1.00s, keyframes=10, age frame=0.2ms packet=-82.4ms
+[2026-12-05 18:31:15.323] [info] [t1] event: UnknownDetected trk=0 identity=unknown event time 3.17s before judged
+[2026-12-05 18:31:16.524] [info] [t1] event: Loitering STARTED trk=0 identity=unknown event time 3.50s before judged
+[2026-12-05 18:31:18.159] [info] [t1] event: UnknownDetected trk=0 identity=unknown event time 2.10s before judged
+[2026-12-05 18:31:18.513] [info] [t1] depth: inferred=410, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 18:31:19.415] [info] [t1] event: Loitering STARTED trk=0 identity=unknown event time 3.50s before judged
+[2026-12-05 18:31:19.542] [info] [t1] clip: 1195 kbps, 30.0 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=15, age frame=0.2ms packet=-82.3ms
+[2026-12-05 18:31:24.547] [info] [t1] clip: 1208 kbps, 30.2 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=20, age frame=0.1ms packet=-82.6ms
+[2026-12-05 18:31:29.552] [info] [t1] clip: 1202 kbps, 30.0 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=25, age frame=0.1ms packet=-82.4ms
+[2026-12-05 18:31:31.846] [info] [t1] depth: inferred=810, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 18:31:34.556] [info] [t1] clip pipeline: clip requested=3, completed=3, truncated=1, no_data=0, busy=0, open=0, merged=0, dup=0, ring=27.8s/4116 KB | packaged=3 (raw=0, verify_failed=0), mux max=25ms | spool pending=3 (4.7 MB, memory=0, dead=0, evicted=0, disk=ok) | uploaded=0 (0.0 MB), transient=8, unsupported=0, unauthorized=0, dead=0, last_lag=0.00s
+[2026-12-05 18:31:34.556] [info] [t1] clip: 1201 kbps, 30.0 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=30, age frame=0.1ms packet=-82.3ms
+[2026-12-05 18:31:39.562] [info] [t1] clip: 1200 kbps, 30.0 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=35, age frame=0.1ms packet=-82.5ms
+[2026-12-05 18:31:44.567] [info] [t1] clip: 1212 kbps, 30.0 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=40, age frame=0.1ms packet=-83.6ms
+[2026-12-05 18:31:45.115] [info] [t1] event: Fall trk=0 identity=unknown event time 2.00s before judged
+[2026-12-05 18:31:45.180] [info] [t1] depth: inferred=1210, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 18:31:45.916] [info] [t1] yolo: inferred=1230, fps=29.69, yolo_frame_q=0, drop_yolo_frame=4, yolo_q=1, drop_yolo_q=0
+[2026-12-05 18:31:45.981] [info] [t1] orchestrator: joined=1230, miss=4, stale=0, best_diff=33ms, yolo_q=0, depth_q=0, detection_q=1
+[2026-12-05 18:31:45.981] [info] [t1] orchestrator: reid calls=9, ok=9, failed=0, completed=3, mean=6.13ms, max=20.72ms, max_in_frame=1, enabled=true | identity known=0, seen_before=0, new_unknown=3, overlap_skipped=0, observe_skipped=0
+[2026-12-05 18:31:48.280] [info] [t1] event: Loitering ENDED trk=0 identity=unknown event time 0.00s before judged
+[2026-12-05 18:31:49.572] [info] [t1] clip: 1190 kbps, 30.0 pkt/s, avg 4.8 KB/pkt, gop=1.00s, keyframes=45, age frame=0.1ms packet=-83.1ms
+[2026-12-05 18:31:54.576] [info] [t1] clip: 1220 kbps, 30.2 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=50, age frame=0.1ms packet=-82.7ms
+[2026-12-05 18:31:57.013] [info] [t1] graph: Fall rejected trk=0 transition=0.07s < 0.15s aspect 1.55 -> 0.73 descent=0.072 box=964x703+60+2 of 1280x720 edges=T upright=2/29
+[2026-12-05 18:31:58.513] [info] [t1] depth: inferred=1610, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 18:31:59.413] [info] [t1] event: Transit EXITED trk=0 identity=unknown event time 1.07s before judged
+[2026-12-05 18:31:59.581] [info] [t1] clip: 1172 kbps, 30.0 pkt/s, avg 4.8 KB/pkt, gop=1.00s, keyframes=55, age frame=0.1ms packet=-82.2ms
+[2026-12-05 18:31:59.748] [info] [t1] event: UnknownDetected trk=0 identity=unknown event time 0.00s before judged
+[2026-12-05 18:32:04.413] [info] [t1] event: Loitering ENDED trk=0 identity=unknown event time 0.00s before judged
+[2026-12-05 18:32:04.414] [info] [t1] event: Transit EXITED trk=0 identity=unknown event time 2.77s before judged
+[2026-12-05 18:32:04.585] [info] [t1] clip: 1207 kbps, 30.0 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=60, age frame=0.1ms packet=-82.2ms
+[2026-12-05 18:32:11.847] [info] [t1] depth: inferred=2010, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 18:32:14.594] [info] [t1] clip: 1218 kbps, 30.0 pkt/s, avg 5.0 KB/pkt, gop=1.00s, keyframes=70, age frame=0.1ms packet=-82.1ms
+[2026-12-05 18:32:18.380] [info] [t1] event: Loitering STARTED trk=0 identity=unknown event time 3.50s before judged
+[2026-12-05 18:32:19.599] [info] [t1] clip: 1170 kbps, 30.0 pkt/s, avg 4.8 KB/pkt, gop=1.00s, keyframes=75, age frame=0.1ms packet=-82.4ms
+[2026-12-05 18:32:24.604] [info] [t1] clip: 1231 kbps, 30.0 pkt/s, avg 5.0 KB/pkt, gop=1.00s, keyframes=80, age frame=0.1ms packet=-82.2ms
+[2026-12-05 18:32:24.914] [info] [t1] event: Transit SETTLED trk=0 identity=unknown event time 3.17s before judged
+[2026-12-05 18:32:25.180] [info] [t1] depth: inferred=2410, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 18:32:25.916] [info] [t1] yolo: inferred=2430, fps=29.84, yolo_frame_q=0, drop_yolo_frame=4, yolo_q=1, drop_yolo_q=0
+[2026-12-05 18:32:26.014] [info] [t1] orchestrator: joined=2430, miss=5, stale=0, best_diff=33ms, yolo_q=0, depth_q=0, detection_q=1
+[2026-12-05 18:32:26.014] [info] [t1] orchestrator: reid calls=21, ok=21, failed=0, completed=7, mean=4.80ms, max=20.72ms, max_in_frame=1, enabled=true | identity known=0, seen_before=3, new_unknown=4, overlap_skipped=0, observe_skipped=1
+[2026-12-05 18:32:29.037] [info] [t1] event: UnknownDetected trk=0 identity=unknown event time 0.00s before judged
+[2026-12-05 18:32:29.609] [info] [t1] clip: 1185 kbps, 30.2 pkt/s, avg 4.8 KB/pkt, gop=1.00s, keyframes=85, age frame=0.1ms packet=-82.3ms
+[2026-12-05 18:32:32.480] [info] [t1] event: Loitering STARTED trk=0 identity=unknown event time 3.50s before judged
+[2026-12-05 18:32:38.514] [info] [t1] depth: inferred=2810, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 18:32:45.913] [info] [t1] event: Loitering ENDED trk=0 identity=unknown event time 0.00s before judged
+[2026-12-05 18:32:47.314] [info] [t1] event: Fall trk=0 identity=unknown event time 2.00s before judged
+[2026-12-05 18:32:51.847] [info] [t1] depth: inferred=3210, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 18:32:54.532] [info] [t1] clip: 1162 kbps, 29.4 pkt/s, avg 4.8 KB/pkt, gop=1.00s, keyframes=110, age frame=0.1ms packet=-82.4ms
+[2026-12-05 18:33:05.180] [info] [t1] depth: inferred=3610, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 18:33:05.915] [info] [t1] yolo: inferred=3630, fps=29.90, yolo_frame_q=0, drop_yolo_frame=4, yolo_q=1, drop_yolo_q=0
+[2026-12-05 18:33:06.013] [info] [t1] orchestrator: joined=3630, miss=5, stale=0, best_diff=33ms, yolo_q=0, depth_q=0, detection_q=1
+[2026-12-05 18:33:06.013] [info] [t1] orchestrator: reid calls=27, ok=27, failed=0, completed=9, mean=4.54ms, max=20.72ms, max_in_frame=1, enabled=true | identity known=0, seen_before=4, new_unknown=5, overlap_skipped=0, observe_skipped=1
+[2026-12-05 18:33:09.545] [info] [t1] clip: 1211 kbps, 30.0 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=125, age frame=0.1ms packet=-82.2ms
+[2026-12-05 18:33:14.549] [info] [t1] clip: 1174 kbps, 30.0 pkt/s, avg 4.8 KB/pkt, gop=1.00s, keyframes=130, age frame=0.1ms packet=-82.2ms
+[2026-12-05 18:33:16.814] [info] [t1] event: Transit EXITED trk=0 identity=unknown event time 1.10s before judged
+[2026-12-05 18:33:18.347] [info] [t1] event: Loitering ENDED trk=0 identity=unknown event time 0.00s before judged
+[2026-12-05 18:33:18.513] [info] [t1] depth: inferred=4010, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 18:33:19.554] [info] [t1] clip: 1194 kbps, 30.0 pkt/s, avg 4.9 KB/pkt, gop=1.00s, keyframes=135, age frame=0.1ms packet=-82.0ms
+[2026-12-05 18:33:24.558] [info] [t1] clip: 1227 kbps, 30.0 pkt/s, avg 5.0 KB/pkt, gop=1.00s, keyframes=140, age frame=0.1ms packet=-81.8ms
+[2026-12-05 18:33:27.847] [info] [t1] event: Transit SETTLED trk=0 identity=unknown event time 3.73s before judged
+[2026-12-05 18:33:31.847] [info] [t1] depth: inferred=4410, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 18:33:34.569] [info] [t1] clip: 1176 kbps, 30.0 pkt/s, avg 4.8 KB/pkt, gop=1.00s, keyframes=150, age frame=0.1ms packet=-82.3ms
+[2026-12-05 18:33:35.814] [info] [t1] event: Loitering STARTED trk=0 identity=unknown event time 3.50s before judged
+[2026-12-05 18:33:40.447] [info] [t1] event: Loitering ENDED trk=0 identity=unknown event time 0.00s before judged
+[2026-12-05 18:33:40.447] [info] [t1] event: Transit EXITED trk=0 identity=unknown event time 0.90s before judged
+[2026-12-05 18:33:41.481] [info] [t1] event: Loitering STARTED trk=0 identity=unknown event time 3.50s before judged
+[2026-12-05 18:33:44.578] [info] [t1] clip: 1232 kbps, 30.0 pkt/s, avg 5.0 KB/pkt, gop=1.00s, keyframes=160, age frame=0.1ms packet=-82.4ms
+[2026-12-05 18:33:45.180] [info] [t1] depth: inferred=4810, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 18:33:45.916] [info] [t1] yolo: inferred=4830, fps=29.92, yolo_frame_q=0, drop_yolo_frame=4, yolo_q=1, drop_yolo_q=0
+[2026-12-05 18:33:46.047] [info] [t1] orchestrator: joined=4830, miss=6, stale=0, best_diff=33ms, yolo_q=0, depth_q=0, detection_q=1
+[2026-12-05 18:33:46.047] [info] [t1] orchestrator: reid calls=41, ok=41, failed=0, completed=13, mean=4.23ms, max=20.72ms, max_in_frame=1, enabled=true | identity known=0, seen_before=8, new_unknown=5, overlap_skipped=0, observe_skipped=2
+[2026-12-05 18:33:49.313] [info] [t1] event: Loitering ENDED trk=0 identity=unknown event time 0.00s before judged
+[2026-12-05 18:33:49.314] [info] [t1] event: Transit EXITED trk=0 identity=unknown event time 3.80s before judged
+[2026-12-05 18:33:49.582] [info] [t1] clip: 1159 kbps, 30.0 pkt/s, avg 4.7 KB/pkt, gop=1.00s, keyframes=165, age frame=0.1ms packet=-81.9ms
+[2026-12-05 18:33:54.587] [info] [t1] clip: 128 kbps, 30.0 pkt/s, avg 0.5 KB/pkt, gop=1.00s, keyframes=170, age frame=0.1ms packet=-83.5ms
+[2026-12-05 18:33:58.513] [info] [t1] depth: inferred=5210, depth_frame_q=0, drop_depth_frame=2, depth_q=1
+[2026-12-05 18:33:59.591] [info] [t1] clip: 13 kbps, 30.0 pkt/s, avg 0.1 KB/pkt, gop=1.00s, keyframes=175, age frame=0.1ms packet=-84.3ms
+[2026-12-05 18:34:10.014] [info] [t1] transmit: totals accepted=27, sent=0, transient_failures=23, auth_failures=0, dead_lettered=0, rejected_dropped=0, memory_dropped=0, encode_failed=0, big_record_discarded=0, store_pending=0
+[2026-12-05 18:34:10.021] [info] [t1] totals: reid calls=41, ok=41, failed=0, completed=13, mean=4.23ms, max=20.72ms, max_in_frame=1, enabled=true | identity known=0, seen_before=8, new_unknown=5, overlap_skipped=0, observe_skipped=2
+[2026-12-05 18:34:10.021] [info] [t1] totals: clip requested=16, completed=16, truncated=1, no_data=0, busy=0, open=0, merged=0, dup=0, ring=27.1s/1104 KB | packaged=16 (raw=0, verify_failed=0), mux max=26ms | spool pending=16 (29.7 MB, memory=0, dead=0, evicted=0, disk=ok) | uploaded=0 (0.0 MB), transient=29, unsupported=0, unauthorized=0, dead=0, last_lag=0.00s
+[2026-12-05 18:34:10.021] [info] [t1] totals: clip stay runs=4 (open=0), segments=17 (run_end=4, interrupted=0), stays covered=6 (open=0, capped=0, not covered=0), ended covered=6 / own clip=0, ids dropped=0 | packaged=17 (21.2 MB, mux_failed=0, verify_failed=0, queue_dropped=0), mux max=24ms | spool pending=17 (21.2 MB, memory=0, dead=0, evicted=0, disk=ok) | uploaded=0 (0.0 MB), transient=33, unsupported=0, unauthorized=0, dead=0 | init_changed=0

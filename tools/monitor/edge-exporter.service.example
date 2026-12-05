@@ -1,13 +1,15 @@
 # Example unit. Not installed by the build. Copy to /etc/systemd/system/edge-exporter.service
-# and fill the four <...> values. The pipeline does not depend on this unit.
+# and fill the <...> values. The pipeline does not depend on this unit.
+# --log points at ONE file. A directory is only safe when a single log in it is being written.
+# --from-end: a restarted exporter does not count the lines already in the file a second time.
 [Unit]
 Description=edge_capture metrics exporter (127.0.0.1:9477)
 After=network.target
 
 [Service]
 User=<user that can read the log and the spool>
-ExecStart=/usr/bin/python3 <repo>/tools/monitor/edge_exporter.py \
-    --log <log file or directory> --camera <camera label> \
+ExecStart=/usr/bin/python3 -B <checkout>/tools/monitor/edge_exporter.py \
+    --log <log file> --camera <camera label> --from-end \
     --spool <CLIP_SPOOL_DIR> --redis-prefix edge:<CAMERA_ID>
 Restart=on-failure
 RestartSec=5
@@ -18,6 +20,12 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=true
+# Further hardening. Try these before the evaluation, then uncomment: tegrastats and the
+# loopback sockets must keep working (jetson_tegrastats_up and edge_redis_up stay 1).
+#IPAddressDeny=any
+#IPAddressAllow=localhost
+#ProtectKernelTunables=true
+#RestrictAddressFamilies=AF_INET AF_UNIX
 
 [Install]
 WantedBy=multi-user.target

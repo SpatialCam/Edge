@@ -1,6 +1,6 @@
 // Grafana Alloy: scrape the local edge_exporter and push the numbers out.
 // Outbound HTTPS only; nothing listens for the outside. No logs are shipped.
-// The three values come from the environment (EnvironmentFile of alloy.service);
+// The four values come from the environment (EnvironmentFile of alloy.service);
 // they are never written in this file.
 // Check the function name against the installed Alloy version: `sys.env` in
 // current releases, `env` in older ones.
@@ -13,6 +13,11 @@ prometheus.scrape "edge" {
 }
 
 prometheus.remote_write "cloud" {
+  // one label on everything this device sends; the value is the fourth line of alloy.env
+  external_labels = {
+    camera = sys.env("EDGE_CAMERA_LABEL"),
+  }
+
   endpoint {
     url = sys.env("GRAFANA_PROM_URL")
     basic_auth {

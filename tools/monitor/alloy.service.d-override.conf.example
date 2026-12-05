@@ -1,7 +1,8 @@
 # Example drop-in for the packaged alloy.service:
 #   /etc/systemd/system/alloy.service.d/override.conf
-# /etc/spatialcam/alloy.env (root:root, mode 600) holds three lines:
-#   GRAFANA_PROM_URL=...   GRAFANA_PROM_USER=...   GRAFANA_PROM_TOKEN=...
+# /etc/spatialcam/alloy.env (root:root, mode 600) holds four lines:
+#   GRAFANA_PROM_URL=...  GRAFANA_PROM_USER=...  GRAFANA_PROM_TOKEN=...  EDGE_CAMERA_LABEL=...
+# systemd reads the file as root before it starts Alloy, so the alloy user needs no access to it.
 [Service]
 EnvironmentFile=/etc/spatialcam/alloy.env
 Nice=10
