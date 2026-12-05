@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 namespace edge::clip {
@@ -40,18 +41,33 @@ namespace edge::clip {
      *                   것으로는 버리지 않는다(돌아온 뒤의 실패만으로 stuck_max_transient 번을 채워야 한다).
      *                   증거가 없는 실패(조각만 올라가는 조용한 구간·진짜 단절·게이트를 공유하지 않음)는 세지 않고
      *                   지금처럼 backoff 재시도 — 단절을 "이 조각 탓"으로 읽지 않게.
+     *                 - accept 하나가 뒷받침하는 실패는 stuckPerAcceptCap = ceil(stuck_max_transient / 2) 번까지만 센다
+     *                   (20 → 10). 그 뒤의 실패는 다른 accept 가 올 때까지 세지 않는다. 그래서 stuck_max_transient ≥ 2 면
+     *                   서로 다른 accept 가 둘 이상 있어야 차고, 세어진 실패 가운데 floor(stuck_max_transient / 2) 번 이상은
+     *                   두 accept 사이(서버가 그 앞뒤로 답한 구간)의 것이다 — 첫 실패 → accept 한 번 → 진짜 단절로는
+     *                   차지 않는다. 재시도 간격으로는 이것을 보장할 수 없어 횟수로 막는다: 녹화 중에는 조각이 스풀에 들어올
+     *                   때마다(조각 길이마다) notify 가 backoff 대기를 끊고, 전송 중에 온 notify 는 다음 대기를 건너뛰게
+     *                   하므로 60 s 안의 실패 수가 설정(조각 길이 2–60 s)에 따라 달라진다.
+     *                   "다른 accept" = lastAccept 의 시각이 지금까지 세던 accept 의 시각과 다르다(steady_clock, 같은
+     *                   프로세스). 같은 시각에 찍힌 두 accept 는 하나로 본다(덜 세는 쪽). accept 가 실패 사이에 여러 번
+     *                   와도 실패 시점에 보이는 마지막 하나만 쓴다. 연속이 새로 시작되면 이 상태도 0 부터다.
+     *                   stuck_max_transient = 1 은 예외: 상한이 1 이라 accept 한 번 뒤의 실패 한 번으로 찬다(두 accept
+     *                   보장 없음 — "서버가 닿은 뒤 첫 실패에 버린다"를 고른 설정). 2 와 3 은 accept 둘이 필요하다.
      *                 - 한 번 버린 뒤에는 이 업로더의 업로드가 하나 성공(Ok)할 때까지 다시 버리지 않는다(잠금). 이벤트는
      *                   받는데 클립 경로만 죽은 서버에서 조각을 차례로 버리지 않게: 버리는 것은 조각 하나까지고,
      *                   그 뒤 조각은 보관·재시도한다(조건이 다시 차면 warn 한 번).
      *                 남는 한계:
-     *                 (1) 잘못 버리는 조각 하나: 이벤트는 받는데 클립 경로만 죽은 서버(또는 accept 직후마다 끊기는
-     *                     서버)에서는 멀쩡한 맨 앞 조각 하나가 dead/ 로 간다. 잠금은 메모리에만 있어 프로세스를 다시
-     *                     띄우면 하나 더 갈 수 있다. dead/ 의 조각은 자동으로 다시 보내지 않는다.
+     *                 (1) 잘못 버리는 조각 하나: 이벤트는 받는데 조각 업로드만 실패하는 동안에는 멀쩡한 맨 앞 조각 하나가
+     *                     dead/ 로 간다. 서버 고장이 아니어도 생긴다 — 느린 상향 회선(작은 이벤트 RPC 는 지나가고 큰 조각은
+     *                     stall·finish timeout 에 걸린다), 재시작 뒤 저장소가 늦게 올라오는 서버(이벤트는 받고 클립 저장만
+     *                     UNAVAILABLE). 잠금은 메모리에만 있어 프로세스를 다시 띄우면 하나 더 갈 수 있다. dead/ 의 조각은
+     *                     자동으로 다시 보내지 않는다.
      *                 (2) 풀리지 않는 막힘: 조용한 구간(이벤트 accept 없음)의 나쁜 조각은 증거가 쌓일 때까지,
      *                     잠금 중의 나쁜 조각(나쁜 조각이 둘 이어짐)은 맨 앞이 막고 있어 다른 조각이 성공할 수 없으므로
      *                     계속 막는다 — 풀리는 것은 재시작이나, 예전처럼 스풀 상한이 오래된 조각부터 버릴 때다.
-     *                 (3) accept 한 번이 뒷받침하는 실패는 stuck_evidence_max_age(60 s) 동안의 것뿐이다(backoff 상한
-     *                     10 s 에서 6 번 이하, 연속 시작 직후 10 번 이하 [계산]). 이벤트가 드물면 그만큼 늦게 찬다.
+     *                 (3) accept 한 번이 뒷받침하는 실패는 stuck_evidence_max_age(60 s) 동안의 것이고 그중에서도 상한
+     *                     (위)까지다. backoff 가 상한 10 s 에 있고 notify 가 없으면 60 s 에 6 번 이하 [계산]. 이벤트가
+     *                     드물면 그만큼 늦게 찬다.
      *   Unsupported → spool.retry(보관), unsupported_retry(60 s) 간격 — 서버가 클립을 구현하면 자동 재개
      *   Permanent   → spool.dead
      *   Unauthorized → spool.retry(보관), auth 간격(30 s → ×2 → 10 min) 동안 전송 보류. 새 클립 notify 로
@@ -91,6 +107,9 @@ namespace edge::clip {
             // 증거 뒤 몇 번 더 실패해도 세어지고, 오래전 성공을 지금의 도달 가능으로 읽지 않을 만큼 짧게.
             std::chrono::milliseconds stuck_evidence_max_age{60000};
         };
+        // accept 하나가 뒷받침할 수 있는 실패 수의 상한 = ceil(stuck_max_transient / 2). 2 이상이면 서로 다른 accept 가
+        // 둘 이상 있어야 stuck_max_transient 번이 찬다(1 은 상한 1 = accept 한 번으로 참. 위 "앞을 막는 클립").
+        static constexpr int stuckPerAcceptCap(int stuck_max_transient) { return stuck_max_transient - stuck_max_transient / 2; }
 
         struct Stats {
             std::uint64_t sent = 0, transient = 0, unsupported = 0, dead = 0, cancelled = 0, unauthorized = 0;
@@ -155,6 +174,9 @@ namespace edge::clip {
         int streak_count_ = 0;       // 이 연속의 실패 수(로그용)
         int streak_reachable_ = 0;   // 그중 서버 도달 증거가 있던 실패 수 — dead-letter 기준
         std::chrono::steady_clock::time_point streak_since_{};   // 이 연속의 첫 실패 시각
+        // 지금 세고 있는 accept(시각으로 구분)와 그 accept 로 센 실패 수 — stuckPerAcceptCap 까지. 연속과 함께 지운다.
+        std::optional<std::chrono::steady_clock::time_point> streak_accept_at_;
+        int streak_per_accept_ = 0;
         // 앞을 막는 클립을 한 번 버린 뒤의 잠금: 업로드 하나가 성공(Ok)할 때까지 다시 버리지 않는다.
         bool stuck_latched_ = false;
         bool stuck_latch_warned_ = false;   // 잠금 중 조건이 다시 찼다는 warn 은 잠금마다 한 번

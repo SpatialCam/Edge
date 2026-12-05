@@ -1987,7 +1987,11 @@ namespace {
             fill(spool, 3);
             u.step();                    // 첫 실패
             gate.accept(Clock::now());   // 그 뒤 다른 RPC(이벤트 전송·이벤트 클립)가 성공
-            for (int i = 1; i < N; ++i) u.step();   // 증거 뒤 N-1 번(첫 실패는 증거보다 앞이라 세지 않는다)
+            // 증거 뒤 N-1 번(첫 실패는 증거보다 앞이라 세지 않는다). accept 하나는 N/2 번까지만 뒷받침한다 → 중간에 하나 더
+            for (int i = 1; i < N; ++i) {
+                if (i == 1 + N / 2) gate.accept(Clock::now());
+                u.step();
+            }
             const auto before = u.stats();
             const bool kept = before.transient == static_cast<std::uint64_t>(N) && before.dead == 0 && spool.stats().pending == 3;
             u.step();                    // 증거 뒤 N 번째 실패
@@ -2021,8 +2025,11 @@ namespace {
             s.bad = name(1);
             u.step();                                    // s0 성공 → 연속 끝
             const bool sent0 = u.stats().sent == 1 && u.stats().dead == 0;
-            gate.accept(Clock::now());
-            for (int i = 0; i < N - 1; ++i) u.step();   // s1: N-1 번 실패(앞 조각의 횟수를 이어받지 않는다)
+            u.step();                                    // s1 첫 실패(증거보다 앞)
+            for (int i = 0; i < N - 1; ++i) {            // s1: 증거 뒤 N-1 번(앞 조각의 횟수를 이어받지 않는다)
+                gate.accept(Clock::now());
+                u.step();
+            }
             CHECK(sent0 && u.stats().dead == 0 && spool.stats().pending == 1,
                   "23c: a success ends the streak, the next segment starts from zero (dead %llu)", ull(u.stats().dead));
             // 같은 클립: 실패 N-1 → 다른 클립 성공 → 다시 실패. 횟수는 새로 세고, 이 업로더 자신의 성공은 증거가 아니다
@@ -2039,9 +2046,12 @@ namespace {
             u2.step();                                    // 새 클립이 먼저 나가 성공(자기 accept)
             const bool ok1 = u2.stats().sent == 1;
             for (int i = 0; i < 2 * N; ++i) u2.step();   // ev-bad 가 다시 N 번 넘게 실패 — 연속 시작 뒤의 증거가 없다
-            gate2.accept(Clock::now());
-            for (int i = 0; i < N - 1; ++i) u2.step();   // 증거 뒤 N-1 번
+            for (int i = 0; i < N - 1; ++i) {            // 증거 뒤 N-1 번
+                gate2.accept(Clock::now());
+                u2.step();
+            }
             const bool held = u2.stats().dead == 0 && evs.stats().pending == 1;
+            gate2.accept(Clock::now());
             u2.step();
             CHECK(ok1 && held && u2.stats().dead == 1 && u2.stats().stuck_dead == 1,
                   "23c: the count restarts after another clip's success and the uploader's own success is not evidence "
@@ -2176,6 +2186,122 @@ namespace {
             }
             CHECK(u.stats().unauthorized == 2 && u.stats().dead == 1 && spool.stats().pending == 1,
                   "23h: Unauthorized does not release the latch (dead %llu)", ull(u.stats().dead));
+        }
+        {   // i) accept 하나가 뒷받침하는 실패는 ceil(N/2) 번까지: 첫 실패 → accept 한 번 → 진짜 단절로는 버리지 않는다
+            LogCapture cap;
+            transmit::AuthGate gate;
+            clip::ClipSpool spool(mk("spool23i", true));
+            PerClipSender s;
+            s.all_bad = true;
+            clip::ClipUploader u(params(gate), spool, s);
+            fill(spool, 2);
+            u.step();                    // 첫 실패
+            gate.accept(Clock::now());   // 이벤트 하나가 받아들여졌다 → 그 뒤로 단절
+            for (int i = 0; i < 5 * N; ++i) u.step();
+            const auto st = u.stats();
+            CHECK(st.transient == 5u * N + 1 && st.dead == 0 && st.stuck_dead == 0 && spool.stats().pending == 2 &&
+                      spool.stats().dead == 0 && cap.count("-> dead-letter") == 0,
+                  "23i: one accept, then %d failures inside its lifetime -> kept (transient %llu, dead %llu)", 5 * N,
+                  ull(st.transient), ull(st.dead));
+            // k) 다른 accept 가 하나 더 오면 나머지를 채운다 → 정확히 하나만 dead-letter
+            gate.accept(Clock::now());
+            for (int i = 0; i < N - clip::ClipUploader::stuckPerAcceptCap(N) - 1; ++i) u.step();
+            const bool not_yet = u.stats().dead == 0;
+            u.step();                    // 두 번째 accept 뒤 N - ceil(N/2) 번째 = 세어진 N 번째
+            const auto at = u.stats();
+            for (int i = 0; i < 5 * N; ++i) {
+                gate.accept(Clock::now());
+                u.step();
+            }
+            CHECK(not_yet && at.dead == 1 && at.stuck_dead == 1 && u.stats().dead == 1 && spool.stats().pending == 1 &&
+                      spool.stats().dead == 1 && cap.count("-> dead-letter, moving on") == 1 &&
+                      cap.count(fmt::format(", {} of them while other requests reached the server", N)) == 1,
+                  "23k: a second, different accept completes the count -> exactly one dead-letter (held %d, dead %llu -> %llu)",
+                  not_yet, ull(at.dead), ull(u.stats().dead));
+        }
+        {   // k2) "다른 accept" 는 시각으로 구분한다: 같은 시각의 accept 는 같은 것(덜 센다), 시각이 바뀌면 다른 것
+            transmit::AuthGate gate;
+            clip::ClipSpool spool(mk("spool23k2", true));
+            PerClipSender s;
+            s.bad = name(0);
+            clip::ClipUploader u(params(gate), spool, s);
+            fill(spool, 2);
+            u.step();
+            const auto t = Clock::now();
+            for (int i = 0; i < 3 * N; ++i) {
+                gate.accept(t);          // 같은 시각이 다시 찍힌다
+                u.step();
+            }
+            const bool same_kept = u.stats().dead == 0 && spool.stats().pending == 2;
+            gate.accept(t + std::chrono::nanoseconds(1));
+            for (int i = 0; i < N; ++i) u.step();
+            CHECK(same_kept && u.stats().dead == 1 && u.stats().stuck_dead == 1,
+                  "23k: an accept with the same timestamp is the same accept, a later one is a different one (kept %d, dead %llu)",
+                  same_kept, ull(u.stats().dead));
+        }
+        {   // j) notify 가 backoff 대기를 끊는 경우(녹화 중: 조각이 스풀에 들어올 때마다): 재시도가 아무리 촘촘해도 accept 하나로는 버리지 않는다
+            transmit::AuthGate gate;
+            clip::ClipSpool spool(mk("spool23j", true));
+            PerClipSender s;
+            s.bad = name(0);
+            auto up = params(gate);
+            up.backoff_base = up.backoff_max = std::chrono::milliseconds(60000);   // notify 없이는 60 s 에 한 번
+            clip::ClipUploader u(up, spool, s);
+            fill(spool, 2);
+            // 전송 중에 온 notify(대기 전에 이미 서 있다): 다음 대기를 건너뛴다 — 건너뛰지 않으면 step 하나가 60 s 걸린다
+            const auto t0 = std::chrono::steady_clock::now();
+            u.notify();
+            u.step();                    // 첫 실패
+            gate.accept(Clock::now());   // 그 뒤의 accept 하나
+            for (int i = 0; i < 5 * N; ++i) {
+                u.notify();
+                u.step();
+            }
+            const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+            CHECK(took < std::chrono::milliseconds(30000) && u.stats().transient == 1u + 5u * N && u.stats().dead == 0 &&
+                      spool.stats().pending == 2,
+                  "23j: a notify before each wait skips the 60 s backoff (%d failures in %lld ms) and one accept still does "
+                  "not dead-letter (dead %llu)", 1 + 5 * N, static_cast<long long>(took.count()), ull(u.stats().dead));
+            // 워커 스레드로도 같다(같은 연속이 이어진다 — accept 는 위의 하나뿐)
+            const auto base = u.stats().transient;
+            u.start();
+            const bool first = waitUntil([&] { return u.stats().transient >= base + 1; }, std::chrono::milliseconds(5000));
+            // 전송 중이든 대기 중이든 계속 notify: 전송 중에 온 것은 남아서 다음 대기를 건너뛰게 한다
+            const bool many = waitUntil(
+                [&] {
+                    u.notify();
+                    return u.stats().transient >= base + 1u + 5u * N || u.stats().dead > 0;
+                },
+                std::chrono::milliseconds(10000));
+            const auto st = u.stats();
+            u.stop();
+            CHECK(first && many && st.transient >= base + 1u + 5u * N && st.dead == 0 && st.sent == 0 &&
+                      spool.stats().pending == 2 && spool.stats().dead == 0,
+                  "23j: with the worker running, notify cuts every backoff wait (%llu failures against a 60 s backoff); still "
+                  "the one accept -> kept (dead %llu)", ull(st.transient - base), ull(st.dead));
+        }
+        {   // l) 작은 값: 1 은 accept 한 번 뒤의 실패 한 번으로 찬다(상한 1). 2·3 은 서로 다른 accept 가 둘 필요하다
+            CHECK(clip::ClipUploader::stuckPerAcceptCap(1) == 1 && clip::ClipUploader::stuckPerAcceptCap(2) == 1 &&
+                      clip::ClipUploader::stuckPerAcceptCap(3) == 2 && clip::ClipUploader::stuckPerAcceptCap(20) == 10,
+                  "23l: per-accept cap is ceil(K/2): 1 -> 1, 2 -> 1, 3 -> 2, 20 -> 10");
+            for (const int k : {1, 2, 3}) {
+                transmit::AuthGate gate;
+                clip::ClipSpool spool(mk("spool23l" + std::to_string(k), true));
+                PerClipSender s;
+                s.bad = name(0);
+                auto up = params(gate);
+                up.stuck_max_transient = k;
+                clip::ClipUploader u(up, spool, s);
+                fill(spool, 2);
+                u.step();
+                gate.accept(Clock::now());
+                for (int i = 0; i < 3 * N; ++i) u.step();
+                const auto one = u.stats().dead;   // accept 하나: k = 1 만 버린다
+                gate.accept(Clock::now());
+                for (int i = 0; i < 3 * N; ++i) u.step();
+                CHECK(one == (k == 1 ? 1u : 0u) && u.stats().dead == 1 && u.stats().stuck_dead == 1,
+                      "23l: K=%d: dead after one accept %llu, after a second accept %llu", k, ull(one), ull(u.stats().dead));
+            }
         }
     }
 

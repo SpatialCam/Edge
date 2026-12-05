@@ -192,14 +192,28 @@ namespace edge::clip {
                 streak_count_ = 0;
                 streak_reachable_ = 0;
                 streak_since_ = now;
+                streak_accept_at_.reset();
+                streak_per_accept_ = 0;
             }
             ++streak_count_;
             // 앞을 막는 클립: 서버가 닿는다고 확인된 동안의 실패만 센다 = 이 연속이 시작된 뒤의 accept(공유 게이트 —
             // 이벤트 전송·이벤트 클립)가 지금부터 유효 시간 안에 있다. 증거보다 앞선 실패·증거 없는 실패는 세지 않는다
             // (단절일 수 있다 → 몇 번이든 보관·재시도. 헤더 주석).
+            // accept 하나가 뒷받침하는 실패는 stuckPerAcceptCap 번까지만 센다: 재시도 간격은 믿을 수 없다(녹화 중에는 조각이
+            // 스풀에 들어올 때마다 notify 가 backoff 대기를 끊는다) → 횟수로 막는다. accept 는 시각으로 구분한다 —
+            // lastAccept 값이 바뀌면 다른 accept, 같으면 같은 accept(같은 시각에 찍힌 두 accept 는 하나로 본다 = 덜 센다).
             if (p_.stuck_max_transient > 0) {
                 const auto ok_at = gate_->lastAccept();
-                if (ok_at && *ok_at > streak_since_ && now - *ok_at <= p_.stuck_evidence_max_age) ++streak_reachable_;
+                if (ok_at && *ok_at > streak_since_ && now - *ok_at <= p_.stuck_evidence_max_age) {
+                    if (!streak_accept_at_ || *streak_accept_at_ != *ok_at) {
+                        streak_accept_at_ = ok_at;
+                        streak_per_accept_ = 0;
+                    }
+                    if (streak_per_accept_ < stuckPerAcceptCap(p_.stuck_max_transient)) {
+                        ++streak_per_accept_;
+                        ++streak_reachable_;
+                    }
+                }
             }
             if (p_.stuck_max_transient > 0 && streak_reachable_ >= p_.stuck_max_transient) {
                 if (!stuck_latched_) {
