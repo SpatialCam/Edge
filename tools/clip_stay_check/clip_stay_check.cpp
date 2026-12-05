@@ -608,6 +608,28 @@ namespace {
             r.feedUntil(until_ms);
         };
         const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+        // 버린 뒤의 다음 체류(ep3, 60.0 s): 평소대로 새 run — 새 run id, index 0, 키프레임 시작. 버린 run 의 상태가 남지 않는다
+        const auto resume = [&u](Rig& r, const char* tag) {
+            const std::size_t n = r.segs.size();
+            const auto runs = r.stay.stats().runs;
+            r.feedUntil(62000);
+            CHECK(r.segs.size() == n && !r.stay.stats().run_open, "%s: later packets send nothing", tag);
+            CHECK(r.start("ep3", 60000) && r.stay.stats().runs == runs + 1 && r.stay.stats().run_open,
+                  "%s: the next stay opens a run as usual", tag);
+            r.feedUntil(64000);
+            CHECK(r.end("ep3", 61000) && r.segs.size() == n + 1 && !r.stay.stats().run_open && r.stay.stats().runs == runs + 1,
+                  "%s: that stay is covered and its run ends with one segment (%zu segments, runs %llu)", tag, r.segs.size(),
+                  u(r.stay.stats().runs));
+            if (r.segs.size() != n + 1 || r.segs.back().packets.empty()) return;
+            const auto& s = r.segs.back();
+            CHECK(s.index == 0 && s.run_id != r.segs[0].run_id && s.packets.front()->keyframe,
+                  "%s: a new run id, index 0, starts with a keyframe (%s-s%d)", tag, s.run_id.c_str(), s.index);
+            CHECK(s.end == End::RunEnd && s.start_ns == ms(57000) && s.run_base_ns == ms(57000) && s.end_ns == ms(63040) &&
+                      !s.truncated && episodes(s, {id("ep3")}),
+                  "%s: RUN_END 57.0 s .. 63.04 s on its own time base, not truncated, lists ep3 only", tag);
+            // 앞 run 의 Interrupted 조각(3 × 조각 길이)은 길이 조건 밖이다 → 그 뒤의 조각만 잰다
+            checkShape(std::vector<clip::RawSegment>(r.segs.begin() + 1, r.segs.end()), tag);
+        };
         {
             // 새 run(50.0 s)이 담은 것: 앞 run 이 덮은 채 끝난 ep1(until_ns 22.0 s 가 남아 있다) + 새 run 보다 앞에서 끝난 ep2
             Rig r;
@@ -621,9 +643,7 @@ namespace {
             CHECK(r.segs.size() == 1 && !st.run_open && st.runs == 1 && st.segments == 1 && st.run_end == 0,
                   "the new run covers nothing -> discarded without a segment, not counted (%zu segments, runs %llu, run_end %llu)",
                   r.segs.size(), u(st.runs), u(st.run_end));
-            r.feedUntil(62000);
-            CHECK(r.segs.size() == 1 && !r.stay.stats().run_open, "later packets send nothing");
-            CHECK(r.start("ep3", 60000) && r.stay.stats().runs == 2 && r.stay.stats().run_open, "the next stay opens a run as usual");
+            resume(r, "q1");
         }
         {
             // 순서만 반대: ep2 가 먼저 덮이지 않은 채 끝나고, 마지막으로 앞 run 이 덮은 ep1 이 틈 안에서 끝난다
@@ -637,6 +657,7 @@ namespace {
             CHECK(r.segs.size() == 1 && !st.run_open && st.runs == 1 && st.run_end == 0 && st.ended_covered == 1 &&
                       st.ended_uncovered == 1,
                   "same result in the other order: the new run is discarded (%zu segments, runs %llu)", r.segs.size(), u(st.runs));
+            resume(r, "q2");
         }
         {
             // 앞 run 체류의 POST 꼬리가 새 run 안까지 온다(until_ns 53.0 s > 50.0 s) → 버리지 않고 그 꼬리까지 RunEnd
@@ -667,6 +688,62 @@ namespace {
             r.feedUntil(62000);
             CHECK(r.segs.size() == 1 && r.stay.stats().runs == 1 && !r.stay.stats().run_open,
                   "the keyframe at 50.0 s starts nothing");
+            resume(r, "q4");
+        }
+        {
+            // 기다리는 중, 순서만 반대: ep2 가 먼저 덮이지 않은 채 끝나고(run 은 ep1 때문에 남는다), 마지막으로 열려 있던
+            // ep1 이 "덮임"으로 끝난다 → 같은 판정이 덮인 쪽 경로에서도 돈다: until_ns(22.0 s) <= 앞 run 을 닫은 시각(33.0 s)
+            Rig r;
+            waiting(r, 40000);
+            CHECK(r.start("ep2", 38000) && !r.end("ep2", 39000) && r.stay.stats().run_open && r.stay.stats().open_stays == 1,
+                  "while waiting: ep2 (no frame yet) ends not covered, the run keeps waiting for ep1");
+            CHECK(r.end("ep1", 20000), "ep1 (first run) ends covered: the last open stay closes while the run still waits");
+            const auto st = r.stay.stats();
+            CHECK(!st.run_open && st.runs == 1 && r.segs.size() == 1 && st.run_end == 0 && st.ended_covered == 1 &&
+                      st.ended_uncovered == 1,
+                  "its end + POST (22.0 s) is behind the first run's close (33.0 s) -> the waiting run is dropped, runs stays 1 "
+                  "(%llu)", u(st.runs));
+            resume(r, "q5");
+        }
+        {
+            // 같은 순서인데 ep1 의 꼬리(50.5 s)가 아직 앞에 있다 → 덮인 쪽 경로에서도 버리지 않고 기다린다
+            Rig r;
+            waiting(r, 49000);
+            CHECK(r.start("ep2", 45000) && !r.end("ep2", 46000) && r.end("ep1", 48500) && r.stay.stats().run_open &&
+                      r.stay.stats().runs == 1,
+                  "while waiting, ep1 ends last with its tail (50.5 s) still ahead: the run keeps waiting");
+            r.feedUntil(52000);
+            const auto st = r.stay.stats();
+            CHECK(r.segs.size() == 2 && !st.run_open && st.runs == 2 && st.run_end == 1,
+                  "the keyframe inside the tail starts the run that records it (%zu segments, runs %llu)", r.segs.size(),
+                  u(st.runs));
+            if (r.segs.size() == 2)
+                CHECK(r.segs[1].end == End::RunEnd && r.segs[1].index == 0 && r.segs[1].start_ns == ms(50000) &&
+                          r.segs[1].end_ns == ms(50520) && episodes(r.segs[1], {id("ep1")}),
+                      "RUN_END 50.0 s .. 50.52 s, lists ep1 only");
+        }
+        {
+            // 새 run 이 이미 Continues 조각을 내보냈으면 버리지 않는다: 덮을 구간이 없어도(until_ns 22.0 s, ep2 는 새 run 보다
+            // 앞에서 끝남) 닫는 조각이 있어야 한다 → 열린 조각의 첫 GOP 를 RunEnd 로
+            Rig r;
+            waiting(r, 40000);
+            CHECK(r.start("ep2", 38000) && r.end("ep1", 20000), "setup: ep2 joins while waiting, ep1 (first run) ends covered");
+            r.feedUntil(62000);
+            CHECK(r.segs.size() == 2 && r.segs[1].end == End::Continues && r.segs[1].index == 0 &&
+                      r.segs[1].start_ns == ms(50000) && r.segs[1].end_ns == ms(60000) && r.stay.stats().runs == 2,
+                  "setup: the new run already sent a CONTINUES segment [50,60)");
+            CHECK(!r.end("ep2", 47000), "ep2 ended before the new run (49.0 s <= 50.0 s): not covered");
+            const auto st = r.stay.stats();
+            CHECK(r.segs.size() == 3 && !st.run_open && st.runs == 2 && st.run_end == 1 && st.segments == 3,
+                  "the run is not discarded: it needs a closing segment (%zu segments, runs %llu, run_end %llu)", r.segs.size(),
+                  u(st.runs), u(st.run_end));
+            if (r.segs.size() == 3) {
+                const auto& s = r.segs[2];
+                CHECK(s.end == End::RunEnd && s.index == 1 && s.run_id == r.segs[1].run_id && s.start_ns == ms(60000) &&
+                          s.end_ns == ms(61000) && s.packets.size() == 25,
+                      "RUN_END index 1 of the same run, first GOP only [60,61) (%zu packets)", s.packets.size());
+                checkShape(std::vector<clip::RawSegment>(r.segs.begin() + 1, r.segs.end()), "q7");
+            }
         }
         {
             // 기다리는 중인데 앞 run 체류의 꼬리(50.5 s)가 아직 앞에 있다 → 기다린다. 꼬리 안에 키프레임(50.0 s)이 오면
