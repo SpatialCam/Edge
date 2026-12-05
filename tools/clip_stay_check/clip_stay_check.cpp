@@ -463,13 +463,43 @@ namespace {
         CHECK(!r.end("ep1", 18000), "end + POST (20.0 s) <= run start: not covered -> the ENDED requests its own clip");
         CHECK(r.stay.stats().ended_uncovered == 1 && r.stay.stats().ended_covered == 0 && r.stay.stats().open_stays == 0,
               "counted as uncovered");
+        // 그 체류뿐이던 run: 조각 없이 버린다(덮지 않는다고 한 체류를 적은 RunEnd 조각이 나가면 안 된다)
+        CHECK(r.segs.empty() && !r.stay.stats().run_open && r.stay.stats().segment_packets == 0,
+              "the run is discarded at once without a segment (%zu segments)", r.segs.size());
         r.feedUntil(30000);
         CHECK(!r.stay.stats().run_open, "the run does not stay open");
+        {
+            const auto st = r.stay.stats();
+            CHECK(r.segs.empty() && st.runs == 0 && st.segments == 0 && st.run_end == 0 && st.interrupted == 0,
+                  "later packets send nothing; a discarded run is not counted (runs %llu, segments %llu, run_end %llu)",
+                  static_cast<unsigned long long>(st.runs), static_cast<unsigned long long>(st.segments),
+                  static_cast<unsigned long long>(st.run_end));
+        }
+        CHECK(r.start("ep2", 26500) && r.stay.stats().runs == 1 && r.stay.stats().run_open,
+              "the next stay opens a run as usual");
         Rig q;
         q.t = ms(20000);
         q.feedUntil(25000);
         q.start("ep1", 6500);
         CHECK(q.end("ep1", 18040), "end + POST one frame into the run: covered");
+        // 같은 run 이 다른 체류를 덮었으면 버리지 않는다: 그 체류의 끝 + POST 까지 RunEnd 로 나간다
+        Rig k;
+        k.t = ms(20000);
+        k.feedUntil(25000);
+        k.start("ep1", 6500);
+        CHECK(k.start("ep2", 22000) && k.end("ep2", 23000), "a second stay joins the run and ends inside it: covered");
+        CHECK(!k.end("ep1", 18000) && k.segs.empty() && k.stay.stats().run_open,
+              "the first stay ended before the run: not covered, but the run is kept for the covered stay");
+        k.feedUntil(26000);
+        CHECK(k.segs.size() == 1 && !k.stay.stats().run_open && k.stay.stats().runs == 1 && k.stay.stats().run_end == 1,
+              "that run still ends with its segment (%zu segments)", k.segs.size());
+        if (k.segs.size() == 1) {
+            const auto& s = k.segs[0];
+            bool has2 = false;
+            for (const auto& e : s.episode_ids) has2 = has2 || e == id("ep2");
+            CHECK(s.end == End::RunEnd && s.index == 0 && s.start_ns == ms(20000) && s.end_ns == ms(25040) && has2,
+                  "RUN_END 20.0 s .. 25.04 s, lists the covered stay");
+        }
     }
 
     void testLostEndedEviction() {

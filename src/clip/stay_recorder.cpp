@@ -260,8 +260,18 @@ namespace edge::clip {
             spdlog::info("clip stay: {} ended before run {} begins -> not covered (its ENDED keeps its own clip)", episode_id,
                          run_->id);
             if (openCount() == 0) {
-                run_->closing = true;
-                if (run_->last_pts > run_->until_ns) finishRun();
+                Run& r = *run_;
+                if (r.next_index == 0 && r.until_ns == 0) {
+                    // 조각을 아직 하나도 내보내지 않았고(next_index 0) 이 run 이 덮은 체류도 없다(until_ns 0 = 덮인 채 끝났거나
+                    // capped 된 체류가 없음) → run 을 조각 없이 버린다. finishRun 으로 가면 덮지 않는다고 한 바로 그 체류를
+                    // episode_ids 에 적은 1-GOP RunEnd 조각이 나간다. 버린 run 은 runs 에 세지 않는다(runs = 조각을 낸 run).
+                    spdlog::info("clip stay: run {} discarded ({} packets, no stay to cover, no segment sent)", r.id, r.seg.size());
+                    if (!r.restart) --st_.runs;   // restart 대기 중인 새 run id 는 아직 세지 않았다
+                    run_.reset();
+                } else {
+                    r.closing = true;
+                    if (r.last_pts > r.until_ns) finishRun();
+                }
             }
             return false;
         }
