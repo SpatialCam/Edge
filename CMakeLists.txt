@@ -274,6 +274,12 @@ add_executable(face_check
 target_include_directories(face_check PRIVATE include ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(face_check PRIVATE ${OpenCV_LIBS})
 
+# depth–YOLO join 판정 자가 검증: 가짜 YOLO 큐 + 가짜 시계 → common::joinDepth (같은 프레임이 늦게 도착, timeout,
+# 느린 depth, 큐 drop) + 실제 BoundedQueue 의 front_apply·wait_nonempty_for. 헤더만 쓴다 — 외부 라이브러리 불필요.
+add_executable(join_check tools/join_check/join_check.cpp)
+target_include_directories(join_check PRIVATE include)
+target_link_libraries(join_check PRIVATE pthread)
+
 # 클립 병합 자가 검증(post-freeze D): 합성 패킷 → ClipRecorder → extra_event_ids. GStreamer·서버 불필요.
 add_executable(clip_merge_check
     tools/clip_merge_check/clip_merge_check.cpp

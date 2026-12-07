@@ -600,6 +600,12 @@ PipelineConfig PipelineConfig::from_env() {
     iw.restart_sec = get_env_opt_float("INPUT_RESTART_SEC", 1.0f, 600.0f).value_or(iw.restart_sec);
     spdlog::info("input watch: stall={:.1f}s, restart every {:.1f}s", iw.stall_sec, iw.restart_sec);
 
+    // ---- depth–YOLO join 대기 한도 ----
+    // 상한 200 ms: 그 이상 orchestrator 를 세우면 depth_q(2)가 넘쳐 depth 결과를 버리기 시작한다(30 fps 기준 6 프레임).
+    cfg.join_wait_ms = get_env_opt_int("JOIN_WAIT_MS", 0, 200).value_or(cfg.join_wait_ms);
+    spdlog::info("join: wait up to {} ms for the YOLO result of the same frame{}", cfg.join_wait_ms,
+                 cfg.join_wait_ms == 0 ? " (0 = nearest frame at once)" : "");
+
     // 1순위: 통째로 덮어쓰기. 클립을 쓰려면 문자열에 appsink name=clipsink 분기를 직접 넣어야 한다
     // (.env.example 의 Jetson 예시). 재시도용 fallback 은 만들 수 없음(사용자 문자열).
     std::string full = get_env("PIPELINE_STR", "");

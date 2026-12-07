@@ -5,6 +5,7 @@
 #include <queue>
 #include <atomic>
 #include <chrono>
+#include <utility>
 
 namespace edge::common {
 
@@ -94,6 +95,31 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (q_.empty()) return std::nullopt;
         return q_.front(); // copy
+    }
+
+    /**
+     * non-blocking 비파괴 조회의 복사 없는 형태: front 원소에 f 를 적용한 값만 돌려준다(비면 nullopt).
+     * f 는 잠금 안에서 불린다 → 필드 하나를 읽는 정도로 짧게, 이 큐를 다시 부르지 말 것.
+     */
+    template <typename F>
+    auto front_apply(F&& f) const -> std::optional<decltype(f(std::declval<const T&>()))> {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (q_.empty()) return std::nullopt;
+        return f(q_.front());
+    }
+
+    /**
+     * 원소가 생기거나 timeout 이 지날 때까지 기다린다(꺼내지 않음). shutdown 이면 바로 돌아온다.
+     * @return 돌아온 시점에 원소가 있으면 true.
+     *
+     * 용도: orchestrator 가 depth 를 들고 같은 프레임의 yolo 결과를 잠깐 기다릴 때(common/frame_join.hpp).
+     * 단일 소비자 전제 — 다른 소비자가 pop() 으로 같이 기다리면 notify_one 이 이쪽에만 올 수 있다.
+     */
+    template <typename Rep, typename Period>
+    bool wait_nonempty_for(const std::chrono::duration<Rep, Period>& timeout) {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait_for(lk, timeout, [this] { return !q_.empty() || shutdown_; });
+        return !q_.empty();
     }
 
     /**

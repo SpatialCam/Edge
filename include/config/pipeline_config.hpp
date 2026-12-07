@@ -23,6 +23,11 @@ struct PipelineConfig
         float restart_sec = 5.0f;   // 재시작 시도 간격 — SRS "5초 단위"
     };
     InputWatch input;
+    // ---- depth–YOLO join (common/frame_join.hpp) ----
+    // depth 결과가 먼저 왔을 때 같은 프레임의 YOLO 결과를 기다리는 한도(JOIN_WAIT_MS, 0–200).
+    // 0 = 기다리지 않음(가장 가까운 것과 바로 짝 = 이 설정이 생기기 전 동작). 기본 50 ms = 30 fps 에서 1.5 프레임:
+    // YOLO 가 한 프레임 안에 따라오면 같은 프레임과 짝이 되고, 못 따라오면 그만큼만 늦고 가장 가까운 것으로 간다.
+    int join_wait_ms = 50;
     // VIDEO_SOURCE=file 인가. 파일의 EOS 는 "입력이 끝남" → 재시작(같은 영상 재생 = 이벤트 중복)
     // 대신 정상 종료. PIPELINE_STR 은 소스를 알 수 없어 false(라이브 취급 = EOS 도 재시작).
     bool input_is_file = false;

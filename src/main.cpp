@@ -2,6 +2,7 @@
 #include "capture/frame_grabber.hpp"
 #include "common/dotenv.hpp"
 #include "common/bounded_queue.hpp"
+#include "common/frame_join.hpp"
 #include "common/worker.hpp"
 #include "common/logger.hpp"
 #include "common/frame_handle.hpp"
@@ -115,10 +116,6 @@ namespace {
     // 앞서간 경우만 걸러낸다.
     // ============================================================
     constexpr std::uint64_t kMaxStalenessNs = 300ULL * 1000ULL * 1000ULL; //300ms
-
-    inline std::uint64_t abs_diff(std::uint64_t a, std::uint64_t b) {
-        return (a > b) ? (a - b) : (b - a);
-    }
 
     // .env 값이 있으면 Params 필드를 덮는다. 덮었으면 true(오버라이드 개수 집계용).
    template <class T>
@@ -1021,9 +1018,10 @@ int main() {
     //   loitering 이벤트는 희소(분당 수 건)라 평상시엔 거의 안 참. 크게(256)
     //   잡아 지속적 네트워크 지연 시 백프레셔가 orchestrator(depth 페이스)로
     //   역류하지 않게 한다 — 전송 분리의 목적(성능 NFR 15fps 보호).
-    //   DropOldest: 큐가 가득 차는 장기 단절 시 오래된 이벤트부터 유실 +
-    //   .dropped() 로 계측. 이 유실 자체가 W9 RedisLocalCache(1시간 버퍼링)로
-    //   닫아야 할 신뢰성 NFR 의 남은 구멍 — 1차의 의도적 한계.
+    //   전송 워커(EventForwarder)는 서버 상태와 무관하게 이 큐를 바로 비워 보관소로 옮긴다(Redis outbox,
+    //   Redis 가 없으면 메모리) → 서버 단절만으로는 이 큐가 차지 않는다. 단절 중 보관·유실 상한은 보관소 쪽이다
+    //   (EVENT_STORE_MAX_PENDING, 메모리 보관은 이 큐의 capacity 와 같은 수).
+    //   DropOldest 는 전송 워커 자체가 밀릴 때(수용 = 직렬화·JPEG 인코딩·Redis 쓰기)의 안전판 — .dropped() 로 계측.
     common::BoundedQueue<graph::Event> event_queue(
         256,
         common::BoundedQueue<graph::Event>::DropPolicy::DropOldest);
@@ -1106,20 +1104,30 @@ int main() {
     // ----------------------------------------------
     // 5. Orchestrator — depth 트리거 frame_id join
     // ----------------------------------------------
-    // Worker<DepthResult> 라 depth_q.pop() 이 트리거(blocking). 핸들러
-    // 안에서 yolo_q 를 try_pop 으로 훑어 같은 시각의 yolo 를 짝짓는다.
-    //
-    // 매칭 규칙 (depth 가 페이스 메이커):
-    //   1) yolo_q 앞에서 try_pop. frame_id < depth_fid 인 yolo 는 depth 보다
-    //      과거라 이 depth 와 짝 안 됨 → 버림 (수위: depth_fid 가 기준선).
-    //   2) frame_id >= depth_fid 인 첫 yolo = 시간상 가장 가까운 후보 → 채택.
-    //   3) yolo_q 소진 시 후보 없음 → 이 depth 포기 (yolo 가 아직 depth_fid
-    //      까지 안 옴. 다음 depth 트리거로).
-    //   4) 채택된 yolo 와 depth 의 timestamp 차가 staleness 초과면 depth 버리고
-    //      yolo 단독 push (Selective Inference).
+    // Worker<DepthResult> 라 depth_q.pop() 이 트리거(blocking). 핸들러 안에서 common::joinDepth 가 yolo_q 에서
+    // 짝을 고른다 — 규칙은 common/frame_join.hpp (시험: tools/join_check):
+    //   - 같은 프레임(캡처 시각이 같음)의 yolo 가 있으면 그것과 짝(exact).
+    //   - yolo_q 가 비었으면 같은 프레임의 yolo 를 JOIN_WAIT_MS 까지 기다린다. Jetson 에서는 depth 결과가 같은
+    //     프레임의 yolo 결과보다 먼저 와서, 기다리지 않으면 늘 한 프레임 전 yolo 와 짝이 됐다(best_diff=33ms).
+    //   - 같은 프레임이 오지 않으면(yolo_q 에서 밀려남·한도 초과) 시각이 가장 가까운 yolo 로(nearest).
+    //     depth 가 yolo 보다 느린 구성(노트북)은 yolo_q 에 이미 미래 프레임이 있어 기다리지 않는다.
+    //   - 고른 yolo 와 depth 의 시각 차가 staleness(300 ms) 초과면 depth 를 붙이지 않고 yolo 단독으로
+    //     (Selective Inference). 후보가 없으면 이 depth 는 버린다(miss).
     //
     // 1:1 보장: depth 결과 1개당 yolo 1개 소비 → 같은 depth 재사용 없음.
-    int joined = 0, join_miss = 0, join_stale = 0;
+    int joined = 0;
+    common::JoinStats join_stats;   // orchestrator 스레드 전용 (종료 후 main 이 읽음)
+    common::JoinParams join_params;
+    join_params.wait = std::chrono::milliseconds(cfg.join_wait_ms);
+    join_params.max_staleness_ns = kMaxStalenessNs;
+    struct YoloSource {
+        common::BoundedQueue<inference::InferenceOutput>& q;
+        std::optional<std::uint64_t> frontTs() {
+            return q.front_apply([](const inference::InferenceOutput& o) { return o.timestamp_ns; });
+        }
+        std::optional<inference::InferenceOutput> pop() { return q.try_pop(); }
+        void waitNonEmpty(std::chrono::nanoseconds d) { q.wait_nonempty_for(d); }
+    } yolo_src{yolo_q};
     // 입력 끊김 컷 (SRS REQ-01 예외). 메인 루프가 끊김 시각(steady)을 쓰고, orchestrator 가 다음 처리 때
     // 적용한다(graph 는 orchestrator 스레드 전용이라 메인이 직접 부를 수 없다).
     //  - 적용: stgraph.endObservation() → 열린 Loitering episode 를 Ended 로 닫고 트랙을 비움
@@ -1154,40 +1162,25 @@ int main() {
             if (depth.wake_only) return;
             if (depth.timestamp_ns <= applied_cut_ns) { ++dropped_pre_cut; return; }
 
-            std::optional<inference::InferenceOutput> best;
-            std::uint64_t best_diff = UINT64_MAX;
-
-            while (true) {
-                auto front = yolo_q.peek();
-                if (!front) break; // yolo_q 빔
-
-                const std::uint64_t diff =
-                    abs_diff(front->timestamp_ns, depth.timestamp_ns);
-
-                if (!best || diff < best_diff) {
-                    // 더 가까움(또는 첫 후보) → 실제로 꺼내 채택.
-                    // 직전 best(더 과거)는 버려짐.
-                    best = yolo_q.try_pop();
-                    best_diff = diff;
-                }
-                else {
-                    // diff 가 늘기 시작 → ts 단조라 이후는 더 멀어짐.
-                    // front 는 더 미래의 yolo → 남겨서 다음 depth 가 사용.
-                    break;
-                }
-            }
-
-            if (!best) {
-                ++join_miss;
+            auto jr = common::joinDepth<inference::InferenceOutput>(
+                depth.timestamp_ns, yolo_src, join_params,
+                [](const inference::InferenceOutput& o) { return o.timestamp_ns; }, steadyNowNs);
+            if (jr.kind == common::JoinKind::Miss) {
+                join_stats.add(jr);   // yolo_q 가 비어 있었다(기다렸어도 오지 않음)
                 return;
-            } // yolo_q 비어있었음
+            }
+            std::optional<inference::InferenceOutput>& best = jr.yolo;
             if (best->timestamp_ns <= applied_cut_ns) {
                 // 컷 뒤에 도착한 끊김 이전 yolo(추론 중이던 것)뿐 → 짝 없음과 같다
                 ++dropped_pre_cut;
                 return;
             }
+            join_stats.add(jr);
+            const std::uint64_t best_diff =
+                static_cast<std::uint64_t>(jr.diff_ns < 0 ? -jr.diff_ns : jr.diff_ns);
+            const int frame_delta = best->frame_id - depth.frame_id;   // 로그용(0 = 같은 프레임, 음수 = yolo 가 과거)
 
-            if (best_diff <= kMaxStalenessNs) {
+            if (!jr.stale) {
                 best->depth_map = std::move(depth.depth_map); // join
                 best->depth_scale = depth.scale;
                 best->depth_pad_x = depth.pad_x;
@@ -1207,10 +1200,7 @@ int main() {
                     }
                 }
             }
-            else {
-                ++join_stale; // 가장 가까운 것도 너무 멈
-            }
-
+            // stale(가장 가까운 것도 너무 멈)이면 depth 없이 간다 — join_stats.stale 로 센다
 
             // 트랙 식별 + Re-ID + 시간축 이벤트 (depth 유무 무관, 2D box 기반)
             // best->frame: 원본 BGR (박스 좌표계와 같음). display 의 drawDetections 는
@@ -1254,11 +1244,18 @@ int main() {
             detection_queue.push(std::move(*best));
 
             if (++joined % 30 == 0) {
+                // 앞쪽 키(joined…detection_q)는 tools/monitor·tools/frag_stats 가 읽는다 → 순서·이름을 바꾸지 말고 뒤에 덧붙인다.
+                // dt·dframe = 이 줄의 짝 하나(yolo − depth, 음수 = yolo 가 과거 프레임), exact/older/newer·wait_* = 누계.
                 spdlog::info("orchestrator: joined={}, miss={}, stale={}, "
-                             "best_diff={}ms, yolo_q={}, depth_q={}, detection_q={}",
-                             joined, join_miss, join_stale,
+                             "best_diff={}ms, yolo_q={}, depth_q={}, detection_q={}, "
+                             "dt={}ms, dframe={}, exact={}, older={}, newer={}, waited={}, wait_timeout={}, "
+                             "wait_mean={:.1f}ms, wait_max={:.1f}ms",
+                             joined, join_stats.miss, join_stats.stale,
                              best_diff / 1000000ULL,
-                             yolo_q.size(), depth_q.size(), detection_queue.size());
+                             yolo_q.size(), depth_q.size(), detection_queue.size(),
+                             jr.diff_ns / 1000000LL, frame_delta, join_stats.exact, join_stats.older,
+                             join_stats.newer, join_stats.waited, join_stats.timeouts, join_stats.waitMeanMs(),
+                             join_stats.wait_max_ns / 1e6);
                 log_reid("orchestrator");
             }
         });
@@ -1678,7 +1675,11 @@ int main() {
     spdlog::info("totals: yolo_inferred={}, depth_inferred={}, "
                  "joined={}, miss={}, stale={}, displayed={}, transmitted={}",
                  yolo_inferred, depth_inferred,
-                 joined, join_miss, join_stale, displayed, transmitted);
+                 joined, join_stats.miss, join_stats.stale, displayed, transmitted);
+    spdlog::info("totals: join exact={}, older={}, newer={} (wait limit {} ms: waited={}, wait_timeout={}, "
+                 "wait_mean={:.1f}ms, wait_max={:.1f}ms), yolo results discarded by the join={}",
+                 join_stats.exact, join_stats.older, join_stats.newer, cfg.join_wait_ms, join_stats.waited,
+                 join_stats.timeouts, join_stats.waitMeanMs(), join_stats.wait_max_ns / 1e6, join_stats.discarded);
     spdlog::info("drops: yolo_frame={}, depth_frame={}, "
                  "yolo_q={}, depth_q={}, detection={}, event={}",
                  yolo_frame_queue.dropped(), depth_frame_queue.dropped(),
