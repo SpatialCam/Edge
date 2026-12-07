@@ -985,9 +985,9 @@ int main() {
         common::BoundedQueue<common::FrameHandle>::DropPolicy::DropOldest);
 
     // 추론 결과 큐 (워커 -> orchestrator)
-    //   yolo_q: yolo 가 더 빠르므로 여러 개 쌓일 수 있음. orchestrator 가
-    //           depth 페이스로 소비하며 과거(< depth_fid)를 버림. 크기 4 +
-    //           DropOldest = 못 따라가면 오래된 yolo 자동 폐기.
+    //   yolo_q: depth 가 느린 구성에서는 yolo 결과가 여러 개 쌓인다. orchestrator 가
+    //           depth 페이스로 소비하며 depth 보다 과거 시각의 것은 버리거나 가장 가까운 후보로 쓴다
+    //           (common/frame_join.hpp). 크기 4 + DropOldest = 못 따라가면 오래된 yolo 자동 폐기.
     //   depth_q: orchestrator 트리거. 버리면 그 트리거가 사라지므로 작게(2)
     //            두되 DropOldest 로 최신 우선.
     common::BoundedQueue<inference::InferenceOutput> yolo_q(
@@ -1102,7 +1102,7 @@ int main() {
         });
 
     // ----------------------------------------------
-    // 5. Orchestrator — depth 트리거 frame_id join
+    // 5. Orchestrator — depth 트리거 join (같은 프레임 = 같은 캡처 시각)
     // ----------------------------------------------
     // Worker<DepthResult> 라 depth_q.pop() 이 트리거(blocking). 핸들러 안에서 common::joinDepth 가 yolo_q 에서
     // 짝을 고른다 — 규칙은 common/frame_join.hpp (시험: tools/join_check):
@@ -1126,7 +1126,12 @@ int main() {
             return q.front_apply([](const inference::InferenceOutput& o) { return o.timestamp_ns; });
         }
         std::optional<inference::InferenceOutput> pop() { return q.try_pop(); }
-        void waitNonEmpty(std::chrono::nanoseconds d) { q.wait_nonempty_for(d); }
+        // false = 더 기다릴 것이 없다: 종료 중(g_running 이 내려감)이거나 큐가 닫힘 → 남은 depth 가 한도까지 기다리지 않는다
+        bool waitNonEmpty(std::chrono::nanoseconds d) {
+            if (!g_running.load()) return false;
+            q.wait_nonempty_for(d);
+            return g_running.load() && !q.is_shutdown();
+        }
     } yolo_src{yolo_q};
     // 입력 끊김 컷 (SRS REQ-01 예외). 메인 루프가 끊김 시각(steady)을 쓰고, orchestrator 가 다음 처리 때
     // 적용한다(graph 는 orchestrator 스레드 전용이라 메인이 직접 부를 수 없다).
@@ -1142,7 +1147,9 @@ int main() {
             apply_profile_sync();   // 프레임 사이: 받은 서버 변경을 갤러리·graph 에 (없으면 원자 플래그 확인뿐)
             if (const auto cut = input_cut_ns.load(); cut > applied_cut_ns) {
                 applied_cut_ns = cut;
-                // yolo_q 의 컷 이전 결과도 비운다 (아래 join 이 옛 yolo 를 집지 않게)
+                // yolo_q 의 컷 이전 결과도 비운다 (아래 join 이 옛 yolo 를 집지 않게).
+                // 한계: peek 과 try_pop 사이에 큐가 밀리면(가득 찬 순간의 push) 컷 이후 결과 하나를 꺼내 버릴 수 있다.
+                // 입력이 끊긴 직후라 yolo 가 새 결과를 거의 내지 않는 구간이고, 잃어도 프레임 하나다.
                 while (auto f = yolo_q.peek()) {
                     if (f->timestamp_ns > cut) break;
                     yolo_q.try_pop();
@@ -1172,6 +1179,7 @@ int main() {
             std::optional<inference::InferenceOutput>& best = jr.yolo;
             if (best->timestamp_ns <= applied_cut_ns) {
                 // 컷 뒤에 도착한 끊김 이전 yolo(추론 중이던 것)뿐 → 짝 없음과 같다
+                join_stats.addUnused(jr);   // 기다린 시간·버린 수는 센다(짝 종류에는 넣지 않는다)
                 ++dropped_pre_cut;
                 return;
             }

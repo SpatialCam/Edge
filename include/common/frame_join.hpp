@@ -17,14 +17,21 @@ namespace edge::common {
      * 규칙 (depth 가 페이스 메이커, YOLO 큐는 시각 오름차순):
      *   1) 앞의 YOLO 가 depth 보다 과거: 꺼내 들고 있는다(같은 프레임이 끝내 안 오면 이것이 가장 가까운 후보).
      *   2) 같은 시각: 그것과 짝(Exact). 들고 있던 과거 것은 버린다.
-     *   3) depth 보다 미래: 같은 프레임의 YOLO 는 오지 않는다(drop 됐거나 YOLO 가 건너뜀) → 들고 있는 것과 비교해
-     *      더 가까운 쪽(Nearest). 미래 쪽이 더 멀면 큐에 남겨 다음 depth 가 쓴다. 기다리지 않는다.
+     *   3) depth 보다 미래: 같은 프레임의 YOLO 는 오지 않는다(drop 됐거나 YOLO 가 건너뜀). 더 기다리지 않는다.
+     *      a) 기다린 적 없이 만났다(들어올 때 이미 큐에 있었다): 들고 있는 것과 비교해 더 가까운 쪽(Nearest).
+     *         미래 쪽이 더 멀면 큐에 남겨 다음 depth 가 쓴다.
+     *      b) 기다리던 중에 왔다: 꺼내지 않는다(그 YOLO 는 자기 depth 와 짝이 될 것). 들고 있는 과거 것으로(Nearest),
+     *         없으면 Miss — depth 결과 하나를 잃는 대신 다음 depth 부터 같은 프레임 짝으로 돌아온다.
      *   4) 큐가 비었다: 같은 프레임의 YOLO 가 아직 추론 중일 수 있다 → wait 한도까지 기다린다. 한도를 넘기면
-     *      들고 있는 과거 것으로(Nearest), 그것도 없으면 Miss.
+     *      들고 있는 과거 것으로(Nearest), 그것도 없으면 Miss. 큐가 닫혔으면(종료 중) 기다리지 않는다.
      *   거리가 같으면 과거 쪽(먼저 든 쪽)을 쓴다.
      *
      * wait = 0 이면 4) 에서 기다리지 않는다 = 이 판정이 들어오기 전의 "가장 가까운 것" 동작과 같다.
-     * depth 가 YOLO 보다 느린 구성(큐에 이미 미래 YOLO 가 있음)에서는 3) 으로 끝나 기다림이 생기지 않는다.
+     * depth 가 YOLO 보다 느린 구성(큐에 이미 미래 YOLO 가 있음)에서는 3a) 로 끝나 기다림이 생기지 않는다.
+     *
+     * 기다리는 동안 orchestrator 는 depth_q 를 비우지 못한다. depth_q 는 2 칸이라, YOLO 가 depth 보다 대략
+     * "두 프레임 + wait" 넘게 늦는 상태가 이어지면 매 depth 가 한도까지 기다리고 depth 결과가 밀려 버려진다
+     * (로그의 wait_timeout·drops: depth_q). 그때는 wait 를 0 으로.
      *
      * 큐는 DropOldest 라 앞을 본 뒤 꺼내는 사이에 앞 원소가 밀려날 수 있다 → 꺼낸 원소의 실제 시각으로 다시 분류한다.
      */
@@ -52,7 +59,8 @@ namespace edge::common {
      * @param src       YOLO 큐. 필요한 멤버:
      *                    std::optional<std::uint64_t> frontTs()   앞 원소의 시각(비파괴), 비면 nullopt
      *                    std::optional<Y> pop()                   앞 원소를 꺼냄(non-blocking)
-     *                    void waitNonEmpty(std::chrono::nanoseconds)  원소가 오거나 시간이 지날 때까지 대기
+     *                    bool waitNonEmpty(std::chrono::nanoseconds)  원소가 오거나 시간이 지날 때까지 대기.
+     *                                                             false = 더 오지 않는다(종료 중) → 기다림을 끝낸다
      * @param ts_of     Y → timestamp_ns
      * @param now_ns    단조 시계(ns). 시험에서 가짜 시계를 넣는다.
      */
@@ -77,10 +85,11 @@ namespace edge::common {
         const std::uint64_t wait_ns = p.wait.count() > 0 ? static_cast<std::uint64_t>(p.wait.count()) : 0;
         std::uint64_t wait_start = 0;
         bool exact = false;
+        bool closed = false;
         for (;;) {
             const std::optional<std::uint64_t> front = src.frontTs();
             if (!front) {
-                if (wait_ns == 0) break;
+                if (wait_ns == 0 || closed) break;
                 const std::uint64_t t = now_ns();
                 if (!r.waited) {
                     r.waited = true;
@@ -91,11 +100,19 @@ namespace edge::common {
                     r.timed_out = true;
                     break;
                 }
-                src.waitNonEmpty(std::chrono::nanoseconds(wait_ns - r.waited_ns));
+                // false = 더 오지 않는다(종료 중) → 남은 것이 없으면 한도까지 돌지 않고 끝낸다
+                if (!src.waitNonEmpty(std::chrono::nanoseconds(wait_ns - r.waited_ns))) closed = true;
                 continue;
             }
             if (*front > depth_ts) {
-                // 미래: 더 가까울 때만 꺼낸다. 어느 쪽이든 여기서 끝.
+                // 미래 프레임. 어느 쪽이든 여기서 끝.
+                // 기다리던 중에 온 것이면 꺼내지 않는다: 그 YOLO 는 곧 올 자기 depth 와 같은 프레임으로 짝이 된다.
+                // 꺼내 쓰면 다음 depth 가 짝을 잃고 다시 빈 큐를 기다려 그다음 프레임을 가져가고… 매 depth 가 한 프레임
+                // 미래와 짝이 되는 상태로 굳는다(YOLO 가 프레임 하나를 건너뛴 뒤). 들고 있는 과거 것이 있으면 그것으로,
+                // 없으면 이 depth 는 Miss.
+                if (r.waited) break;
+                // 들어올 때 이미 미래가 있었다(depth 가 YOLO 보다 느림): 더 가까울 때만 꺼낸다.
+                // 한계: 앞을 본 뒤 큐가 밀려 더 먼 것이 나오면 offer 가 그것을 버린다(큐가 가득 찬 순간에만).
                 if (!held || dist(*front) < dist(held_ts)) {
                     if (auto y = src.pop()) offer(std::move(*y));
                 }
@@ -155,6 +172,17 @@ namespace edge::common {
             if (r.kind == JoinKind::Exact) ++exact;
             else if (r.diff_ns < 0) ++older;
             else ++newer;
+        }
+        // 짝은 골랐지만 쓰지 않고 버린 경우(입력 컷 이전 결과): 기다림·버린 수만 센다(짝 종류에는 넣지 않는다).
+        template <class Y>
+        void addUnused(const JoinResult<Y>& r) {
+            if (r.waited) {
+                ++waited;
+                wait_total_ns += r.waited_ns;
+                if (r.waited_ns > wait_max_ns) wait_max_ns = r.waited_ns;
+            }
+            if (r.timed_out) ++timeouts;
+            discarded += r.discarded + (r.yolo ? 1 : 0);
         }
         double waitMeanMs() const { return waited ? wait_total_ns / 1e6 / static_cast<double>(waited) : 0.0; }
     };

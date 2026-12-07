@@ -49,8 +49,11 @@ namespace {
         std::size_t cap = 4;
         int waits = 0;
         int dropped = 0;
-        // 앞을 본 직후 한 번, 이 결과를 밀어 넣어 앞을 밀어낸다(peek 과 pop 사이의 DropOldest 모사)
+        // evict_at_peek 번째로 앞을 본 직후 한 번, 이 결과를 밀어 넣어 앞을 밀어낸다(peek 과 pop 사이의 DropOldest 모사)
         std::optional<Y> evict_after_peek;
+        int evict_at_peek = 1;
+        int peeks = 0;
+        bool closed = false;   // true = 큐가 닫혔다(종료 중): 기다리지 않고 false 를 돌려준다
 
         void pushOne(Y y) {
             if (q.size() >= cap) {
@@ -69,7 +72,7 @@ namespace {
             deliver();
             if (q.empty()) return std::nullopt;
             const std::uint64_t t = q.front().ts;
-            if (evict_after_peek) {
+            if (evict_after_peek && ++peeks == evict_at_peek) {
                 q.pop_front();
                 q.push_back(*evict_after_peek);
                 evict_after_peek.reset();
@@ -83,14 +86,16 @@ namespace {
             q.pop_front();
             return y;
         }
-        void waitNonEmpty(std::chrono::nanoseconds d) {
+        bool waitNonEmpty(std::chrono::nanoseconds d) {
             ++waits;
+            if (closed) return false;
             const std::uint64_t limit = *clock + static_cast<std::uint64_t>(d.count());
             if (!arrivals.empty() && arrivals.front().first <= limit)
                 *clock = std::max(*clock, arrivals.front().first);
             else
                 *clock = limit;
             deliver();
+            return true;
         }
     };
 
@@ -223,6 +228,38 @@ namespace {
                       r.waited_ns == 5 * kMs && s.q.size() == 1,
                   "a newer frame arrives while waiting -> stop waiting, nearest (older on a tie), newer stays");
         }
+        {
+            // 들고 있는 것 없이 기다리던 중 미래 프레임이 왔다: 꺼내지 않는다(그 YOLO 는 자기 depth 와 짝이 된다)
+            std::uint64_t clk = 1000 * kMs;
+            FakeSrc s(&clk);
+            s.arrivals = {{1038 * kMs, {133 * kMs}}};
+            const auto r = run(100 * kMs, s, 50, &clk);
+            check(r.kind == JoinKind::Miss && !r.yolo && r.waited && !r.timed_out && r.waited_ns == 38 * kMs,
+                  "empty queue, a newer frame arrives while waiting -> miss, not the newer frame");
+            check(s.q.size() == 1 && s.q.front().ts == 133 * kMs, "  the newer frame stays for its own depth");
+        }
+        {
+            // 기다리던 중 온 미래 프레임이 들고 있는 것보다 가까워도 꺼내지 않는다
+            std::uint64_t clk = 1000 * kMs;
+            FakeSrc s(&clk);
+            s.q = {{30 * kMs}};
+            s.arrivals = {{1005 * kMs, {110 * kMs}}};
+            const auto r = run(100 * kMs, s, 50, &clk);
+            check(r.kind == JoinKind::Nearest && r.yolo->ts == 30 * kMs && r.waited && s.q.size() == 1 &&
+                      s.q.front().ts == 110 * kMs,
+                  "a nearer newer frame arrives while waiting -> still the held older one, newer stays");
+        }
+        {
+            // 큐가 닫혔다(종료 중): 한도까지 돌지 않는다
+            std::uint64_t clk = 1000 * kMs;
+            FakeSrc s(&clk);
+            s.q = {{67 * kMs}};
+            s.closed = true;
+            const auto r = run(100 * kMs, s, 50, &clk);
+            check(r.kind == JoinKind::Nearest && r.yolo->ts == 67 * kMs && !r.timed_out && s.waits == 1 &&
+                      clk == 1000 * kMs,
+                  "queue closed while waiting -> nearest at once, one wait call, no spin to the limit");
+        }
     }
 
     void staleAndDrop() {
@@ -263,59 +300,138 @@ namespace {
             check(r.kind == JoinKind::Nearest && r.diff_ns == 33 * static_cast<std::int64_t>(kMs),
                   "same frame evicted between look and take -> nearest, not exact");
         }
+        {
+            // 알려진 한계: 미래 쪽이 더 가까워 꺼냈는데 그 사이 큐가 밀려 더 먼 것이 나왔다 → 들고 있던 것을 쓰고
+            // 꺼낸 것은 버린다(큐가 가득 찬 순간에만 생긴다)
+            std::uint64_t clk = 0;
+            FakeSrc s(&clk);
+            s.cap = 2;
+            s.q = {{95 * kMs}, {104 * kMs}};
+            s.evict_after_peek = Y{150 * kMs};
+            s.evict_at_peek = 2;
+            const auto r = run(100 * kMs, s, 50, &clk);
+            check(r.kind == JoinKind::Nearest && r.yolo->ts == 95 * kMs && r.discarded == 1 && s.q.empty(),
+                  "newer front evicted between look and take, the taken one is farther -> held one used, taken one lost");
+        }
     }
 
-    // 30 fps 흐름. depth 결과는 캡처 + depth_lat 에, YOLO 결과는 캡처 + yolo_lat 에 나온다.
-    // depth_every: depth 가 처리하는 프레임 간격(느린 depth 는 사이 프레임을 건너뛴다).
-    JoinStats stream(std::uint64_t wait_ms, std::uint64_t depth_lat_ms, std::uint64_t yolo_lat_ms, int depth_every,
-                     int frames) {
+    // 30 fps 흐름을 orchestrator 처럼 돌린다.
+    //   depth 결과는 캡처 + depth_lat 에 depth_q(2 칸, DropOldest)로, YOLO 결과는 캡처 + yolo_lat 에 yolo 큐(4 칸)로 온다.
+    //   orchestrator 는 depth_q 에서 하나씩 꺼내 join 하고(기다리면 그만큼 시계가 간다) handler_ms 동안 처리한다.
+    //   depth_every: depth 가 처리하는 프레임 간격(느린 depth 는 사이 프레임을 건너뛴다). skip: YOLO 가 내지 않는 프레임.
+    struct StreamOut {
+        JoinStats st;
+        int depth_results = 0;
+        int depth_dropped = 0;   // depth_q 에서 밀려난 depth 결과
+        int exact_after_skip = 0, pairs_after_skip = 0;   // skip 프레임 뒤의 depth 들
+    };
+    StreamOut stream(std::uint64_t wait_ms, std::uint64_t depth_lat_ms, std::uint64_t yolo_lat_ms, int depth_every,
+                     int frames, std::uint64_t handler_ms = 0, int skip = -1) {
         std::uint64_t clk = 0;
         FakeSrc s(&clk);
         const std::uint64_t period = 33 * kMs;
         for (int k = 0; k < frames + 16; ++k)
-            s.arrivals.push_back({k * period + yolo_lat_ms * kMs, {k * period}});
-        JoinStats st;
-        for (int k = 0; k < frames; k += depth_every) {
-            const std::uint64_t ready = k * period + depth_lat_ms * kMs;
-            if (clk < ready) clk = ready;   // orchestrator 가 앞 depth 를 처리하느라 늦으면 그 시각부터
-            const auto r = run(k * period, s, wait_ms, &clk);
-            st.add(r);
+            if (k != skip) s.arrivals.push_back({k * period + yolo_lat_ms * kMs, {k * period}});
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> depth;   // (도착 시각, 캡처 시각)
+        for (int k = 0; k < frames; k += depth_every) depth.push_back({k * period + depth_lat_ms * kMs, k * period});
+        StreamOut o;
+        o.depth_results = static_cast<int>(depth.size());
+        std::deque<std::uint64_t> dq;
+        std::size_t next = 0;
+        for (;;) {
+            while (next < depth.size() && depth[next].first <= clk) {
+                if (dq.size() >= 2) {
+                    dq.pop_front();
+                    ++o.depth_dropped;
+                }
+                dq.push_back(depth[next++].second);
+            }
+            if (dq.empty()) {
+                if (next >= depth.size()) break;
+                clk = depth[next].first;   // 다음 depth 결과가 올 때까지 쉰다
+                continue;
+            }
+            const std::uint64_t d = dq.front();
+            dq.pop_front();
+            const auto r = run(d, s, wait_ms, &clk);
+            o.st.add(r);
+            if (skip >= 0 && d > static_cast<std::uint64_t>(skip) * period) {
+                ++o.pairs_after_skip;
+                if (r.kind == JoinKind::Exact) ++o.exact_after_skip;
+            }
+            clk += handler_ms * kMs;
         }
-        return st;
+        return o;
     }
 
     void streams() {
-        std::printf("6) 30 fps streams\n");
+        std::printf("6) 30 fps streams (depth_q of 2, YOLO queue of 4)\n");
         {
             // Jetson 형: depth 결과가 같은 프레임의 YOLO 결과보다 5 ms 먼저
-            const auto a = stream(0, 20, 25, 1, 100);
+            const auto a = stream(0, 20, 25, 1, 100, 5).st;
             check(a.exact == 0 && a.older == 99 && a.miss == 1 && a.waited == 0,
                   "depth 5 ms ahead, wait 0 -> never the same frame (99 older, first one a miss)");
-            const auto b = stream(50, 20, 25, 1, 100);
-            check(b.exact == 100 && b.older == 0 && b.newer == 0 && b.miss == 0 && b.timeouts == 0,
-                  "depth 5 ms ahead, wait 50 -> every pair is the same frame");
+            const auto o = stream(50, 20, 25, 1, 100, 5);
+            const auto& b = o.st;
+            check(b.exact == 100 && b.older == 0 && b.newer == 0 && b.miss == 0 && b.timeouts == 0 && o.depth_dropped == 0,
+                  "depth 5 ms ahead, wait 50 -> every pair is the same frame, no depth result dropped");
             check(b.waited == 100 && b.wait_max_ns == 5 * kMs, "  each waits 5 ms, never the limit");
         }
         {
+            // YOLO 가 프레임 하나(40)를 내지 않는다: 그 depth 하나만 잃고 다음부터 같은 프레임으로 돌아온다.
+            // (기다리던 중 온 미래 프레임을 가져가면 이후 모든 depth 가 한 프레임 미래와 짝이 된다 — newer 가 59.)
+            const auto o = stream(50, 20, 25, 1, 100, 5, 40);
+            const auto& b = o.st;
+            check(b.newer == 0 && b.older == 0, "YOLO skips one frame, wait 50 -> no pair with a later frame afterwards");
+            check(b.miss == 1 && b.exact == 99 && o.pairs_after_skip == 59 && o.exact_after_skip == 59,
+                  "  one miss (the skipped frame), all 59 depth results after it are exact again");
+            check(b.timeouts == 0 && b.wait_max_ns == 38 * kMs && o.depth_dropped == 0,
+                  "  the skipped frame waits 38 ms (until the next YOLO result), no depth result dropped");
+        }
+        {
+            // 같은 건너뜀, wait 0: 수정 전 동작 그대로(한 프레임 과거와 짝, 건너뛴 곳에서 한 번 더 miss)
+            const auto b = stream(0, 20, 25, 1, 100, 5, 40).st;
+            check(b.exact == 0 && b.newer == 0 && b.older == 98 && b.miss == 2, "YOLO skips one frame, wait 0 -> 98 older, 2 misses");
+        }
+        {
             // YOLO 가 depth 보다 먼저: 기다릴 일이 없다
-            const auto a = stream(50, 25, 10, 1, 100);
+            const auto a = stream(50, 25, 10, 1, 100, 5).st;
             check(a.exact == 100 && a.waited == 0, "YOLO ahead of depth -> exact without waiting");
         }
         {
             // 노트북 형: depth 233 ms(7 프레임마다 하나), YOLO 10 ms. 큐(4)에는 미래 프레임만 남는다
-            const auto a = stream(0, 233, 10, 7, 210);
-            const auto b = stream(50, 233, 10, 7, 210);
+            const auto a = stream(0, 233, 10, 7, 210, 5).st;
+            const auto b = stream(50, 233, 10, 7, 210, 5).st;
             check(b.waited == 0 && b.timeouts == 0, "slow depth (233 ms): the wait limit is never used");
             check(a.exact == b.exact && a.older == b.older && a.newer == b.newer && a.miss == b.miss && a.stale == b.stale,
                   "  same pairs with wait 0 and wait 50");
             check(b.newer == 30 && b.stale == 0, "  30 depth results, each with the nearest newer frame, none stale");
         }
         {
-            // YOLO 가 한도보다 늦다(80 ms 뒤): 어떤 기다림도 한도를 넘지 않고, depth 마다 답이 나온다.
-            // (orchestrator 가 밀리면서 뒤쪽 depth 는 같은 프레임을 만나기도 한다 → exact 수는 단언하지 않는다.)
-            const auto a = stream(50, 20, 100, 1, 60);
-            check(a.timeouts > 0 && a.wait_max_ns == 50 * kMs && a.exact + a.older + a.newer + a.miss == 60,
-                  "YOLO 80 ms behind depth: no wait exceeds the limit, every depth is answered");
+            // YOLO 가 depth 보다 80 ms 늦다(한도 50 ms 보다 큼): orchestrator 가 밀리는 만큼 depth_q(2 칸 = 약 66 ms)가
+            // 받아 주므로, 처음 몇 개만 한도에 걸리고 그 뒤로는 같은 프레임과 짝이 된다. depth 결과를 버리지 않는다.
+            const auto o = stream(50, 20, 100, 1, 300, 5);
+            check(o.st.wait_max_ns <= 50 * kMs && o.depth_dropped == 0 && o.st.exact >= 290 && o.st.timeouts <= 5,
+                  "YOLO 80 ms behind depth: absorbed by depth_q, pairs settle on the same frame, no depth result dropped");
+        }
+        {
+            // YOLO 가 depth 보다 180 ms 늦다(depth_q 가 받아 주는 약 66 ms + 한도 50 ms 를 넘음): 매 depth 가 한도까지
+            // 기다리고 depth 결과가 밀려 버려진다 — 이 구성에서 wait 의 비용. 수치는 이 모형의 것이다(실측 아님).
+            const auto o = stream(50, 20, 200, 1, 300, 5);
+            const auto& a = o.st;
+            const std::uint64_t answered = a.exact + a.older + a.newer + a.miss;
+            std::printf("      YOLO 180 ms behind, wait 50: answered=%llu (exact=%llu older=%llu newer=%llu miss=%llu), "
+                        "depth dropped=%d of %d, timeouts=%llu, wait mean=%.1f ms\n",
+                        static_cast<unsigned long long>(answered), static_cast<unsigned long long>(a.exact),
+                        static_cast<unsigned long long>(a.older), static_cast<unsigned long long>(a.newer),
+                        static_cast<unsigned long long>(a.miss), o.depth_dropped, o.depth_results,
+                        static_cast<unsigned long long>(a.timeouts), a.waitMeanMs());
+            check(a.wait_max_ns <= 50 * kMs && answered + o.depth_dropped == static_cast<std::uint64_t>(o.depth_results),
+                  "YOLO 180 ms behind depth: no wait exceeds the limit, every depth result is answered or dropped by depth_q");
+            check(o.depth_dropped > 0 && a.timeouts > 100,
+                  "  most waits hit the limit and depth results are dropped (the cost of waiting when YOLO lags this far)");
+            const auto z = stream(0, 20, 200, 1, 300, 5);
+            check(z.depth_dropped == 0 && z.st.waited == 0, "  with wait 0 the same stream drops no depth result");
         }
     }
 
@@ -328,7 +444,10 @@ namespace {
                 return q.front_apply([](const Y& y) { return y.ts; });
             }
             std::optional<Y> pop() { return q.try_pop(); }
-            void waitNonEmpty(std::chrono::nanoseconds d) { q.wait_nonempty_for(d); }
+            bool waitNonEmpty(std::chrono::nanoseconds d) {
+                q.wait_nonempty_for(d);
+                return !q.is_shutdown();
+            }
         };
         const auto now = [] {
             return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -387,6 +506,52 @@ namespace {
             const auto r = joinDepth<Y>(100 * kMs, s, p, [](const Y& y) { return y.ts; }, now);
             check(r.kind == JoinKind::Nearest && r.timed_out && r.waited_ns >= 20 * kMs && r.yolo->ts == 67 * kMs,
                   "nothing arrives -> nearest after the limit");
+        }
+        {
+            // 기다리는 중 큐가 닫힌다(종료): 한도(2 s)까지 가지 않는다
+            Q q(4, Q::DropPolicy::DropOldest);
+            Src s{q};
+            std::thread t([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                q.shutdown();
+            });
+            JoinParams p;
+            p.wait = std::chrono::milliseconds(2000);
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto r = joinDepth<Y>(100 * kMs, s, p, [](const Y& y) { return y.ts; }, now);
+            const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            t.join();
+            check(r.kind == JoinKind::Miss && !r.timed_out && ms < 1000.0, "shutdown while waiting -> returns at once, miss");
+        }
+        {
+            // 다른 스레드가 가득 찬 큐(4)에 계속 밀어 넣는 중의 join: 조회와 꺼냄 사이에 앞이 바뀌어도
+            // 같은 결과를 두 번 주지 않고, exact 는 시각이 같을 때만이다.
+            Q q(4, Q::DropPolicy::DropOldest);
+            Src s{q};
+            constexpr std::uint64_t kN = 200000;
+            std::thread t([&] {
+                for (std::uint64_t i = 1; i <= kN; ++i) q.push({i * kMs});
+            });
+            JoinParams p;
+            p.wait = std::chrono::milliseconds(1);
+            std::uint64_t last = 0, joins = 0, exact = 0;
+            bool order_ok = true, kind_ok = true, diff_ok = true;
+            while (last < kN * kMs) {
+                const std::uint64_t d = last + kMs;   // 방금 받은 것의 다음 프레임을 depth 로
+                const auto r = joinDepth<Y>(d, s, p, [](const Y& y) { return y.ts; }, now);
+                if (!r.yolo) continue;
+                ++joins;
+                if (r.yolo->ts <= last) order_ok = false;
+                if ((r.kind == JoinKind::Exact) != (r.yolo->ts == d)) kind_ok = false;
+                if (r.diff_ns != static_cast<std::int64_t>(r.yolo->ts) - static_cast<std::int64_t>(d)) diff_ok = false;
+                if (r.kind == JoinKind::Exact) ++exact;
+                last = r.yolo->ts;
+            }
+            t.join();
+            std::printf("      %llu joins against a pushing thread (%llu exact, queue dropped %zu)\n",
+                        static_cast<unsigned long long>(joins), static_cast<unsigned long long>(exact), q.dropped());
+            check(order_ok, "joins against a pushing thread: results come out once, in order");
+            check(kind_ok && diff_ok, "  exact only when the timestamps are equal, diff matches the result taken");
         }
     }
 

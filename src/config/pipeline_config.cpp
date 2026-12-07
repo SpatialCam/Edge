@@ -601,7 +601,9 @@ PipelineConfig PipelineConfig::from_env() {
     spdlog::info("input watch: stall={:.1f}s, restart every {:.1f}s", iw.stall_sec, iw.restart_sec);
 
     // ---- depth–YOLO join 대기 한도 ----
-    // 상한 200 ms: 그 이상 orchestrator 를 세우면 depth_q(2)가 넘쳐 depth 결과를 버리기 시작한다(30 fps 기준 6 프레임).
+    // 범위 0–200. 범위 밖·숫자가 아닌 값은 warn 후 기본값 50 을 쓴다(잘라 맞추지 않는다) → 아래 기동 로그로 확인할 것.
+    // 기다리는 동안 orchestrator 는 depth_q(2 칸)를 비우지 못한다: 30 fps 에서 약 2 프레임(66 ms)만 서 있어도 넘친다.
+    // 기다림이 실제로 그만큼 길어지는 것은 YOLO 가 늦을 때뿐이지만, 100 이상은 timeout 한 번마다 depth 결과를 버린다.
     cfg.join_wait_ms = get_env_opt_int("JOIN_WAIT_MS", 0, 200).value_or(cfg.join_wait_ms);
     spdlog::info("join: wait up to {} ms for the YOLO result of the same frame{}", cfg.join_wait_ms,
                  cfg.join_wait_ms == 0 ? " (0 = nearest frame at once)" : "");

@@ -88,8 +88,10 @@ public:
      * non-blocking 비파괴 조회. front 원소의 복사본을 반환(큐에서 안 뺌).
      * 비어있으면 nullopt.
      *
-     * 안전성: 단일 소비자 전제. 같은 스레드가 peek 후 try_pop 하므로 그 사이
-     *        front 가 바뀌지 않음 (push 는 뒤에 붙어 front 불변, FIFO).
+     * 안전성: 단일 소비자 전제. 큐가 가득 차지 않은 동안에는 같은 스레드가 peek 후
+     *        try_pop 하는 사이 front 가 바뀌지 않는다 (push 는 뒤에 붙음, FIFO).
+     *        주의: DropOldest 로 가득 찬 큐에 push 가 오면 front 가 밀려난다 → peek 한 것과
+     *        try_pop 한 것이 다를 수 있다. 꺼낸 원소로 다시 확인할 것.
      */
     std::optional<T> peek() const {
         std::lock_guard<std::mutex> lk(mu_);

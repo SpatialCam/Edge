@@ -50,6 +50,23 @@ class LogLines(unittest.TestCase):
         self.assertEqual(r.get("edge_join_best_diff_seconds"), 0.033)
         self.assertEqual(r.get("edge_queue_depth", queue="detection"), 6)
 
+    def test_join_line_with_same_frame_keys(self):
+        # JOIN_WAIT_MS builds append keys after detection_q; the fields read here keep their place and meaning
+        r = feed([
+            P + "orchestrator: joined=900, miss=2, stale=0, best_diff=0ms, yolo_q=0, depth_q=1, detection_q=3, "
+                "dt=0ms, dframe=0, exact=880, older=15, newer=5, waited=870, wait_timeout=4, "
+                "wait_mean=4.2ms, wait_max=31.0ms",
+            P + "orchestrator: joined=930, miss=2, stale=1, best_diff=33ms, yolo_q=0, depth_q=0, detection_q=2, "
+                "dt=-33ms, dframe=-1, exact=909, older=16, newer=5, waited=899, wait_timeout=5, "
+                "wait_mean=4.3ms, wait_max=50.0ms",
+        ])
+        self.assertEqual(r.get("edge_join_joined_total"), 930)
+        self.assertEqual(r.get("edge_join_miss_total"), 2)
+        self.assertEqual(r.get("edge_join_stale_total"), 1)
+        self.assertEqual(r.get("edge_join_best_diff_seconds"), 0.033)
+        self.assertEqual(r.get("edge_queue_depth", queue="detection"), 2)
+        self.assertIsNone(r.get("edge_exporter_errors_total", source="log"))
+
     def test_reid_and_encoder(self):
         r = feed([
             P + "orchestrator: reid calls=41, ok=40, failed=1, completed=13, mean=3.85ms, max=6.41ms, "
