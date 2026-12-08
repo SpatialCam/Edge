@@ -16,10 +16,17 @@
 //      UnknownDetected 는 풀린 뒤
 //   C2) 같은 자리에서 박스가 커져 화면 판정이 끝남(클로즈업) → 미룬 STARTED 가 풀리는 프레임에 같은 구간으로 나감
 //   D) STARTED 뒤에 tv 가 나타나 화면 속이 됨 → episode 는 그대로 닫힌다(소멸 ENDED / 관측 단절 ENDED), 끔과 같음
-//   E) tv 안에서 넘어짐 → Fall 없음 (끔: Fall)
+//   E) tv 안에서 넘어짐 → Fall 은 끔과 같은 프레임·시각으로 나감(정체성은 미해석 — Re-ID 를 건너뛰므로)
 //   F) tv(오른쪽 변에 닿음) 안에서 오른쪽 끝으로 걸어가 사라짐 → ExitedFrame 없음 (끔: ExitedFrame)
 //   G) 시작 직후 tv 와 화면 속 사람이 함께 나타남(기본 Re-ID 정책) → UnknownDetected 없음
-//   H) 평활: 화면 판정이 한 프레임 끊겨도 화면 속 유지, 들어가기 전의 짧은 끊김도 이어짐 / enter·release 0 = 판정 그대로
+//   H) 평활: 들어간 뒤 한 프레임 튐은 풀지 않음, 들어가기 전의 튐은 처음부터 다시 셈 / enter·release 0 = 판정 그대로
+//   I) 잘못 인정된 tv(2.5 s 보이고 사라짐, 겹친 주체 때문에 캐시에 남음) 안의 실제 사람이 60 s 서 있다 넘어짐
+//      → Fall 은 끔과 같은 프레임·시각·내용(정체성 제외)
+//   J) tv 가장자리에서 화면 / 화면 아님이 섞임 (박스 6 px 이동 — 한 트랙): 1 화면 / 4 아님 → 들어가지 않음,
+//      들어간 뒤 1 화면 / 2 아님 → 정해진 프레임에 풀림, 3 화면 / 1 아님 → 계속 화면 속
+//   K) 미관측 공백을 사이에 둔 화면 판정: 관측 두 번(0.5 s 간격)으로는 안 들어감, 공백 뒤에는 관측 시간으로 셈
+//   L) 반려동물(개)도 화면 속 주체 (place 의 주체 클래스와 같음)
+//   M) 가림 이어받기(A): 화면 속 새 트랙은 가려져 사라진 사람의 episode 를 이어받지 않음 (끔: 이어받음)
 #include "graph/spatio_temporal_graph.hpp"
 
 #include <spdlog/sinks/ostream_sink.h>
@@ -33,6 +40,7 @@
 #include <map>
 #include <memory>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -59,7 +67,7 @@ namespace {
 
     constexpr int kW = 1280, kH = 720;
     constexpr std::uint64_t kStep = 100'000'000ULL;   // 10 fps
-    constexpr int kPerson = 0, kTv = 62;
+    constexpr int kPerson = 0, kDog = 16, kTv = 62;
 
     std::uint64_t tsOf(int frame) { return static_cast<std::uint64_t>(frame + 1) * kStep; }
     int frameOf(std::uint64_t ts) { return static_cast<int>(ts / kStep) - 1; }
@@ -103,7 +111,7 @@ namespace {
         std::size_t size() const override { return by_bucket.size(); }
     };
 
-    // 운영 기본값에 가깝게 (loiter 3 s, settle 1 s, min_seen 1.5 s, merge 10 s, tracker 유지 2 s).
+    // 운영 기본값에 가깝게 (loiter 3 s, settle 1 s, min_seen 1.5 s, merge 10 s, tracker 유지 2 s, 가림 이어받기 0.3).
     // Re-ID 는 표본 1장·간격 0.5 s·warm-up 1.5 s (G 만 기본 정책).
     Params baseParams() {
         Params p;
@@ -124,9 +132,12 @@ namespace {
 
     struct RunResult {
         std::vector<Event> evs;
-        std::string log;   // debug 로그 ("%l %v")
+        std::string log;                       // debug 로그 ("%l %v")
+        std::set<int> subject_tracks;          // tv 가 아닌 검출이 받은 track_id (한 트랙으로 유지됐는지)
+        graph::SpatioTemporalGraph::SettleStats settle;
 #ifndef SCREEN_BASELINE
         graph::SpatioTemporalGraph::ScreenStats sc;
+        std::vector<int> enter_frames, leave_frames;   // 화면 속 상태 들어감 / 풀림이 일어난 프레임
 #endif
     };
 
@@ -157,9 +168,18 @@ namespace {
             for (int i = 0; i < s.frames; ++i) {
                 auto d = s.at(i);
                 for (auto& e : g.update(d, tsOf(i), frame)) r.evs.push_back(std::move(e));
+                for (const auto& x : d)
+                    if (x.class_id != kTv) r.subject_tracks.insert(x.track_id);
+#ifndef SCREEN_BASELINE
+                const auto& sc = g.screenStats();
+                if (sc.entered > r.sc.entered) r.enter_frames.push_back(i);
+                if (sc.left > r.sc.left) r.leave_frames.push_back(i);
+                r.sc = sc;
+#endif
             }
             if (s.end_observation)
                 for (auto& e : g.endObservation()) r.evs.push_back(std::move(e));
+            r.settle = g.settleStats();
 #ifndef SCREEN_BASELINE
             r.sc = g.screenStats();
 #endif
@@ -181,7 +201,8 @@ namespace {
         return "?";
     }
 
-    std::string line(const Event& e) {
+    // with_identity = false: 주체 정체성(profile)과 그것이 들어가는 태그를 뺀다 (Fall 면제 비교 — 화면 속이면 미해석)
+    std::string line(const Event& e, bool with_identity = true) {
         char buf[512];
         std::string extra;
         if (e.type == EventType::Loitering) {
@@ -189,14 +210,22 @@ namespace {
             std::snprintf(buf, sizeof buf, " seq=%llu dwell=%.2f cut=%d start=%llu", (unsigned long long)d.episode_seq,
                           d.dwell_sec, d.observation_cut, (unsigned long long)d.episode_start_ns);
             extra = buf;
+        } else if (e.type == EventType::Fall) {
+            const auto& d = std::get<graph::FallData>(e.payload);
+            std::snprintf(buf, sizeof buf, " aspect=%.3f->%.3f descent=%.3f transition=%.2f depth=%d", d.aspect_before,
+                          d.aspect_after, d.descent_ratio, d.transition_sec, d.depth_confirmed);
+            extra = buf;
         }
         std::string present;
         for (const auto& o : e.present) present += std::to_string(o.track_id) + "/" + o.profile_id + " ";
-        std::snprintf(buf, sizeof buf, "%s trk=%d cls=%d ts=%llu judged=%llu box=%d,%d,%dx%d profile=%s known=%d present=[%s]",
+        std::string places;
+        for (const auto& pl : e.places) places += std::to_string(pl.class_id) + ":" + std::to_string(static_cast<int>(pl.relation)) + " ";
+        std::snprintf(buf, sizeof buf, "%s trk=%d cls=%d ts=%llu judged=%llu box=%d,%d,%dx%d profile=%s known=%d present=[%s] places=[%s]",
                       typeName(e), e.track_id, e.class_id, (unsigned long long)e.timestamp_ns,
-                      (unsigned long long)e.judgedNs(), e.box.x, e.box.y, e.box.width, e.box.height, e.profile_id.c_str(),
-                      e.profile_known, present.c_str());
-        return std::string(buf) + extra + " tag=\"" + graph::describe(e) + "\"";
+                      (unsigned long long)e.judgedNs(), e.box.x, e.box.y, e.box.width, e.box.height,
+                      with_identity ? e.profile_id.c_str() : "-", with_identity ? e.profile_known : 0, present.c_str(),
+                      places.c_str());
+        return std::string(buf) + extra + (with_identity ? " tag=\"" + graph::describe(e) + "\"" : std::string());
     }
 
     int count(const std::vector<Event>& evs, const char* type, int track = -1) {
@@ -214,7 +243,7 @@ namespace {
     // ---- 기하 ----
     const cv::Rect kTvBox(900, 100, 380, 300);    // 오른쪽 변에 닿음, 넓이 114000 (절반 57000)
     const cv::Rect kInTv(950, 150, 60, 150);      // tv 안 작은 사람 (넓이 9000, 다 들어감)
-    const cv::Rect kTv2(700, 50, 500, 400);       // E: 넘어짐용 큰 tv (가장자리에 안 닿음)
+    const cv::Rect kTv2(700, 50, 500, 400);       // E·I: 큰 tv (가장자리에 안 닿음)
 
     std::vector<inference::Detection> withTv(std::vector<inference::Detection> d, const cv::Rect& tv = kTvBox) {
         d.push_back(det(tv, kTv));
@@ -278,14 +307,15 @@ namespace {
                     return d;
                 }};
     }
-    // E: 큰 tv 안에서 서 있다 넘어짐 (직립 → 사이 2 프레임 → 누움)
+    // 넘어짐: 직립 → 사이 2 프레임 → 누움 (연속 프레임 IoU ≥ 0.4 — 한 트랙)
+    const cv::Rect kFallSeq[] = {{900, 80, 80, 200},  {895, 110, 90, 180}, {885, 150, 110, 150},
+                                 {875, 200, 130, 120}, {865, 250, 160, 100}, {860, 280, 180, 90}};
+    // E: 큰 tv 안에서 서 있다 넘어짐
     Scenario scenE() {
         return {"E falls inside the tv", 90, [](int i) {
-                    static const cv::Rect seq[] = {{900, 80, 80, 200},  {895, 110, 90, 180}, {885, 150, 110, 150},
-                                                   {875, 200, 130, 120}, {865, 250, 160, 100}, {860, 280, 180, 90}};
                     if (i < 30) return withTv({}, kTv2);
                     const int k = i < 60 ? 0 : std::min(5, i - 59);
-                    return withTv({det(seq[k])}, kTv2);
+                    return withTv({det(kFallSeq[k])}, kTv2);
                 }};
     }
     // F: tv(오른쪽 변에 닿음) 안 2.5 s → 오른쪽 끝으로 걸어감(15 px/프레임) → 사라짐
@@ -311,9 +341,77 @@ namespace {
                     return withTv({det(kInTv)});
                 }};
     }
+    // I: "tv"(창문·모니터 오검출) 가 0–2.4 s 만 보이고 사라짐. 실제 사람이 1 s 부터 그 자리에 60 s 서 있다 넘어짐.
+    //    tv 는 인정된 뒤(1.5 s) 겹친 사람 때문에 가려짐으로 캐시에 남는다 → 사람은 계속 화면 속.
+    Scenario scenI() {
+        return {"I real person inside a falsely accepted tv falls", 650, [](int i) {
+                    std::vector<inference::Detection> d;
+                    if (i < 25) d.push_back(det(kTv2, kTv));
+                    if (i >= 10) {
+                        const int k = i < 610 ? 0 : std::min(5, i - 609);
+                        d.push_back(det(kFallSeq[k]));
+                    }
+                    return d;
+                }};
+    }
+    // J: tv 왼쪽 가장자리. x=896 → tv 안 0.93(화면), x=890 → 0.83(화면 아님). 6 px 이동이라 한 트랙.
+    cv::Rect edgeBox(bool screen) { return cv::Rect(screen ? 896 : 890, 150, 60, 150); }
+    Scenario scenJ1() {   // 1 화면 / 4 아님 (7 s)
+        return {"J1 edge: 1 screen / 4 not", 100, [](int i) {
+                    if (i < 30) return withTv({});
+                    return withTv({det(edgeBox((i - 30) % 5 == 0))});
+                }};
+    }
+    Scenario scenJ2() {   // 3 s 계속 화면 → 1 화면 / 2 아님 (7 s)
+        return {"J2 edge: steady, then 1 screen / 2 not", 130, [](int i) {
+                    if (i < 30) return withTv({});
+                    if (i < 60) return withTv({det(edgeBox(true))});
+                    return withTv({det(edgeBox((i - 60) % 3 == 0))});
+                }};
+    }
+    Scenario scenJ3() {   // 3 s 계속 화면 → 3 화면 / 1 아님 (9 s)
+        return {"J3 edge: steady, then 3 screen / 1 not", 150, [](int i) {
+                    if (i < 30) return withTv({});
+                    if (i < 60) return withTv({det(edgeBox(true))});
+                    return withTv({det(edgeBox((i - 60) % 4 != 3))});
+                }};
+    }
+    // K1: 관측 두 번(30, 35)뿐 — 사이 미관측. K2: 30·31 관측 → 32–41 미관측(1 s, 트랙 유지) → 42 부터 계속 관측
+    Scenario scenK1() {
+        return {"K1 two observations 0.5 s apart", 70, [](int i) {
+                    if (i == 30 || i == 35) return withTv({det(kInTv)});
+                    return withTv({});
+                }};
+    }
+    Scenario scenK2() {
+        return {"K2 screen judgments around an unobserved gap", 80, [](int i) {
+                    if (i == 30 || i == 31 || i >= 42) return withTv({det(kInTv)});
+                    return withTv({});
+                }};
+    }
+    // L: tv 안의 작은 개
+    Scenario scenL() {
+        return {"L dog inside the tv", 100, [](int i) {
+                    if (i >= 30) return withTv({det(cv::Rect(1000, 250, 100, 70), kDog)});
+                    return withTv({});
+                }};
+    }
+    // M: P(실제 사람, tv 와 겹치지만 화면 아님) 가 앉아 STARTED → B 가 앞에 섬 → P 가 B 에 가려진 채 사라짐(79 가 마지막)
+    //    → 85 에 화면 속 새 트랙 N 이 P 자리(중심 20 px)에 나타나 앉음. B 는 끝까지 보임(가린 사람 행방 설명됨).
+    const cv::Rect kP(900, 150, 160, 380), kB(880, 200, 200, 400), kN(950, 250, 60, 140);
+    Scenario scenM() {
+        return {"M screen track vs occlusion carry-over", 200, [](int i) {
+                    std::vector<inference::Detection> d;
+                    if (i >= 30 && i < 80) d.push_back(det(kP));
+                    if (i >= 70) d.push_back(det(kB));
+                    if (i >= 85) d.push_back(det(kN));
+                    return withTv(d);
+                }};
+    }
 
     std::vector<Scenario> allScenarios() {
-        return {scenA(), scenB(), scenC(), scenC2(), scenD(), scenD2(), scenE(), scenF(), scenG(), scenH(33), scenH(45)};
+        return {scenA(),  scenB(),  scenC(),  scenC2(), scenD(),  scenD2(), scenE(),  scenF(), scenG(),
+                scenH(33), scenH(45), scenI(), scenJ1(), scenJ2(), scenJ3(), scenK1(), scenK2(), scenL(), scenM()};
     }
 
     // 로그의 시간 측정값(ms)은 실행마다 다르다 → diff 용으로 지운다
@@ -333,15 +431,28 @@ namespace {
     }
 
 #ifndef SCREEN_BASELINE
+    std::string frames(const std::vector<int>& v) {
+        std::string s = "[";
+        for (std::size_t i = 0; i < v.size(); ++i) s += (i ? "," : "") + std::to_string(v[i]);
+        return s + "]";
+    }
+
     void printEvents(const char* tag, const RunResult& r) {
         std::printf("  %s:\n", tag);
         for (const auto& e : r.evs) std::printf("    %s\n", line(e).c_str());
-        std::printf("    screen entered=%lld left=%lld held(loiter=%lld transit=%lld) dropped(exited=%lld fall=%lld) "
-                    "reid_skipped=%lld\n", r.sc.entered, r.sc.left, r.sc.loiter_held, r.sc.transit_held,
-                    r.sc.exited_dropped, r.sc.fall_dropped, r.sc.reid_skipped);
+        std::printf("    screen entered=%lld%s left=%lld%s held(loiter=%lld transit=%lld) dropped(exited=%lld) "
+                    "fall_on_screen=%lld reid_skipped=%lld tracks=%zu\n",
+                    r.sc.entered, frames(r.enter_frames).c_str(), r.sc.left, frames(r.leave_frames).c_str(),
+                    r.sc.loiter_held, r.sc.transit_held, r.sc.exited_dropped, r.sc.fall_on_screen, r.sc.reid_skipped,
+                    r.subject_tracks.size());
     }
 
-    // 로그에서 "screen trk=N ON/OFF" 프레임 — 해당 줄이 나온 update 의 프레임을 알 수 없으므로 상태 계측으로 본다
+    std::size_t countLines(const std::string& log, const std::string& needle) {
+        std::size_t n = 0;
+        for (auto p = log.find(needle); p != std::string::npos; p = log.find(needle, p + 1)) ++n;
+        return n;
+    }
+
     void testA() {
         std::printf("[A] contained small person on the tv -> no events\n");
         const auto off = run(scenA(), false), on = run(scenA(), true);
@@ -351,18 +462,21 @@ namespace {
               "off must have STARTED/ENDED/UNKNOWN (scenario sanity), got %zu events", off.evs.size());
         CHECK(on.evs.empty(), "on: %zu events", on.evs.size());
         CHECK(on.sc.entered == 1 && on.sc.left == 0, "entered=%lld left=%lld", on.sc.entered, on.sc.left);
+        CHECK(on.enter_frames == std::vector<int>{35}, "enter frame %s (want 35: 6 frames, 0.5 s)",
+              frames(on.enter_frames).c_str());
         CHECK(on.sc.loiter_held == 1, "loiter_held=%lld (once per segment)", on.sc.loiter_held);
         CHECK(on.sc.reid_skipped >= 1, "reid_skipped=%lld", on.sc.reid_skipped);
         CHECK(off.sc.entered == 0 && off.sc.reid_skipped == 0, "off must not touch screen state");
-        CHECK(on.log.find("graph: screen trk=") != std::string::npos, "debug line on entering");
-        CHECK(off.log.find("graph: screen trk=") == std::string::npos, "off: no screen state lines");
+        // info 줄: 들어감 1 · 미룬 STARTED 1 (끄면 없음). 기존 파서가 읽는 접두어(graph: trk=, graph: place trk=)와 겹치지 않음
+        CHECK(countLines(on.log, "info graph screen: trk=1 class=0 on a screen") == 1, "info line on entering");
+        CHECK(countLines(on.log, "info graph screen: trk=1 Loitering STARTED held") == 1, "info line for the held STARTED");
+        CHECK(countLines(off.log, "graph screen") == 0, "off: no screen lines");
     }
 
     void testB() {
         std::printf("[B] real person overlapping the tv (not contained) -> events as before\n");
         const auto off = run(scenB(), false), on = run(scenB(), true);
         printEvents("on", on);
-        // 실제 사람 = box.x 820 의 트랙
         int real = -1, screen = -1;
         for (const auto& e : off.evs)
             if (e.type == EventType::UnknownDetected) (e.box.x == kRealB.x ? real : screen) = e.track_id;
@@ -391,8 +505,8 @@ namespace {
         printEvents("on", on);
         CHECK(count(off.evs, "STARTED") == 2 && count(off.evs, "SETTLED") == 1, "off sanity");
         CHECK(count(on.evs, "STARTED") == 1, "on: only the new place STARTED (got %d)", count(on.evs, "STARTED"));
-        CHECK(on.sc.left == 1, "released once (left=%lld)", on.sc.left);
-        // 새 자리 STARTED · Transit Settled 는 끔과 같은 프레임·시각
+        // 화면 아님 첫 프레임 75(박스가 tv 밖으로 10 % 넘게) → 그 뒤 화면 아님 관측 2.0 s(20 프레임) = 94
+        CHECK(on.leave_frames == std::vector<int>{94}, "released at %s (want 94)", frames(on.leave_frames).c_str());
         const Event* st_on = first(on.evs, "STARTED");
         const Event* st_off = nullptr;
         for (const auto& e : off.evs)
@@ -405,18 +519,17 @@ namespace {
         CHECK(tr_on && tr_off && tr_on->judgedNs() == tr_off->judgedNs() && tr_on->timestamp_ns == tr_off->timestamp_ns,
               "Transit Settled on=%d off=%d", tr_on ? frameOf(tr_on->judgedNs()) : -1,
               tr_off ? frameOf(tr_off->judgedNs()) : -1);
-        // ENDED: 끔은 옛 자리(보류 → 다른 자리) + 새 자리(관측 단절) 2개, 켬은 새 자리 1개(관측 단절)
         CHECK(count(on.evs, "ENDED") == 1 && first(on.evs, "ENDED") &&
                   std::get<graph::LoiteringData>(first(on.evs, "ENDED")->payload).observation_cut,
               "on: one ENDED (observation cut of the new episode)");
-        // UnknownDetected 는 풀린 뒤 (화면 속에 있던 동안은 Re-ID 를 건너뜀)
         const Event* u_on = first(on.evs, "UNKNOWN");
         const Event* u_off = first(off.evs, "UNKNOWN");
         CHECK(u_on && u_off && u_on->judgedNs() > u_off->judgedNs(), "UNKNOWN on=%d off=%d",
               u_on ? frameOf(u_on->judgedNs()) : -1, u_off ? frameOf(u_off->judgedNs()) : -1);
-        // 화면 아님 첫 프레임 75(박스가 tv 밖으로 10 % 넘게) + release 2 s = 95 에 풀리고, Re-ID 재시도 간격(0.5 s) 안에 해석
         CHECK(u_on && frameOf(u_on->judgedNs()) >= 95 && frameOf(u_on->judgedNs()) <= 95 + 6,
-              "UNKNOWN frame %d (release 95 + sample interval)", u_on ? frameOf(u_on->judgedNs()) : -1);
+              "UNKNOWN frame %d (after the release at 94, within the Re-ID retry interval)",
+              u_on ? frameOf(u_on->judgedNs()) : -1);
+        CHECK(countLines(on.log, "info graph screen: trk=1 class=0 off the screen") == 1, "info line on release");
     }
 
     void testC2() {
@@ -431,11 +544,11 @@ namespace {
             const auto& d_off = std::get<graph::LoiteringData>(s_off->payload);
             const auto& d_on = std::get<graph::LoiteringData>(s_on->payload);
             CHECK(d_on.episode_start_ns == d_off.episode_start_ns, "same segment (episode start)");
-            // 화면 아님 첫 프레임 77 (k=8: tv 안 0.89) + release 2 s = 97
-            CHECK(frameOf(s_on->judgedNs()) == 97, "held STARTED at frame %d (want 97 = release)",
+            // 화면 아님 첫 프레임 77 (k=8: tv 안 0.89) → 화면 아님 관측 2.0 s(77–96) = 96
+            CHECK(frameOf(s_on->judgedNs()) == 96, "held STARTED at frame %d (want 96 = release)",
                   frameOf(s_on->judgedNs()));
             CHECK(frameOf(s_off->judgedNs()) == 60, "off STARTED at frame %d (want 60)", frameOf(s_off->judgedNs()));
-            CHECK(std::fabs(d_on.dwell_sec - 6.7f) < 0.05f, "dwell %.2f", d_on.dwell_sec);
+            CHECK(std::fabs(d_on.dwell_sec - 6.6f) < 0.05f, "dwell %.2f", d_on.dwell_sec);
         }
         CHECK(on.sc.loiter_held == 1 && on.sc.left == 1, "held=%lld left=%lld", on.sc.loiter_held, on.sc.left);
         CHECK(count(on.evs, "ENDED") == 1, "the late episode is closed (observation cut)");
@@ -455,22 +568,40 @@ namespace {
                           std::get<graph::LoiteringData>(e->payload).episode_seq,
                       "%s: ENDED closes the same episode", sc.name);
             CHECK(on.sc.entered == 1, "%s: became a screen subject (entered=%lld)", sc.name, on.sc.entered);
-            // 끔과 같은 이벤트·순서·시각 (이 시나리오는 화면 속이 된 뒤 낼 것이 없다)
             bool same = off.evs.size() == on.evs.size();
             for (std::size_t i = 0; same && i < off.evs.size(); ++i) same = line(off.evs[i]) == line(on.evs[i]);
             CHECK(same, "%s: on == off", sc.name);
         }
     }
 
+    // Fall 이 끔과 같은지: 프레임·시각·박스·payload·동반·가구 위치 (정체성 제외). 정체성은 화면 속이면 미해석.
+    void checkFallSame(const char* name, const RunResult& off, const RunResult& on) {
+        const Event* f_off = first(off.evs, "FALL");
+        const Event* f_on = first(on.evs, "FALL");
+        CHECK(f_off && f_on && count(off.evs, "FALL") == count(on.evs, "FALL"), "%s: Fall off=%d on=%d", name,
+              count(off.evs, "FALL"), count(on.evs, "FALL"));
+        if (!f_off || !f_on) return;
+        CHECK(f_on->judgedNs() == f_off->judgedNs() && f_on->timestamp_ns == f_off->timestamp_ns,
+              "%s: Fall frame on=%d off=%d", name, frameOf(f_on->judgedNs()), frameOf(f_off->judgedNs()));
+        CHECK(line(*f_on, false) == line(*f_off, false), "%s: Fall fields differ\n    on : %s\n    off: %s", name,
+              line(*f_on, false).c_str(), line(*f_off, false).c_str());
+        CHECK(f_on->profile_id.empty() && !f_off->profile_id.empty(),
+              "%s: identity on='%s' (unresolved: Re-ID skipped while on a screen) off='%s'", name,
+              f_on->profile_id.c_str(), f_off->profile_id.c_str());
+        CHECK(on.sc.fall_on_screen == 1, "%s: fall_on_screen=%lld", name, on.sc.fall_on_screen);
+        CHECK(countLines(on.log, "info graph screen: trk=") >= 1 &&
+                  countLines(on.log, "Fall sent while on a screen (Fall is exempt)") == 1,
+              "%s: info line for the Fall", name);
+    }
+
     void testE() {
-        std::printf("[E] falls inside the tv -> no Fall\n");
+        std::printf("[E] falls inside the tv -> Fall is sent as with the switch off\n");
         const auto off = run(scenE(), false), on = run(scenE(), true);
         printEvents("off", off);
         printEvents("on", on);
-        CHECK(count(off.evs, "FALL") == 1, "off sanity: Fall (got %d)", count(off.evs, "FALL"));
-        CHECK(count(on.evs, "FALL") == 0 && on.sc.fall_dropped == 1, "on: Fall dropped (%d, dropped=%lld)",
-              count(on.evs, "FALL"), on.sc.fall_dropped);
-        CHECK(on.evs.empty(), "on: no events at all (%zu)", on.evs.size());
+        checkFallSame("E", off, on);
+        CHECK(count(on.evs, "STARTED") == 0 && count(on.evs, "UNKNOWN") == 0 && count(on.evs, "SETTLED") == 0,
+              "E on: the other events stay held/skipped");
     }
 
     void testF() {
@@ -482,6 +613,8 @@ namespace {
         CHECK(count(on.evs, "EXITED") == 0 && on.sc.exited_dropped == 1, "on: dropped (%d, dropped=%lld)",
               count(on.evs, "EXITED"), on.sc.exited_dropped);
         CHECK(on.evs.empty(), "on: no events at all (%zu)", on.evs.size());
+        CHECK(countLines(on.log, "info graph screen: trk=1 Transit ExitedFrame dropped") == 1,
+              "info line for the dropped ExitedFrame");
     }
 
     void testG() {
@@ -495,22 +628,120 @@ namespace {
     }
 
     void testH() {
-        std::printf("[H] smoothing: one odd frame neither releases nor restarts entering; 0/0 follows each frame\n");
-        {   // 화면 속(on) 이 된 뒤(45) 한 프레임 튐 → 그대로
+        std::printf("[H] smoothing: one odd frame after entering does not release; before entering it restarts\n");
+        {   // 들어간 뒤(35) 45 에 한 프레임 튐 → 그대로
             const auto on = run(scenH(45), true);
             CHECK(on.sc.entered == 1 && on.sc.left == 0 && on.evs.empty(), "after enter: entered=%lld left=%lld events=%zu",
                   on.sc.entered, on.sc.left, on.evs.size());
         }
-        {   // 화면 속이 되기 전(33 — 30 에 나타남, 들어감은 35) 한 프레임 튐: 끊김이 enter 보다 짧아 구간이 이어진다
+        {   // 들어가기 전(30 에 나타남) 33 에 한 프레임 튐 → 34 부터 다시 세어 39 에 들어감
             const auto on = run(scenH(33), true);
-            CHECK(on.sc.entered == 1 && on.evs.empty(), "before enter: entered=%lld events=%zu", on.sc.entered,
-                  on.evs.size());
+            CHECK(on.enter_frames == std::vector<int>{39} && on.evs.empty(), "before enter: enter=%s events=%zu",
+                  frames(on.enter_frames).c_str(), on.evs.size());
         }
-        {   // enter 0 · release 0: 판정 그대로 (튀는 프레임에 풀리고 다음 프레임에 다시)
+        {   // enter 0 · release 0: 판정 그대로 (30 에 들어감, 45 튀는 프레임에 풀리고 46 에 다시)
             const auto on = run(scenH(45), true, 0.0f, 0.0f);
-            CHECK(on.sc.entered == 2 && on.sc.left == 1, "enter=0 release=0: entered=%lld left=%lld", on.sc.entered,
-                  on.sc.left);
+            CHECK(on.enter_frames == (std::vector<int>{30, 46}) && on.leave_frames == std::vector<int>{45},
+                  "enter=0 release=0: enter=%s leave=%s", frames(on.enter_frames).c_str(),
+                  frames(on.leave_frames).c_str());
         }
+    }
+
+    void testI() {
+        std::printf("[I] real person inside a falsely accepted tv (seen 2.5 s, kept by the overlap) falls after 60 s\n");
+        const auto off = run(scenI(), false), on = run(scenI(), true);
+        printEvents("off", off);
+        printEvents("on", on);
+        // 끔: 서 있던 episode → Fall → (누운 자리) 새 episode
+        CHECK(count(off.evs, "STARTED") == 2 && count(off.evs, "FALL") == 1, "off sanity: STARTED x2, FALL");
+        CHECK(count(on.evs, "STARTED") == 0 && on.sc.loiter_held == 2, "on: both STARTED held (held=%lld)",
+              on.sc.loiter_held);
+        CHECK(on.sc.entered == 1 && on.sc.left == 0, "on: the person stays on the (cached) tv: entered=%lld left=%lld",
+              on.sc.entered, on.sc.left);
+        checkFallSame("I", off, on);
+        CHECK(on.subject_tracks.size() == 1, "one person track (%zu)", on.subject_tracks.size());
+    }
+
+    void testJ() {
+        std::printf("[J] mixed screen / not-screen judgments at the tv edge (one track)\n");
+        {   // 1 화면 / 4 아님: 연속 화면 프레임이 1 개뿐 → 들어가지 않음 (예전 규칙은 0.5 s 뒤 들어갔다)
+            const auto on = run(scenJ1(), true);
+            printEvents("J1 on", on);
+            CHECK(on.sc.entered == 0, "J1: entered=%lld", on.sc.entered);
+            CHECK(on.subject_tracks.size() == 1, "J1: one track (%zu)", on.subject_tracks.size());
+            const auto off = run(scenJ1(), false);
+            CHECK(count(on.evs, "STARTED") == 1 && count(off.evs, "STARTED") == 1, "J1: STARTED as with off");
+        }
+        {   // 들어감 35 → 60 부터 1 화면 / 2 아님. 화면 아님 관측이 2.0 s(20 프레임: 61,62,64,…,89)가 되는 89 에 풀림
+            //  (예전 규칙: 화면 판정 한 프레임마다 처음부터 → 끝내 풀리지 않았다)
+            const auto on = run(scenJ2(), true);
+            printEvents("J2 on", on);
+            CHECK(on.enter_frames == std::vector<int>{35} && on.leave_frames == std::vector<int>{89},
+                  "J2: enter=%s leave=%s (want [35] [89])", frames(on.enter_frames).c_str(),
+                  frames(on.leave_frames).c_str());
+            CHECK(on.subject_tracks.size() == 1, "J2: one track (%zu)", on.subject_tracks.size());
+            // 풀린 뒤에는 미룬 STARTED 가 같은 구간으로 나간다 (풀린 프레임 89)
+            const Event* s = first(on.evs, "STARTED");
+            CHECK(s && frameOf(s->judgedNs()) == 89, "J2: held STARTED at %d (want 89)", s ? frameOf(s->judgedNs()) : -1);
+        }
+        {   // 3 화면 / 1 아님(화면 아님 25 %): 창 4 s 의 화면 아님 1 s < 2 s → 계속 화면 속
+            const auto on = run(scenJ3(), true);
+            printEvents("J3 on", on);
+            CHECK(on.sc.entered == 1 && on.sc.left == 0 && on.evs.empty(), "J3: entered=%lld left=%lld events=%zu",
+                  on.sc.entered, on.sc.left, on.evs.size());
+            CHECK(on.subject_tracks.size() == 1, "J3: one track (%zu)", on.subject_tracks.size());
+        }
+    }
+
+    void testK() {
+        std::printf("[K] screen judgments separated by an unobserved gap\n");
+        {   // 관측 두 번(0.5 s 간격, 사이 미관측) → 들어가지 않음
+            const auto on = run(scenK1(), true);
+            CHECK(on.sc.entered == 0 && on.subject_tracks.size() == 1, "K1: entered=%lld tracks=%zu", on.sc.entered,
+                  on.subject_tracks.size());
+        }
+        {   // 30·31 → 1 s 미관측 → 42 부터. 관측 시간: 31(0.1) 42(0.2) 43(0.3) 44(0.4) 45(0.5) → 45 에 들어감
+            //  (벽시계로는 42 에 이미 1.2 s — 예전 규칙은 42 에 들어갔다)
+            const auto on = run(scenK2(), true);
+            CHECK(on.enter_frames == std::vector<int>{45} && on.subject_tracks.size() == 1, "K2: enter=%s tracks=%zu",
+                  frames(on.enter_frames).c_str(), on.subject_tracks.size());
+        }
+    }
+
+    void testL() {
+        std::printf("[L] a pet (dog) inside the tv is a screen subject too\n");
+        const auto off = run(scenL(), false), on = run(scenL(), true);
+        printEvents("off", off);
+        printEvents("on", on);
+        CHECK(count(off.evs, "STARTED") == 1 && first(off.evs, "STARTED")->class_id == kDog, "off sanity: dog STARTED");
+        CHECK(on.evs.empty() && on.sc.entered == 1 && on.sc.loiter_held == 1, "on: events=%zu entered=%lld held=%lld",
+              on.evs.size(), on.sc.entered, on.sc.loiter_held);
+        CHECK(countLines(on.log, "class=16 on a screen") == 1, "info line names the class");
+    }
+
+    void testM() {
+        std::printf("[M] a screen track does not take over an occluded episode (occlusion carry-over)\n");
+        const auto off = run(scenM(), false), on = run(scenM(), true);
+        printEvents("off", off);
+        printEvents("on", on);
+        CHECK(off.settle.occlusion_held == 1 && off.settle.occlusion_carried == 1,
+              "off sanity: held=%lld carried=%lld", off.settle.occlusion_held, off.settle.occlusion_carried);
+        CHECK(on.settle.occlusion_held == 1 && on.settle.occlusion_carried == 0 && on.settle.occlusion_expired == 1,
+              "on: held=%lld carried=%lld expired=%lld", on.settle.occlusion_held, on.settle.occlusion_carried,
+              on.settle.occlusion_expired);
+        // P 의 episode: 켬이면 보류 시간 초과로 ENDED(관측 단절 아님, 시각 = P 의 마지막 반경 내 관측 79)
+        const Event* p_start = first(on.evs, "STARTED");
+        CHECK(p_start && p_start->box == kP, "on: P's STARTED");
+        bool closed = false;
+        if (p_start) {
+            const auto seq = std::get<graph::LoiteringData>(p_start->payload).episode_seq;
+            for (const auto& e : on.evs)
+                if (std::strcmp(typeName(e), "ENDED") == 0 && std::get<graph::LoiteringData>(e.payload).episode_seq == seq)
+                    closed = !std::get<graph::LoiteringData>(e.payload).observation_cut && frameOf(e.timestamp_ns) == 79;
+        }
+        CHECK(closed, "on: P's episode ends at its last in-radius observation (hold expired)");
+        CHECK(on.sc.entered == 1, "on: only N is a screen subject (entered=%lld)", on.sc.entered);
+        CHECK(on.subject_tracks.size() == 3, "P, B, N = 3 tracks (%zu)", on.subject_tracks.size());
     }
 #endif
 
@@ -531,6 +762,11 @@ int main(int argc, char** argv) {
     testF();
     testG();
     testH();
+    testI();
+    testJ();
+    testK();
+    testL();
+    testM();
     std::printf("\nscreen_check: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 #endif

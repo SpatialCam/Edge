@@ -1586,8 +1586,8 @@ int main() {
     if (graph_params.screen_suppress) {   // 끄면 줄도 없다(동결본과 같은 로그)
         const auto& sc = stgraph.screenStats();
         spdlog::info("graph screen summary: tracks entered={} left={} held(loitering_started={} transit_settled={}) "
-                     "dropped(transit_exited={} fall={}) reid samples skipped={}",
-                     sc.entered, sc.left, sc.loiter_held, sc.transit_held, sc.exited_dropped, sc.fall_dropped,
+                     "dropped(transit_exited={}) falls sent while on a screen={} reid samples skipped={}",
+                     sc.entered, sc.left, sc.loiter_held, sc.transit_held, sc.exited_dropped, sc.fall_on_screen,
                      sc.reid_skipped);
     }
     // 측정 요약 (TRACKER_LOG_CLASS_SWITCH=1). orchestrator 가 멈춘 뒤라 graph/tracker 를 만지는 스레드가 없다.

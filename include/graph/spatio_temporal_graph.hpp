@@ -560,16 +560,31 @@ namespace edge::graph {
             // ---- 화면 속 주체 억제 (GRAPH_SCREEN_SUPPRESS, 기본 끔 = 동결본과 같은 동작) ----
             // place.cpp 의 "화면 속" 판정(PlaceJudge relation 3: 주체 박스가 place.screen_classes(tv) 의 인정된 박스 안에
             // screen_contained 이상 들어가고 tv 넓이의 screen_area_ratio 보다 작음)을 트랙별로 시간 평활해, "화면 속 주체"로
-            // 정해진 트랙은 이벤트를 내지 않는다. 판정 대상은 place 와 같다(주체 = event_classes — 사람·고양이·개).
+            // 정해진 트랙은 Fall 말고는 이벤트를 내지 않는다. 판정 대상은 place 와 같다(주체 = event_classes — 사람·고양이·개).
             // 이유: 라이브 16 분에 화면 판정 6545 회, 이벤트 122 건·트랙 id 365 까지 — 대부분 화면 속 사람이었다.
-            //  - 들어감: 화면 판정이 screen_enter_sec 이상 이어짐(그 사이 화면 아님이 screen_enter_sec 이상 이어지면 처음부터).
-            //    풀림: 화면 아님이 screen_release_sec 이상 이어짐. 시간은 관측된 프레임 기준(미관측 구간은 판정 없음).
-            //    가구 캐시에 tv 가 인정되기 전(처음 본 뒤 persist_sec)이나 PLACE_ENABLED=0 이면 판정이 없어 "화면 아님".
+            //  - 근거는 관측된 프레임만 센다. "관측 시간" = 그 트랙이 관측된 프레임마다의 프레임 간격(Track::seen_ns 의 증분 —
+            //    미관측 공백은 빠지고 한 간격은 0.5 s 상한). 판정이 없는 프레임(트랙 미관측)은 상태를 바꾸지 않는다.
+            //  - 들어감: 연속으로 관측된 화면 판정 프레임이 3 개 이상이고, 그 연속 구간의 관측 시간(첫 판정 → 지금)이
+            //    screen_enter_sec 이상. 화면 아님 판정 한 프레임이면 연속 구간을 처음부터 다시 센다(들어감이 늦어질 뿐).
+            //  - 풀림: 화면 속이 된 뒤 최근 관측 시간 2 × screen_release_sec 창 안에서 화면 아님 판정의 관측 시간이
+            //    screen_release_sec 이상이 된 화면 아님 프레임 (= 창의 절반 이상이 화면 아님. 계속 화면 아님이면 release 뒤).
+            //    화면 판정 한 프레임은 몫을 조금 줄일 뿐 처음부터 세게 하지 않는다 → 박스가 tv 가장자리에 걸쳐 판정이 섞이는
+            //    실제 사람도 화면 아님이 절반 이상이면 풀린다.
+            //  - screen_enter_sec = 0 / screen_release_sec = 0 = 프레임 판정을 그대로 따른다(첫 화면 판정에 들어감 / 첫 화면 아님에 풀림).
+            //  - 가구 캐시에 tv 가 인정되기 전(처음 본 뒤 persist_sec)이나 PLACE_ENABLED=0 이면 판정이 없어 "화면 아님".
+            //    한계: 시작 직후(tv 인정 1.5 s + 들어감 0.5 s)에는 화면 속 사람도 억제되지 않는다 — Re-ID 해석(기본 약 2.5 s)과
+            //    여유가 0.5 s 뿐이라 tv 인정이 늦으면 UnknownDetected 가 샐 수 있다.
             //  - 화면 속인 동안: Loitering STARTED · Transit Settled 는 미룬다(min_seen_sec 자격과 같은 방식 — 같은 구간에서 풀리면
-            //    그때 낸다), Transit ExitedFrame · Fall 은 내지 않는다, Re-ID 표본을 모으지 않는다(→ 해석·UnknownDetected·얼굴
+            //    그때 낸다), Transit ExitedFrame 은 내지 않는다, Re-ID 표본을 모으지 않는다(→ 해석·UnknownDetected·얼굴
             //    채점 없음), 다른 이벤트의 동반(present)에서 뺀다, 가림 이어받기(A)의 새 트랙이 되지 않는다.
+            //  - Fall 은 면제: 끔과 같은 프레임·시각·내용으로 나간다(안전 이벤트. 화면 규칙은 2D 뿐이고 tv 인정이 느슨해 창문·
+            //    모니터·스크린도 tv 로 인정되며, 인정된 tv 는 주체가 겹쳐 있는 동안 캐시에 남는다 → 그 안의 실제 사람일 수 있다).
+            //    정체성은 화면 속이 되기 전에 해석된 값이고, 아니면 빈 값(Re-ID 를 건너뛰므로 미해석). 동반은 같은 장면 규칙.
+            //    Fall 직후 Transit 억제(fall_transit_suppress_sec)도 끔과 같다.
             //  - 이미 열린 episode(STARTED 가 나간 것)의 ENDED 와 F2·A 보류 ENDED 는 그대로 나간다 — 서버는 짝을 기대한다.
             //    이미 해석된 정체성·대기 중인 얼굴 사진 UnknownDetected 도 그대로.
+            //  - 켜면 info 로그: 트랙이 화면 속 상태로 들어감·풀림, 미룬 STARTED·Settled(구간당 한 번), 버린 ExitedFrame,
+            //    화면 속인 채 나간 Fall ("graph screen: trk=…"). 끄면 아무 줄도 없다.
             bool screen_suppress = false;
             float screen_enter_sec = 0.5f;
             float screen_release_sec = 2.0f;
@@ -678,7 +693,7 @@ namespace edge::graph {
             long long loiter_held = 0;         // 화면 속이라 미룬 Loitering STARTED (구간당 1 — 풀린 뒤 같은 구간에서 나갈 수 있음)
             long long transit_held = 0;        // 화면 속이라 미룬 Transit Settled (구간당 1, 위와 같음)
             long long exited_dropped = 0;      // 내지 않은 Transit ExitedFrame (마지막 관측이 화면 속)
-            long long fall_dropped = 0;        // 내지 않은 Fall
+            long long fall_on_screen = 0;      // 화면 속인 채 나간 Fall (Fall 은 면제 — 끔과 같이 나간다)
             long long reid_skipped = 0;        // 건너뛴 Re-ID 표본 기회 (재시도 간격마다 1)
         };
         const ScreenStats& screenStats() const { return screen_stats_; }
@@ -804,10 +819,15 @@ namespace edge::graph {
             // 주체 자격(Params::min_seen_sec). 관측 프레임마다 갱신, 한번 true 면 유지(트랙 소멸 뒤 판정에도 쓴다).
             bool qualified = false;
             // 화면 속 주체 (Params::screen_suppress). 켰을 때만 관측 프레임마다 갱신한다 — 끄면 늘 기본값(on = false).
+            // 근거는 관측 시간(Track::seen_ns 의 증분)으로 센다 — Params::screen_suppress 주석.
             struct Screen {
                 bool on = false;                          // 화면 속 주체로 정해짐 → 이벤트 억제
-                std::optional<std::uint64_t> run_since_ns;   // 화면 판정이 이어진 구간의 시작
-                std::optional<std::uint64_t> off_since_ns;   // 화면 아님이 이어진 구간의 시작 (비어 있음 = 직전 판정이 화면)
+                std::uint64_t last_seen_ns = 0;           // 직전 관측 때의 Track::seen_ns (이번 관측의 관측 간격 = 차)
+                int run_frames = 0;                       // 들어감: 연속으로 관측된 화면 판정 프레임 수
+                std::uint64_t run_obs_ns = 0;             // 들어감: 그 연속 구간의 관측 시간 (첫 판정 → 지금)
+                // 풀림: 화면 속이 된 뒤 최근 관측 (관측 간격, 화면 판정) — 관측 시간 2 × release 까지
+                std::deque<std::pair<std::uint64_t, bool>> window;
+                std::uint64_t win_ns = 0, win_screen_ns = 0;   // 창의 관측 시간 / 그중 화면 판정
                 std::uint64_t on_since_ns = 0;            // on 이 된 시각 (로그)
             };
             Screen screen;
@@ -1019,7 +1039,7 @@ namespace edge::graph {
         std::uint64_t screen_release_ns_;
         ScreenStats screen_stats_;
         // 이번 관측의 화면 판정으로 트랙의 화면 속 상태를 갱신 (켰을 때만 호출)
-        void updateScreen(int track_id, SettleState::Screen& sc, bool screen_now, std::uint64_t ts_ns);
+        void updateScreen(const Track& trk, SettleState::Screen& sc, bool screen_now, std::uint64_t ts_ns);
         // 이 트랙이 지금 화면 속 주체라 이벤트를 억제하는가 (끄면 항상 false)
         bool screenHeld(const SettleState& ss) const { return screen_suppress_ && ss.screen.on; }
         bool screenHeld(int track_id) const;
