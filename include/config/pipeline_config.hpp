@@ -207,6 +207,9 @@ struct PipelineConfig
         std::optional<int>   scene_max_objects;   // 0 = present 끔
         std::optional<int>   scene_min_hits;
         std::optional<float> min_seen_sec;        // GRAPH_MIN_SEEN_SEC: 동반·주체 자격의 관측 누적 시간 (0 = 끔)
+        std::optional<bool>  screen_suppress;     // GRAPH_SCREEN_SUPPRESS: 화면 속 주체 이벤트 억제 (0/1, 기본 0 = 끔)
+        std::optional<float> screen_enter_sec;    // GRAPH_SCREEN_ENTER_SEC: 화면 판정이 이만큼 이어지면 화면 속 주체
+        std::optional<float> screen_release_sec;  // GRAPH_SCREEN_RELEASE_SEC: 화면 아님이 이만큼 이어지면 풀림
         std::optional<std::set<int>> group_nms_classes;   // 빈 값 = 그룹 NMS 끔
         std::optional<float> group_nms_iou;
     };

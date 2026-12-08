@@ -375,6 +375,9 @@ int main() {
         overridden += override_if_set(graph_params.scene_max_objects,    g.scene_max_objects);
         overridden += override_if_set(graph_params.scene_min_hits,       g.scene_min_hits);
         overridden += override_if_set(graph_params.min_seen_sec,         g.min_seen_sec);
+        overridden += override_if_set(graph_params.screen_suppress,      g.screen_suppress);
+        overridden += override_if_set(graph_params.screen_enter_sec,     g.screen_enter_sec);
+        overridden += override_if_set(graph_params.screen_release_sec,   g.screen_release_sec);
         overridden += override_if_set(graph_params.group_nms_classes,    g.group_nms_classes);
         overridden += override_if_set(graph_params.group_nms_iou,        g.group_nms_iou);
 
@@ -1579,6 +1582,13 @@ int main() {
                      "judge time mean={:.1f}us max={:.1f}us",
                      ps.judged, ps.pairs, ps.on, ps.in_front, ps.behind, ps.screen,
                      ps.judged ? ps.total_us / static_cast<double>(ps.judged) : 0.0, ps.max_us);
+    }
+    if (graph_params.screen_suppress) {   // 끄면 줄도 없다(동결본과 같은 로그)
+        const auto& sc = stgraph.screenStats();
+        spdlog::info("graph screen summary: tracks entered={} left={} held(loitering_started={} transit_settled={}) "
+                     "dropped(transit_exited={} fall={}) reid samples skipped={}",
+                     sc.entered, sc.left, sc.loiter_held, sc.transit_held, sc.exited_dropped, sc.fall_dropped,
+                     sc.reid_skipped);
     }
     // 측정 요약 (TRACKER_LOG_CLASS_SWITCH=1). orchestrator 가 멈춘 뒤라 graph/tracker 를 만지는 스레드가 없다.
     if (stgraph.tracker().classSwitchLogEnabled()) {

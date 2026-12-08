@@ -557,6 +557,23 @@ namespace edge::graph {
             // 오검출 동반 3건·오검출 주체 STARTED/ENDED 1쌍이 빠지고, 0.1–0.2 s 조각 트랙의 EXITED 3건이 빠진다.
             float min_seen_sec = 1.5f;
 
+            // ---- 화면 속 주체 억제 (GRAPH_SCREEN_SUPPRESS, 기본 끔 = 동결본과 같은 동작) ----
+            // place.cpp 의 "화면 속" 판정(PlaceJudge relation 3: 주체 박스가 place.screen_classes(tv) 의 인정된 박스 안에
+            // screen_contained 이상 들어가고 tv 넓이의 screen_area_ratio 보다 작음)을 트랙별로 시간 평활해, "화면 속 주체"로
+            // 정해진 트랙은 이벤트를 내지 않는다. 판정 대상은 place 와 같다(주체 = event_classes — 사람·고양이·개).
+            // 이유: 라이브 16 분에 화면 판정 6545 회, 이벤트 122 건·트랙 id 365 까지 — 대부분 화면 속 사람이었다.
+            //  - 들어감: 화면 판정이 screen_enter_sec 이상 이어짐(그 사이 화면 아님이 screen_enter_sec 이상 이어지면 처음부터).
+            //    풀림: 화면 아님이 screen_release_sec 이상 이어짐. 시간은 관측된 프레임 기준(미관측 구간은 판정 없음).
+            //    가구 캐시에 tv 가 인정되기 전(처음 본 뒤 persist_sec)이나 PLACE_ENABLED=0 이면 판정이 없어 "화면 아님".
+            //  - 화면 속인 동안: Loitering STARTED · Transit Settled 는 미룬다(min_seen_sec 자격과 같은 방식 — 같은 구간에서 풀리면
+            //    그때 낸다), Transit ExitedFrame · Fall 은 내지 않는다, Re-ID 표본을 모으지 않는다(→ 해석·UnknownDetected·얼굴
+            //    채점 없음), 다른 이벤트의 동반(present)에서 뺀다, 가림 이어받기(A)의 새 트랙이 되지 않는다.
+            //  - 이미 열린 episode(STARTED 가 나간 것)의 ENDED 와 F2·A 보류 ENDED 는 그대로 나간다 — 서버는 짝을 기대한다.
+            //    이미 해석된 정체성·대기 중인 얼굴 사진 UnknownDetected 도 그대로.
+            bool screen_suppress = false;
+            float screen_enter_sec = 0.5f;
+            float screen_release_sec = 2.0f;
+
             // ---- 그룹 NMS (tracker 입력 직전) ----
             // YOLO NMS 는 클래스별이라 한 동물에 cat·dog 박스가 함께 남고, 트랙이 2개 생긴다
             // [실측-MX450: dog1 트랙 1·9, dog2 트랙 0·8 이 같은 동물. 이중 박스 IoU 0.96~0.99].
@@ -655,6 +672,17 @@ namespace edge::graph {
         };
         const PlaceStats& placeStats() const { return place_stats_; }
 
+        // 화면 속 주체 억제 계측 (Params::screen_suppress — 켰을 때만 main 이 종료 시 요약 로그)
+        struct ScreenStats {
+            long long entered = 0, left = 0;   // 트랙이 화면 속 상태로 들어감 / 풀림
+            long long loiter_held = 0;         // 화면 속이라 미룬 Loitering STARTED (구간당 1 — 풀린 뒤 같은 구간에서 나갈 수 있음)
+            long long transit_held = 0;        // 화면 속이라 미룬 Transit Settled (구간당 1, 위와 같음)
+            long long exited_dropped = 0;      // 내지 않은 Transit ExitedFrame (마지막 관측이 화면 속)
+            long long fall_dropped = 0;        // 내지 않은 Fall
+            long long reid_skipped = 0;        // 건너뛴 Re-ID 표본 기회 (재시도 간격마다 1)
+        };
+        const ScreenStats& screenStats() const { return screen_stats_; }
+
         const ObjectTracker& tracker() const { return tracker_; }
         const ReIdStats& reidStats() const { return reid_stats_; }
         // 그룹 NMS 로 지운 검출 누계 (측정 요약용)
@@ -716,6 +744,9 @@ namespace edge::graph {
             int far2d_run = 0;
             PlaceTally place_tally;               // 반경 내 관측마다 가구 관계 누계 → Ended 의 체류 구간 다수결
             std::deque<float> heights;            // 반경 내 관측 박스 높이(최근 우선, 상한 있음) → ② 기준 높이
+            // 화면 속 주체라 STARTED / Transit Settled 를 미뤘음 (계측을 구간당 한 번만 — Params::screen_suppress)
+            bool screen_loiter_held = false;
+            bool screen_transit_held = false;
 
             static Segment begin(const cv::Point2f& c, std::uint64_t ts_ns);
             void add(const std::optional<spatial::Point3D>& s3);
@@ -772,6 +803,14 @@ namespace edge::graph {
             std::vector<Cover> last_cover;
             // 주체 자격(Params::min_seen_sec). 관측 프레임마다 갱신, 한번 true 면 유지(트랙 소멸 뒤 판정에도 쓴다).
             bool qualified = false;
+            // 화면 속 주체 (Params::screen_suppress). 켰을 때만 관측 프레임마다 갱신한다 — 끄면 늘 기본값(on = false).
+            struct Screen {
+                bool on = false;                          // 화면 속 주체로 정해짐 → 이벤트 억제
+                std::optional<std::uint64_t> run_since_ns;   // 화면 판정이 이어진 구간의 시작
+                std::optional<std::uint64_t> off_since_ns;   // 화면 아님이 이어진 구간의 시작 (비어 있음 = 직전 판정이 화면)
+                std::uint64_t on_since_ns = 0;            // on 이 된 시각 (로그)
+            };
+            Screen screen;
 
             Loc lastLoc() const;
         };
@@ -940,7 +979,9 @@ namespace edge::graph {
         std::uint64_t place_majority_ns_;
         // 이번 프레임 주체 1개의 관계 판정 (debug 로그 포함)
         // abstain_on: 깊이가 없어 ON 을 정하지 못한 가구 key (착석 완충 자리) — 다수결에서 기권
-        std::vector<PlaceVote> judgeSubject(const Track& trk, std::uint64_t ts_ns, std::vector<int>* abstain_on);
+        // on_screen: 화면 속 판정(relation 3)이 하나라도 있었으면 true 로 (nullptr = 보지 않음 — 화면 억제 끔)
+        std::vector<PlaceVote> judgeSubject(const Track& trk, std::uint64_t ts_ns, std::vector<int>* abstain_on,
+                                            bool* on_screen = nullptr);
         std::vector<PlaceObject> placesAt(const PlaceHistory& h, std::uint64_t ts_ns, bool include_now) const;
         std::vector<PlaceObject> placesOf(const PlaceTally& t) const;
         std::uint64_t next_episode_seq_ = 1;
@@ -972,6 +1013,16 @@ namespace edge::graph {
         int scene_max_objects_;
         int scene_min_hits_;
         std::uint64_t min_seen_ns_;   // 0 = 끔
+        // 화면 속 주체 억제 (Params::screen_suppress). 꺼져 있으면 아래 상태는 갱신도 참조도 하지 않는다.
+        bool screen_suppress_;
+        std::uint64_t screen_enter_ns_;
+        std::uint64_t screen_release_ns_;
+        ScreenStats screen_stats_;
+        // 이번 관측의 화면 판정으로 트랙의 화면 속 상태를 갱신 (켰을 때만 호출)
+        void updateScreen(int track_id, SettleState::Screen& sc, bool screen_now, std::uint64_t ts_ns);
+        // 이 트랙이 지금 화면 속 주체라 이벤트를 억제하는가 (끄면 항상 false)
+        bool screenHeld(const SettleState& ss) const { return screen_suppress_ && ss.screen.on; }
+        bool screenHeld(int track_id) const;
         // group NMS
         std::set<int> group_nms_classes_;
         float group_nms_iou_;

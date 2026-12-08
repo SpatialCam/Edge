@@ -332,6 +332,17 @@ if(USE_GRPC)
     target_link_libraries(scene_check PRIVATE protobuf::libprotobuf)
 endif()
 
+# 화면 속 주체 억제(GRAPH_SCREEN_SUPPRESS) 자가 검증: 합성 tv + 사람 Detection → SpatioTemporalGraph(가짜 Re-ID/갤러리).
+# --dump 는 스위치 끔의 이벤트·debug 로그(동결본 빌드와 diff 용). 카메라·모델·CUDA·서버 불필요.
+add_executable(screen_check
+    tools/screen_check/screen_check.cpp
+    src/graph/object_tracker.cpp
+    src/graph/spatio_temporal_graph.cpp
+    src/graph/place.cpp
+)
+target_include_directories(screen_check PRIVATE include ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(screen_check PRIVATE ${OpenCV_LIBS} spdlog::spdlog)
+
 # Unknown 무작위 id / 갤러리 파일 자가 검증: id 형식·중복·충돌 재생성, 다른 프로세스·kill -9 뒤 독립,
 # 예전 unknown-N 과 섞인 갤러리 왕복, durable 저장. 카메라·모델·CUDA·GStreamer 불필요 (OpenCV core 는 YAML 용).
 add_executable(identity_check

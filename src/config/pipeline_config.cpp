@@ -421,6 +421,10 @@ PipelineConfig PipelineConfig::from_env() {
     g.scene_min_hits       = get_env_opt_int  ("GRAPH_SCENE_MIN_HITS",       1, 1000);
     // 잠깐 보인 트랙 제외(동반·Loitering/Transit 주체): 관측 누적 시간 ≥ 값 또는 정체성 해석. 0 = 끔. 범위 밖은 warn 후 기본값.
     g.min_seen_sec         = get_env_opt_float("GRAPH_MIN_SEEN_SEC",         0.0f, 60.0f);
+    // 화면 속 주체(tv 박스 안의 작은 사람·동물)의 이벤트 억제. 0 = 끔(기본 — 동결본과 같은 동작). 범위 밖은 warn 후 기본값.
+    if (const auto sp = get_env_opt_int("GRAPH_SCREEN_SUPPRESS", 0, 1)) g.screen_suppress = (*sp == 1);
+    g.screen_enter_sec     = get_env_opt_float("GRAPH_SCREEN_ENTER_SEC",     0.0f, 10.0f);
+    g.screen_release_sec   = get_env_opt_float("GRAPH_SCREEN_RELEASE_SEC",   0.0f, 60.0f);
     if (const char* gn = std::getenv("GRAPH_GROUP_NMS_CLASSES")) g.group_nms_classes = parse_int_csv(gn);
     g.group_nms_iou        = get_env_opt_float("GRAPH_GROUP_NMS_IOU",        0.05f, 1.0f);
 

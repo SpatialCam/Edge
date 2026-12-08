@@ -181,6 +181,9 @@ namespace edge::graph {
           scene_max_objects_(std::max(0, params.scene_max_objects)),
           scene_min_hits_(std::max(1, params.scene_min_hits)),
           min_seen_ns_(toNs(std::max(0.0f, params.min_seen_sec))),
+          screen_suppress_(params.screen_suppress),
+          screen_enter_ns_(toNs(std::max(0.0f, params.screen_enter_sec))),
+          screen_release_ns_(toNs(std::max(0.0f, params.screen_release_sec))),
           group_nms_classes_(std::move(params.group_nms_classes)),
           group_nms_iou_(params.group_nms_iou),
           reid_(reid),
@@ -293,6 +296,20 @@ namespace edge::graph {
                          "(observed < {:.2f}s and unresolved; Fall exempt)", min_seen_ns_ / 1e9);
         else
             spdlog::info("graph: min_seen_sec=0 — no observed-time condition on companions or subjects");
+        if (screen_suppress_) {
+            const auto& pp = place_cache_.params();
+            spdlog::info("graph: screen suppress ON — a subject judged on a screen (box >= {:.2f} inside a tv box and "
+                         "smaller than {:.2f} of it) for {:.1f}s gets no Loitering STARTED / Transit / Fall / Re-ID "
+                         "(no UnknownDetected) and is left out of companions until not on a screen for {:.1f}s; an open "
+                         "Loitering episode still ends",
+                         pp.screen_contained, pp.screen_area_ratio, screen_enter_ns_ / 1e9, screen_release_ns_ / 1e9);
+            // 화면 판정은 가구 위치 판정의 일부다 — 그것이 없으면 아무 트랙도 화면 속이 되지 않는다(동작은 시키되 드러낸다)
+            bool screen_class = false;
+            for (const int c : pp.screen_classes) screen_class = screen_class || pp.classes.count(c) > 0;
+            if (!pp.enabled || !screen_class)
+                spdlog::warn("graph: screen suppress has no effect: {}", !pp.enabled ? "PLACE_ENABLED=0"
+                                                                                    : "no screen class (tv) in PLACE_CLASSES");
+        }
         spdlog::info("graph: tracker class gate {} ({} group(s)), group NMS {} ({} classes, iou={})",
                      tracker_.classGateEnabled() ? "ON" : "OFF", params.tracker.class_groups.size(),
                      group_nms_classes_.empty() ? "OFF" : "ON", group_nms_classes_.size(), group_nms_iou_);
@@ -481,6 +498,7 @@ namespace edge::graph {
             float ioa;
         };
         std::vector<Gated> gated;
+        std::vector<int> screen_skipped;   // 화면 속 주체 (Params::screen_suppress — 끄면 늘 비어 있음)
         for (const auto& kv : tracker_.tracks()) {
             const Track& t = kv.second;
             if (rp.classes.count(t.class_id) == 0) continue;
@@ -495,6 +513,12 @@ namespace edge::graph {
                 elapsed(ts_ns, t.reid_last_try_ns) < reid_interval_ns_) continue;
             if (t.box.width < rp.min_box_w || t.box.height < rp.min_box_h) continue;
             if (rp.skip_border && atBorder(t.box)) continue;
+            // 화면 속 주체: 표본을 모으지 않는다 → 해석·UnknownDetected·얼굴 채점이 없다. 상태는 직전 관측 프레임의 값
+            // (화면 판정은 이 뒤 checkAnomalies 에서). 겹침 게이트처럼 시도 시각을 찍어 재시도 간격마다 한 번만 센다.
+            if (screen_suppress_ && screenHeld(t.track_id)) {
+                screen_skipped.push_back(t.track_id);
+                continue;
+            }
             if (rp.overlap_ioa > 0.0f && rp.overlap_ioa < 1.0f) {   // 1 이상은 절대 막지 않는다(IoA ≤ 1) → 계산 생략
                 const auto [ioa, other] = maxOverlap(t);
                 if (ioa > rp.overlap_ioa) {
@@ -511,6 +535,10 @@ namespace edge::graph {
             ++reid_stats_.overlap_skipped;
             spdlog::debug("graph: reid trk={} sample skipped - overlaps trk={} (IoA {:.2f} > {})", gt.id, gt.other,
                           gt.ioa, rp.overlap_ioa);
+        }
+        for (const int sid : screen_skipped) {
+            tracker_.markReIdAttempt(sid, ts_ns);
+            ++screen_stats_.reid_skipped;
         }
         if (cands.empty()) return;
 
@@ -923,6 +951,40 @@ namespace edge::graph {
         return min_seen_ns_ == 0 || t.seen_ns >= min_seen_ns_ || !t.profile_id.empty();
     }
 
+    bool SpatioTemporalGraph::screenHeld(int track_id) const {
+        if (!screen_suppress_) return false;
+        const auto it = state_.find(track_id);
+        return it != state_.end() && screenHeld(it->second.settle);
+    }
+
+    void SpatioTemporalGraph::updateScreen(int track_id, SettleState::Screen& sc, bool screen_now, std::uint64_t ts_ns) {
+        // 시간 히스테리시스(Params::screen_suppress 주석): 들어감 = 화면 판정이 enter 이상 이어짐(화면 아님 enter 이상이면
+        // 처음부터), 풀림 = 화면 아님이 release 이상 이어짐. 한 프레임 튄 박스·tv 미검출 한 번으로 뒤집히지 않는다
+        // (tv 는 가구 캐시가 유지하고, 그 앞을 덮은 주체가 있으면 가려짐으로 계속 인정된다).
+        if (screen_now) {
+            sc.off_since_ns.reset();
+            if (!sc.run_since_ns) sc.run_since_ns = ts_ns;
+            if (!sc.on && elapsed(ts_ns, *sc.run_since_ns) >= screen_enter_ns_) {
+                sc.on = true;
+                sc.on_since_ns = ts_ns;
+                ++screen_stats_.entered;
+                spdlog::debug("graph: screen trk={} ON (on a screen for {:.1f}s) -> no events while on", track_id,
+                              elapsed(ts_ns, *sc.run_since_ns) / 1e9);
+            }
+            return;
+        }
+        if (!sc.off_since_ns) sc.off_since_ns = ts_ns;
+        const std::uint64_t off_ns = elapsed(ts_ns, *sc.off_since_ns);
+        if (off_ns < (sc.on ? screen_release_ns_ : screen_enter_ns_)) return;
+        sc.run_since_ns.reset();
+        if (sc.on) {
+            sc.on = false;
+            ++screen_stats_.left;
+            spdlog::debug("graph: screen trk={} OFF (not on a screen for {:.1f}s, was on for {:.1f}s)", track_id,
+                          off_ns / 1e9, elapsed(*sc.off_since_ns, sc.on_since_ns) / 1e9);
+        }
+    }
+
     SpatioTemporalGraph::ExportedIdentity SpatioTemporalGraph::exportedIdentity(const Track& t) const {
         // Re-ID 비대상 클래스로 관측된 프레임이면 빈 값 (proto: "비대상 클래스면 빈 값").
         // YOLO 클래스 흔들림(사람 → 개)에 사람 프로필이 개 박스로 나가던 것 [실측-MX450 dog1 e2e].
@@ -940,6 +1002,7 @@ namespace edge::graph {
             if (!isSettleClass(t.class_id)) continue;   // 가구 등 정적 객체 제외
             if (t.hits < scene_min_hits_) continue;     // 1~2 프레임 오검출 깜빡임
             if (!qualifiedTrack(t)) continue;           // 잠깐 보인 트랙(관측 누적 < min_seen_sec, 미해석)
+            if (screen_suppress_ && screenHeld(t.track_id)) continue;   // 화면 속 주체 (직전 관측 프레임의 상태)
             ExportedIdentity id = exportedIdentity(t);   // 주체와 같은 규칙
             scene->push_back(SceneObject{t.track_id, t.class_id, t.box, std::move(id.profile_id), id.known});
         }
@@ -1061,7 +1124,10 @@ namespace edge::graph {
             const auto s3 = smoothPosition(trk, ss.pos_hist, ts_ns);
             // 가구 기준 위치: 이번 프레임 판정 → 기록 (이벤트별 시점의 다수결은 이 기록에서)
             std::vector<int> place_abstain;   // 깊이가 없어 ON 을 못 정한 가구 (착석 완충 자리)
-            std::vector<PlaceVote> place_votes = judgeSubject(trk, ts_ns, &place_abstain);
+            bool on_screen = false;           // 화면 속 판정(relation 3) — 화면 억제를 켰을 때만 본다
+            std::vector<PlaceVote> place_votes =
+                judgeSubject(trk, ts_ns, &place_abstain, screen_suppress_ ? &on_screen : nullptr);
+            if (screen_suppress_) updateScreen(id, ss.screen, on_screen, ts_ns);   // 아래 판정들이 이 프레임 상태를 본다
             const bool place_has_depth = depth_query_ != nullptr;   // 깊이 없는 프레임은 IN_FRONT 다수결에서 기권
             // 기록은 다수결 창 + 낙하 전이(fall_window) 만큼 — Fall 창은 낙하 시작 전 1 s
             st.place.push(ts_ns, place_votes, place_has_depth, place_abstain,
@@ -1074,6 +1140,13 @@ namespace edge::graph {
             std::optional<Event> flushed_end;  // F2 보류가 닫힘 — 이미 완성된 Ended
             if (want_fall) {
                 if (auto e = checkFall(trk, st.fall, ts_ns)) chosen = std::move(e);
+                // 화면 속 주체의 Fall 은 내지 않는다(소비 — fired 는 그대로라 다시 서기 전에는 또 나지 않는다).
+                // Transit·Loitering 판정보다 먼저 버린다 → 그 둘은 Fall 이 없었던 것처럼 (둘 다 화면 속이라 미뤄진다)
+                if (chosen && screenHeld(ss)) {
+                    spdlog::debug("graph: trk={} Fall dropped: on a screen", id);
+                    ++screen_stats_.fall_dropped;
+                    chosen.reset();
+                }
             }
             if (want_settle) {
                 SettleResult r = checkSettle(trk, ss, ts_ns, s3);
@@ -1180,6 +1253,11 @@ namespace edge::graph {
                                       it->first,
                                       elapsed(it->second.settle.last_seen_ns, it->second.fall.fired_ns) / 1e9);
                         ++settle_stats_.transit_after_fall;
+                    } else if (screenHeld(it->second.settle)) {
+                        // 마지막 관측이 화면 속 주체 — 화면(tv) 가장자리로 나간 것이지 방을 나간 것이 아니다
+                        spdlog::debug("graph: trk={} Transit ExitedFrame dropped: on a screen at its last observation",
+                                      it->first);
+                        ++screen_stats_.exited_dropped;
                     } else {
                         e->present = companions(it->second.settle.last_scene, it->first);
                         out.push_back(std::move(*e));
@@ -1397,15 +1475,23 @@ namespace edge::graph {
         // 이어받으면 이 정착은 "같은 자리에 계속 있음"이라 Transit 이 없고(F2 와 같음) 새 Started 도 없다.
         // 판정은 늦어도 이 트랙의 STARTED 가 판정될 프레임(dwell)에 끝난다 — 그 프레임까지 근거가 없으면 이어받지 않고 보류를
         // 닫는다(가린 사람의 행방 · Re-ID 증거: Params::occlusion_cover_min 주석). STARTED 의 시각·프레임은 달라지지 않는다.
-        if (!occluded_.empty() && !seg.loiter_fired && !ss.pending && ss.qualified &&
+        // 화면 속 주체는 이어받지 않는다(가려졌던 사람이 아니다) — 보류는 그대로 남아 다른 트랙·시간 초과로 닫힌다.
+        if (!occluded_.empty() && !seg.loiter_fired && !ss.pending && ss.qualified && !screenHeld(ss) &&
             (seg.settled || dwell_ns >= loiter_dwell_ns_) &&
             adoptOccluded(trk, seg, ts_ns, dwell_ns >= loiter_dwell_ns_)) {
             ss.origin.reset();
             ss.origin_left_ns = 0;
             seg.transit_open = false;
         }
+        // 화면 속 주체(Params::screen_suppress): 자격과 같은 방식으로 미룬다 — 같은 구간에서 풀리면 그때 판정, 구간이 먼저
+        // 끝나면 없음(출발점 A 는 이 구간으로 바뀐다).
+        if (screenHeld(ss) && seg.transit_open && ss.origin && ss.qualified && !seg.screen_transit_held) {
+            seg.screen_transit_held = true;
+            ++screen_stats_.transit_held;
+            spdlog::debug("graph: trk={} Transit Settled held: on a screen", trk.track_id);
+        }
         // Transit Settled 판정: 정착 프레임에, 주체 자격(min_seen_sec)이 없으면 같은 구간에서 자격이 생기는 프레임에.
-        if (seg.transit_open && ss.origin && ss.qualified) {
+        if (seg.transit_open && ss.origin && ss.qualified && !screenHeld(ss)) {
             // 시각 = 출발(A 구간의 마지막 반경 내 관측) − lead_transit_depart, 판정 − transit_back_max 보다 이르지 않게.
             // 같은 구간 STARTED(구간 시작 − 0.5 s)보다 앞선다(출발 ≤ 이 구간 시작). box·keyframe·장면은 판정 프레임.
             if (auto d = makeTransit(*ss.origin, seg.loc(), TransitEnd::Settled)) {
@@ -1424,7 +1510,15 @@ namespace edge::graph {
         // 이 프레임에 같은 트랙의 Transit Settled 가 나가면 Started 는 arbitration(Transit > Loitering)에 밀려 버려진다 →
         // 소비하지 않고 다음 관측 프레임에 낸다. 자격(min_seen_sec)으로 미뤄진 Settled 와 Started 는 같은 프레임에 풀리고
         // (둘 다 ss.qualified), settle_sec == loiter_dwell_sec 설정도 같은 프레임이다. 예전엔 Started 없이 Ended 만 나갔다.
-        if (!seg.loiter_fired && dwell_ns >= loiter_dwell_ns_ && ss.qualified && !r.transit) {
+        // 화면 속 주체도 같은 방식으로 미룬다(episode 를 열지 않음 → ENDED 도 없음). 풀리면 같은 구간에서 그 프레임에 낸다.
+        if (screenHeld(ss) && !seg.loiter_fired && dwell_ns >= loiter_dwell_ns_ && ss.qualified && !r.transit &&
+            !seg.screen_loiter_held) {
+            seg.screen_loiter_held = true;
+            ++screen_stats_.loiter_held;
+            spdlog::debug("graph: trk={} Loitering STARTED held: on a screen (dwell {:.1f}s)", trk.track_id,
+                          dwell_ns / 1e9);
+        }
+        if (!seg.loiter_fired && dwell_ns >= loiter_dwell_ns_ && ss.qualified && !r.transit && !screenHeld(ss)) {
             seg.loiter_fired = true; // 구간당 1회(밀려도 소비)
             // episode 는 arbitration 에 밀려 Started 가 안 나가도 열린다 → Ended 는 나간다.
             // 서버는 Started 없는 Ended 를 받을 수 있음(드묾: 같은 프레임 Fall).
@@ -1455,7 +1549,7 @@ namespace edge::graph {
     }
 
     std::vector<PlaceVote> SpatioTemporalGraph::judgeSubject(const Track& trk, std::uint64_t ts_ns,
-                                                             std::vector<int>* abstain_on) {
+                                                             std::vector<int>* abstain_on, bool* on_screen) {
         if (!place_cache_.params().enabled) return {};
         const auto furniture = place_cache_.stable();   // 가려진 가구는 캐시가 유지 (update 의 가려짐 규칙)
         if (furniture.empty()) return {};
@@ -1474,6 +1568,7 @@ namespace edge::graph {
             else if (j.relation == 1) ++place_stats_.in_front;
             else if (j.relation == 2) ++place_stats_.behind;
             else if (j.relation == 3) ++place_stats_.screen;
+            if (on_screen && j.relation == 3) *on_screen = true;
             if (!dbg) continue;
             const auto* e = place_cache_.find(j.key);
             // 앞부분(… -> REL)은 tools/frag_stats/place_stats.py·tools/place_check 가 읽는 형식 — 뒤에만 덧붙일 것
