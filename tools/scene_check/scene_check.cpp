@@ -240,6 +240,9 @@ namespace {
         // 잠깐 보인 트랙 제외(min_seen_sec)도 끔: 기존 시나리오는 몇 프레임짜리 트랙의 동반·주체 판정 프레임을 확인한다.
         // 이 규칙은 [28] 이 따로 켜서 확인.
         p.min_seen_sec = 0.0f;
+        // 화면 속 주체 억제(기본 켬)도 끔: 기존 시나리오는 동결본 동작을 확인한다 — [14f] 는 tv 화면 속 사람의 STARTED 가
+        // places 없이 나가는 것을 본다. 억제 동작은 tools/screen_check 가 확인.
+        p.screen_suppress = false;
         return p;
     }
 

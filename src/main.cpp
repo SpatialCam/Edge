@@ -378,6 +378,7 @@ int main() {
         overridden += override_if_set(graph_params.screen_suppress,      g.screen_suppress);
         overridden += override_if_set(graph_params.screen_enter_sec,     g.screen_enter_sec);
         overridden += override_if_set(graph_params.screen_release_sec,   g.screen_release_sec);
+        overridden += override_if_set(graph_params.screen_area_ratio,    g.screen_area_ratio);
         overridden += override_if_set(graph_params.group_nms_classes,    g.group_nms_classes);
         overridden += override_if_set(graph_params.group_nms_iou,        g.group_nms_iou);
 

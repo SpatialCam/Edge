@@ -557,11 +557,18 @@ namespace edge::graph {
             // 오검출 동반 3건·오검출 주체 STARTED/ENDED 1쌍이 빠지고, 0.1–0.2 s 조각 트랙의 EXITED 3건이 빠진다.
             float min_seen_sec = 1.5f;
 
-            // ---- 화면 속 주체 억제 (GRAPH_SCREEN_SUPPRESS, 기본 끔 = 동결본과 같은 동작) ----
-            // place.cpp 의 "화면 속" 판정(PlaceJudge relation 3: 주체 박스가 place.screen_classes(tv) 의 인정된 박스 안에
-            // screen_contained 이상 들어가고 tv 넓이의 screen_area_ratio 보다 작음)을 트랙별로 시간 평활해, "화면 속 주체"로
-            // 정해진 트랙은 Fall 말고는 이벤트를 내지 않는다. 판정 대상은 place 와 같다(주체 = event_classes — 사람·고양이·개).
-            // 이유: 라이브 16 분에 화면 판정 6545 회, 이벤트 122 건·트랙 id 365 까지 — 대부분 화면 속 사람이었다.
+            // ---- 화면 속 주체 억제 (GRAPH_SCREEN_SUPPRESS, 기본 켬. false = 동결본(626fccb)과 같은 동작) ----
+            // 프레임 판정 "화면 속": 주체 박스가 인정된 place.screen_classes(tv) 박스 안에 place.screen_contained(0.9) 이상
+            // 들어감 + (screen_area_ratio > 0 이면) 주체 넓이 < tv 넓이 × screen_area_ratio. 이것을 트랙별로 시간 평활해
+            // "화면 속 주체"로 정해진 트랙은 Fall 말고는 이벤트를 내지 않는다. 판정 대상은 place 와 같다(주체 = event_classes —
+            // 사람·고양이·개). 이유: 라이브 16 분에 화면 판정 6545 회, 이벤트 122 건·트랙 id 365 까지 — 대부분 화면 속 사람이었다.
+            //  - 넓이 조건은 억제 판정에만 쓴다. 가구 위치(place) 의 relation 3("screen", 이벤트 places·place summary·평가)은
+            //    그대로 place.screen_area_ratio(0.5)를 쓴다 → 이 값은 place 결과를 바꾸지 않는다.
+            //    기본 0 = 넓이 제한 없음: 화면 클로즈업(얼굴·상반신이 tv 의 절반 넘게 참)도 억제한다 [실측-Jetson 라이브 trk 236:
+            //    ov 0.83~1.00, cv 0.51~0.95 — tv 의 절반보다 커서 place 의 screen 이 아니었다]. 0.5 = 예전(place 와 같은) 판정.
+            //    감수하는 대가: tv 박스(창문·모니터 오인 포함) 안에 90 % 이상 들어가는 실제 사람은 tv 보다 크지 않은 한 억제된다
+            //    (tv 앞에 선 사람은 보통 tv 보다 키가 커서 90 % 안에 들지 않는다). 그래도 Fall 은 나간다(아래).
+            //    place.overlap_front 가 screen_contained 보다 크게 설정되면 그 쌍은 판정 목록에 없어 화면 판정도 없다(place 와 같음).
             //  - 근거는 관측된 프레임만 센다. "관측 시간" = 그 트랙이 관측된 프레임마다의 프레임 간격(Track::seen_ns 의 증분 —
             //    미관측 공백은 빠지고 한 간격은 0.5 s 상한). 판정이 없는 프레임(트랙 미관측)은 상태를 바꾸지 않는다.
             //  - 들어감: 연속으로 관측된 화면 판정 프레임이 3 개 이상이고, 그 연속 구간의 관측 시간(첫 판정 → 지금)이
@@ -585,9 +592,12 @@ namespace edge::graph {
             //    이미 해석된 정체성·대기 중인 얼굴 사진 UnknownDetected 도 그대로.
             //  - 켜면 info 로그: 트랙이 화면 속 상태로 들어감·풀림, 미룬 STARTED·Settled(구간당 한 번), 버린 ExitedFrame,
             //    화면 속인 채 나간 Fall ("graph screen: trk=…"). 끄면 아무 줄도 없다.
-            bool screen_suppress = false;
+            //  - 끄기: GRAPH_SCREEN_SUPPRESS=0 → 이벤트·로그가 동결본과 같다(평가 재생으로 동결본을 재현할 때 필요).
+            //    검사 도구(scene_check 등)처럼 동결본 동작을 확인하는 곳은 false 로 명시한다.
+            bool screen_suppress = true;
             float screen_enter_sec = 0.5f;
             float screen_release_sec = 2.0f;
+            float screen_area_ratio = 0.0f;   // 억제 판정의 넓이 상한 (tv 넓이 대비, 0 = 제한 없음, 0.5 = place 의 screen 과 같음)
 
             // ---- 그룹 NMS (tracker 입력 직전) ----
             // YOLO NMS 는 클래스별이라 한 동물에 cat·dog 박스가 함께 남고, 트랙이 2개 생긴다
@@ -999,7 +1009,8 @@ namespace edge::graph {
         std::uint64_t place_majority_ns_;
         // 이번 프레임 주체 1개의 관계 판정 (debug 로그 포함)
         // abstain_on: 깊이가 없어 ON 을 정하지 못한 가구 key (착석 완충 자리) — 다수결에서 기권
-        // on_screen: 화면 속 판정(relation 3)이 하나라도 있었으면 true 로 (nullptr = 보지 않음 — 화면 억제 끔)
+        // on_screen: 억제용 화면 속 판정(Params::screen_suppress — tv 안 screen_contained 이상 + screen_area_ratio)이
+        // 하나라도 있었으면 true 로 (nullptr = 보지 않음 — 화면 억제 끔). place 의 relation 은 바꾸지 않는다.
         std::vector<PlaceVote> judgeSubject(const Track& trk, std::uint64_t ts_ns, std::vector<int>* abstain_on,
                                             bool* on_screen = nullptr);
         std::vector<PlaceObject> placesAt(const PlaceHistory& h, std::uint64_t ts_ns, bool include_now) const;
@@ -1037,6 +1048,7 @@ namespace edge::graph {
         bool screen_suppress_;
         std::uint64_t screen_enter_ns_;
         std::uint64_t screen_release_ns_;
+        float screen_area_ratio_;
         ScreenStats screen_stats_;
         // 이번 관측의 화면 판정으로 트랙의 화면 속 상태를 갱신 (켰을 때만 호출)
         void updateScreen(const Track& trk, SettleState::Screen& sc, bool screen_now, std::uint64_t ts_ns);

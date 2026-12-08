@@ -188,6 +188,7 @@ namespace edge::graph {
           screen_suppress_(params.screen_suppress),
           screen_enter_ns_(toNs(std::max(0.0f, params.screen_enter_sec))),
           screen_release_ns_(toNs(std::max(0.0f, params.screen_release_sec))),
+          screen_area_ratio_(std::max(0.0f, params.screen_area_ratio)),
           group_nms_classes_(std::move(params.group_nms_classes)),
           group_nms_iou_(params.group_nms_iou),
           reid_(reid),
@@ -302,12 +303,16 @@ namespace edge::graph {
             spdlog::info("graph: min_seen_sec=0 — no observed-time condition on companions or subjects");
         if (screen_suppress_) {
             const auto& pp = place_cache_.params();
-            spdlog::info("graph: screen suppress ON — a subject judged on a screen (box >= {:.2f} inside a tv box and "
-                         "smaller than {:.2f} of it) in >= {} consecutive observed frames spanning >= {:.1f}s gets no "
-                         "Loitering STARTED / Transit Settled (held) / Transit ExitedFrame / Re-ID (no UnknownDetected) and "
-                         "is left out of companions, until not on a screen for {:.1f}s observed within the last {:.1f}s "
-                         "observed; Fall is still sent and an open Loitering episode still ends",
-                         pp.screen_contained, pp.screen_area_ratio, kScreenEnterMinFrames, screen_enter_ns_ / 1e9,
+            const std::string size_rule =
+                screen_area_ratio_ > 0.0f ? fmt::format("smaller than {:.2f} of it", screen_area_ratio_)
+                                          : std::string("any size, close-ups included");
+            spdlog::info("graph: screen suppress ON (default; GRAPH_SCREEN_SUPPRESS=0 = frozen behaviour) — a subject "
+                         "judged on a screen (box >= {:.2f} inside a tv box, {}) in >= {} consecutive observed frames "
+                         "spanning >= {:.1f}s gets no Loitering STARTED / Transit Settled (held) / Transit ExitedFrame / "
+                         "Re-ID (no UnknownDetected) and is left out of companions, until not on a screen for {:.1f}s "
+                         "observed within the last {:.1f}s observed; Fall is still sent, an open Loitering episode still "
+                         "ends, place relations are unchanged",
+                         pp.screen_contained, size_rule, kScreenEnterMinFrames, screen_enter_ns_ / 1e9,
                          screen_release_ns_ / 1e9, 2 * screen_release_ns_ / 1e9);
             // 화면 판정은 가구 위치 판정의 일부다 — 그것이 없으면 아무 트랙도 화면 속이 되지 않는다(동작은 시키되 드러낸다)
             bool screen_class = false;
@@ -1600,7 +1605,16 @@ namespace edge::graph {
             else if (j.relation == 1) ++place_stats_.in_front;
             else if (j.relation == 2) ++place_stats_.behind;
             else if (j.relation == 3) ++place_stats_.screen;
-            if (on_screen && j.relation == 3) *on_screen = true;
+            // 억제용 화면 판정 (켰을 때만): place.cpp 의 relation 3 과 같은 식(포함 비율·넓이)이되 넓이 상한은
+            // Params::screen_area_ratio (0 = 없음 — 클로즈업). relation 은 그대로 둔다 → place 결과·계측은 바뀌지 않는다.
+            // 판정 목록(diag)에는 overlap_front 이상 겹친 쌍이 모두 있다(screen_contained 이상이면 늘 포함).
+            if (on_screen && !*on_screen && j.overlap >= place_cache_.params().screen_contained) {
+                const auto* f = place_cache_.find(j.key);
+                if (f && place_cache_.params().screen_classes.count(f->classId()) &&
+                    (screen_area_ratio_ <= 0.0f ||
+                     static_cast<float>(trk.box.area()) < screen_area_ratio_ * static_cast<float>(f->rect().area())))
+                    *on_screen = true;
+            }
             if (!dbg) continue;
             const auto* e = place_cache_.find(j.key);
             // 앞부분(… -> REL)은 tools/frag_stats/place_stats.py·tools/place_check 가 읽는 형식 — 뒤에만 덧붙일 것

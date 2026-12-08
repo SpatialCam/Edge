@@ -7,9 +7,10 @@
 //   ./screen_check --dump   # 스위치 끔으로 시나리오를 돌려 이벤트·debug 로그를 찍는다(동결본 빌드와 diff 용)
 //
 // 동결본 비교: 같은 파일을 -DSCREEN_BASELINE 으로 동결본(626fccb) 소스에 대고 빌드해 --dump 출력을 diff 한다
-// (끔 = 이벤트·순서·시각·로그가 동결본과 같아야 한다). BASELINE 빌드는 새 필드를 건드리지 않는다.
+// (끔 = 이벤트·순서·시각·로그·가구 위치 계측이 동결본과 같아야 한다). 스위치는 기본 켬이라 --dump 는 끔을 명시한다.
+// BASELINE 빌드는 새 필드를 건드리지 않는다.
 //
-// 검사 항목 (스위치 켬, 기본 enter 0.5 s / release 2 s):
+// 검사 항목 (스위치 켬, 기본 enter 0.5 s / release 2 s / 넓이 제한 없음):
 //   A) tv 안의 작은 사람이 8 s 서 있다 사라짐 → 이벤트 0 (끔: STARTED · UnknownDetected · ENDED)
 //   B) tv 와 겹치지만 안에 들지 않는 실제 사람 → STARTED · UnknownDetected 그대로, 화면 속 사람은 동반에서 빠짐
 //   C) 화면 속에서 걸어 나와 다른 자리에 앉음 → 옛 자리 STARTED 없음, Transit · 새 자리 STARTED 는 끔과 같은 프레임,
@@ -27,6 +28,10 @@
 //   K) 미관측 공백을 사이에 둔 화면 판정: 관측 두 번(0.5 s 간격)으로는 안 들어감, 공백 뒤에는 관측 시간으로 셈
 //   L) 반려동물(개)도 화면 속 주체 (place 의 주체 클래스와 같음)
 //   M) 가림 이어받기(A): 화면 속 새 트랙은 가려져 사라진 사람의 episode 를 이어받지 않음 (끔: 이어받음)
+//   N) 화면 클로즈업(tv 의 50–95 %, 들어간 뒤 잠깐 tv 안 0.83) → 억제. 넓이 0.5 = 예전 판정(억제 안 됨 = 끔과 같음)
+//   O) tv 앞에 선 실제 사람(tv 보다 키가 커서 90 % 안에 들지 않음) → 억제되지 않음 (끔과 같음)
+//   P) 큰 tv 안에 90 % 이상 들어간 tv 절반보다 큰 실제 사람 → 억제됨(감수하는 대가), Fall 은 끔과 같이 나감
+//   Q) Params 기본 = 켬(모든 시나리오에서 명시적 켬과 같음), 명시적 끔은 화면 줄 없음, 가구 위치 계측은 스위치와 무관
 #include "graph/spatio_temporal_graph.hpp"
 
 #include <spdlog/sinks/ostream_sink.h>
@@ -135,23 +140,29 @@ namespace {
         std::string log;                       // debug 로그 ("%l %v")
         std::set<int> subject_tracks;          // tv 가 아닌 검출이 받은 track_id (한 트랙으로 유지됐는지)
         graph::SpatioTemporalGraph::SettleStats settle;
+        graph::SpatioTemporalGraph::PlaceStats place;   // 가구 위치 판정 계측 (스위치와 무관해야 한다)
 #ifndef SCREEN_BASELINE
         graph::SpatioTemporalGraph::ScreenStats sc;
         std::vector<int> enter_frames, leave_frames;   // 화면 속 상태 들어감 / 풀림이 일어난 프레임
 #endif
     };
 
-    RunResult run(const Scenario& s, bool screen_on, float enter = -1.0f, float release = -1.0f) {
+    // set_switch = false: screen_suppress 를 건드리지 않는다(Params 기본값 그대로 — 기본 켬 확인용)
+    RunResult run(const Scenario& s, bool screen_on, float enter = -1.0f, float release = -1.0f, float area = -1.0f,
+                  bool set_switch = true) {
         Params p = baseParams();
         if (s.default_reid) p.reid = graph::SpatioTemporalGraph::ReIdPolicy{};
 #ifndef SCREEN_BASELINE
-        p.screen_suppress = screen_on;
+        if (set_switch) p.screen_suppress = screen_on;
         if (enter >= 0.0f) p.screen_enter_sec = enter;
         if (release >= 0.0f) p.screen_release_sec = release;
+        if (area >= 0.0f) p.screen_area_ratio = area;
 #else
         (void)screen_on;
         (void)enter;
         (void)release;
+        (void)area;
+        (void)set_switch;
 #endif
         RunResult r;
         std::ostringstream os;
@@ -180,6 +191,7 @@ namespace {
             if (s.end_observation)
                 for (auto& e : g.endObservation()) r.evs.push_back(std::move(e));
             r.settle = g.settleStats();
+            r.place = g.placeStats();
 #ifndef SCREEN_BASELINE
             r.sc = g.screenStats();
 #endif
@@ -409,9 +421,54 @@ namespace {
                 }};
     }
 
+    // N: 화면 클로즈업 — tv(kTvBox, 넓이 114000) 안에 다 들어간 박스가 3 s 에 걸쳐 tv 의 50.2 % → 94.8 % 로 커진다.
+    //    40–42 는 왼쪽으로 92 px 밀려 tv 안 0.83 (들어간 뒤의 짧은 이탈 — 라이브 trk 236 의 ov 0.83). 13 s.
+    cv::Rect closeUp(int i) {
+        const int t = std::min(30, std::max(0, i - 30));
+        const int w = 260 + 110 * t / 30, h = 220 + 72 * t / 30;
+        const int x = 960 - 55 * t / 30, y = 140 - 37 * t / 30;
+        if (i >= 40 && i <= 42) return cv::Rect(900 - (17 * w + 50) / 100, y, w, h);   // tv 안 0.83
+        return cv::Rect(x, y, w, h);
+    }
+    Scenario scenN() {
+        return {"N close-up on the tv", 130, [](int i) {
+                    if (i >= 30) return withTv({det(closeUp(i))});
+                    return withTv({});
+                }};
+    }
+    // O: tv 앞에 선 실제 사람 — tv 보다 키가 커서 tv 박스 안 0.67 (90 % 안에 들지 않음). 위아래로 조금 흔들림.
+    Scenario scenO() {
+        return {"O real person in front of the tv, taller than it", 120, [](int i) {
+                    if (i < 30) return withTv({});
+                    return withTv({det(cv::Rect(1000, 80 + (i % 4), 120, 450))});
+                }};
+    }
+    // P: 세로로 긴 큰 "tv"(문·거울 오인 같은 것, 240x480 넓이 115200) 안에 90 % 이상 들어간 실제 사람(176x440, tv 의 67 %)이
+    //    서 있다 넘어짐. 넘어짐 박스는 E 의 순서를 2.2 배 한 것(누운 박스는 tv 밖으로 나간다).
+    const cv::Rect kTvTall(650, 20, 240, 480);
+    cv::Rect bigFall(int k) {
+        const cv::Rect& b = kFallSeq[k];
+        return cv::Rect(680 + (b.x - 900) * 22 / 10, 40 + (b.y - 80) * 22 / 10, b.width * 22 / 10, b.height * 22 / 10);
+    }
+    Scenario scenP() {
+        return {"P real person mostly inside a large tv falls", 120, [](int i) {
+                    if (i < 30) return withTv({}, kTvTall);
+                    const int k = i < 80 ? 0 : std::min(5, i - 79);
+                    return withTv({det(bigFall(k))}, kTvTall);
+                }};
+    }
+
     std::vector<Scenario> allScenarios() {
-        return {scenA(),  scenB(),  scenC(),  scenC2(), scenD(),  scenD2(), scenE(),  scenF(), scenG(),
-                scenH(33), scenH(45), scenI(), scenJ1(), scenJ2(), scenJ3(), scenK1(), scenK2(), scenL(), scenM()};
+        return {scenA(),  scenB(),  scenC(),  scenC2(), scenD(),  scenD2(), scenE(),  scenF(),  scenG(),
+                scenH(33), scenH(45), scenI(), scenJ1(), scenJ2(), scenJ3(), scenK1(), scenK2(), scenL(), scenM(),
+                scenN(),  scenO(),  scenP()};
+    }
+
+    std::string placeLine(const graph::SpatioTemporalGraph::PlaceStats& p) {
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "place judged=%lld pairs=%lld on=%lld front=%lld behind=%lld screen=%lld", p.judged,
+                      p.pairs, p.on, p.in_front, p.behind, p.screen);
+        return buf;
     }
 
     // 로그의 시간 측정값(ms)은 실행마다 다르다 → diff 용으로 지운다
@@ -425,6 +482,7 @@ namespace {
             const RunResult r = run(s, false);
             std::printf("=== %s\n", s.name);
             for (const auto& e : r.evs) std::printf("%s\n", line(e).c_str());
+            std::printf("%s\n", placeLine(r.place).c_str());
             std::printf("--- log\n%s", normalizeLog(r.log).c_str());
         }
         return 0;
@@ -743,6 +801,95 @@ namespace {
         CHECK(on.sc.entered == 1, "on: only N is a screen subject (entered=%lld)", on.sc.entered);
         CHECK(on.subject_tracks.size() == 3, "P, B, N = 3 tracks (%zu)", on.subject_tracks.size());
     }
+
+    bool sameEvents(const RunResult& a, const RunResult& b) {
+        if (a.evs.size() != b.evs.size()) return false;
+        for (std::size_t i = 0; i < a.evs.size(); ++i)
+            if (line(a.evs[i]) != line(b.evs[i])) return false;
+        return true;
+    }
+    bool samePlace(const graph::SpatioTemporalGraph::PlaceStats& a, const graph::SpatioTemporalGraph::PlaceStats& b) {
+        return placeLine(a) == placeLine(b);
+    }
+
+    void testN() {
+        std::printf("[N] close-up on the tv (50-95 %% of the tv, briefly 0.83 inside after entering)\n");
+        const auto off = run(scenN(), false), on = run(scenN(), true), old = run(scenN(), true, -1.0f, -1.0f, 0.5f);
+        printEvents("off", off);
+        printEvents("on (default: no area limit)", on);
+        printEvents("on, area ratio 0.5", old);
+        CHECK(count(off.evs, "STARTED") == 1 && count(off.evs, "UNKNOWN") == 1, "off sanity: STARTED + UNKNOWN");
+        CHECK(on.evs.empty(), "default: close-up suppressed (%zu events)", on.evs.size());
+        CHECK(on.enter_frames == std::vector<int>{35} && on.sc.left == 0,
+              "default: enter=%s left=%lld (the 0.83 frames 40-42 do not release)", frames(on.enter_frames).c_str(),
+              on.sc.left);
+        CHECK(on.subject_tracks.size() == 1, "one track (%zu)", on.subject_tracks.size());
+        // 넓이 0.5 = 예전 판정: 50.2 % 이상이라 한 번도 화면 속이 아님 → 끔과 같은 이벤트
+        CHECK(old.sc.entered == 0 && sameEvents(old, off), "ratio 0.5: as before (entered=%lld, same events=%d)",
+              old.sc.entered, sameEvents(old, off));
+        // place 의 screen 관계는 넓이 0.5 그대로 — 클로즈업은 place 로는 screen 이 아니다(라이브 trk 236 과 같음)
+        CHECK(off.place.screen == 0 && samePlace(on.place, off.place) && samePlace(old.place, off.place),
+              "place relations unchanged by the switch: off {%s} on {%s}", placeLine(off.place).c_str(),
+              placeLine(on.place).c_str());
+    }
+
+    void testO() {
+        std::printf("[O] real person in front of a tv, taller than it (not 90 %% inside) -> never suppressed\n");
+        const auto off = run(scenO(), false), on = run(scenO(), true);
+        printEvents("on", on);
+        CHECK(count(off.evs, "STARTED") == 1 && count(off.evs, "UNKNOWN") == 1, "off sanity: STARTED + UNKNOWN");
+        CHECK(on.sc.entered == 0 && sameEvents(on, off), "on: entered=%lld, same events as off=%d", on.sc.entered,
+              sameEvents(on, off));
+        CHECK(on.subject_tracks.size() == 1, "one track (%zu)", on.subject_tracks.size());
+    }
+
+    void testP() {
+        std::printf("[P] real person 90 %%+ inside a large tv, bigger than half of it -> suppressed (accepted cost), "
+                    "Fall still sent\n");
+        const auto off = run(scenP(), false), on = run(scenP(), true), old = run(scenP(), true, -1.0f, -1.0f, 0.5f);
+        printEvents("off", off);
+        printEvents("on", on);
+        CHECK(count(off.evs, "STARTED") >= 1 && count(off.evs, "FALL") == 1, "off sanity: STARTED, FALL");
+        CHECK(on.enter_frames == std::vector<int>{35}, "on: suppressed from frame %s (want 35)",
+              frames(on.enter_frames).c_str());
+        const Event* s_on = first(on.evs, "STARTED");
+        const Event* f_on = first(on.evs, "FALL");
+        CHECK(f_on && (!s_on || s_on->judgedNs() > f_on->judgedNs()),
+              "on: the standing episode's STARTED is held (first STARTED at %d)", s_on ? frameOf(s_on->judgedNs()) : -1);
+        checkFallSame("P", off, on);
+        CHECK(old.sc.entered == 0 && sameEvents(old, off), "ratio 0.5: not suppressed (entered=%lld, same events=%d)",
+              old.sc.entered, sameEvents(old, off));
+        CHECK(on.subject_tracks.size() == 1, "one track (%zu)", on.subject_tracks.size());
+    }
+
+    void testDefault() {
+        std::printf("[Q] default Params = switch on; explicit off; place results never depend on the switch\n");
+        const Params d{};
+        CHECK(d.screen_suppress && d.screen_area_ratio == 0.0f && d.screen_enter_sec == 0.5f &&
+                  d.screen_release_sec == 2.0f,
+              "defaults: suppress=%d area=%.2f enter=%.2f release=%.2f", d.screen_suppress, d.screen_area_ratio,
+              d.screen_enter_sec, d.screen_release_sec);
+        int same_default = 0, differ_off = 0, same_place = 0, n = 0;
+        for (const auto& s : allScenarios()) {
+            ++n;
+            const auto def = run(s, false, -1.0f, -1.0f, -1.0f, /*set_switch=*/false);   // Params 기본값 그대로
+            const auto on = run(s, true), off = run(s, false);
+            const bool same = sameEvents(def, on) && def.log == on.log;
+            if (same) ++same_default;
+            else std::printf("  default != explicit on: %s\n", s.name);
+            if (!sameEvents(on, off)) ++differ_off;
+            if (samePlace(def.place, off.place) && samePlace(on.place, off.place)) ++same_place;
+            else std::printf("  place stats differ: %s off {%s} on {%s}\n", s.name, placeLine(off.place).c_str(),
+                             placeLine(on.place).c_str());
+            CHECK(countLines(off.log, "graph screen") == 0 && countLines(off.log, "screen suppress") == 0,
+                  "%s: explicit off has no screen lines", s.name);
+            CHECK(countLines(def.log, "graph: screen suppress ON (default;") == 1, "%s: default logs the ON line", s.name);
+        }
+        CHECK(same_default == n, "default == explicit on in %d / %d scenarios (events and log)", same_default, n);
+        CHECK(same_place == n, "place stats equal for off / on / default in %d / %d scenarios", same_place, n);
+        // 끔과 다른 시나리오가 실제로 있어야 위 비교가 의미 있다 (화면 속 주체가 있는 것들)
+        CHECK(differ_off >= 12, "on differs from off in %d scenarios", differ_off);
+    }
 #endif
 
 }
@@ -767,6 +914,10 @@ int main(int argc, char** argv) {
     testK();
     testL();
     testM();
+    testN();
+    testO();
+    testP();
+    testDefault();
     std::printf("\nscreen_check: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 #endif
